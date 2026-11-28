@@ -33,7 +33,14 @@ print(f"Normalized Actual:   {repr(norm_actual_ci)}")
 assert norm_actual_ci == norm_expected_ci, (
     f"Mismatch between exact CI actual and expected!\nActual:   {repr(norm_actual_ci)}\nExpected: {repr(norm_expected_ci)}"
 )
-print("PASS 1: Exact CI log actual and expected predicates normalize to identical output.")
+
+# Test exact single-line string from CI log
+exact_single_line_ci = "( credit_note_number IS NOT NULL ) AND ( BTRIM ( credit_note_number , E' \\t\\n\\r\\f\\v'::text ) <> ''::text )"
+norm_single_line_ci = quote_aware_normalize(exact_single_line_ci)
+assert norm_single_line_ci == norm_expected_ci, (
+    f"Single-line CI predicate failed match!\nActual:   {repr(norm_single_line_ci)}\nExpected: {repr(norm_expected_ci)}"
+)
+print("PASS 1: Exact CI log actual (both multiline and single-line) and expected predicates normalize to identical output.")
 
 # -------------------------------------------------------------------------
 # Test: Raw control characters vs escaped E-string representations
@@ -230,7 +237,13 @@ for idx_name, tbl, col, is_unique, is_partial, pg_actual, pg_expected in eight_p
         n_act = quote_aware_normalize(pg_actual)
         n_exp = quote_aware_normalize(pg_expected)
         assert n_act == n_exp, f"Index {idx_name} on {tbl}.{col} failed predicate normalization match!"
-        print(f"PASS Index [{idx_name}]: Partial predicate matches canonical definition.")
+
+        # Also verify the exact PostgreSQL deparsed E-string variant with ::text casts
+        e_variant = f"(({col} IS NOT NULL) AND (btrim({col}, E' \\t\\n\\r\\f\\v'::text) <> ''::text))"
+        n_act_e = quote_aware_normalize(e_variant)
+        assert n_act_e == n_exp, f"Index {idx_name} on {tbl}.{col} failed E-string ::text variant match!"
+
+        print(f"PASS Index [{idx_name}]: Partial predicate matches canonical definition (both raw control and E-string ::text).")
     else:
         assert pg_actual is None and pg_expected is None
         n_act = quote_aware_normalize(pg_actual)
