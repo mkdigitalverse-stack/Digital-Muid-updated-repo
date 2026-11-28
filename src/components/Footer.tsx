@@ -79,7 +79,7 @@ export const Footer: React.FC<FooterProps> = ({ navigate }) => {
                 <Sparkles className="w-3 h-3" />
                 The Digital Muid Brief
               </div>
-              <h3 className="text-2xl sm:text-3xl font-display font-bold text-white !text-white tracking-tight">
+              <h3 className="text-2xl sm:text-3xl font-display font-bold text-white tracking-tight">
                 One practical idea about digital growth, AI, or modern marketing.
               </h3>
               <p className="text-[#CBD5E1]/70 text-sm sm:text-base font-interface font-light">
@@ -150,18 +150,14 @@ export const Footer: React.FC<FooterProps> = ({ navigate }) => {
 
             {/* Primary Footer CTA */}
             <div className="pt-2">
-              <a
-                href="/business-growth-consultation"
-                onClick={(e) => {
-                  e.preventDefault();
-                  handleNav('/business-growth-consultation');
-                }}
+              <button
+                onClick={() => handleNav('/business-growth-consultation')}
                 className="w-full sm:w-auto px-6 py-3 bg-[#FF6B00] hover:bg-[#e66000] text-white text-xs font-bold uppercase tracking-widest flex items-center justify-center gap-2 shadow-lg shadow-[#FF6B00]/20 transition-all cursor-pointer rounded-none"
               >
                 <Calendar className="w-4 h-4 text-white" />
                 <span>BOOK A CONSULTATION</span>
                 <ArrowRight className="w-4 h-4" />
-              </a>
+              </button>
             </div>
 
             {/* Social Links (Strict Order: LinkedIn | Instagram | Facebook | YouTube) */}
@@ -187,136 +183,116 @@ export const Footer: React.FC<FooterProps> = ({ navigate }) => {
 
           {/* Group 1: Explore (3 cols) */}
           <div className="lg:col-span-3">
-            <h4 className="font-display font-bold text-white !text-white text-xs uppercase tracking-[0.2em] mb-4">
+            <h4 className="font-display font-bold text-white text-xs uppercase tracking-[0.2em] mb-4">
               Explore
             </h4>
             <ul className="space-y-2.5 text-sm">
               <li>
-                <a href="/about" onClick={(e) => { e.preventDefault(); handleNav('/about'); }} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left block">
+                <button onClick={() => handleNav('/about')} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left">
                   About Digital Muid
-                </a>
+                </button>
               </li>
               <li>
-                <a href="/insights" onClick={(e) => { e.preventDefault(); handleNav('/insights'); }} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left block">
+                <button onClick={() => handleNav('/insights')} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left">
                   Insights & Essays
-                </a>
+                </button>
               </li>
               <li>
-                <a href="/watch" onClick={(e) => { e.preventDefault(); handleNav('/watch'); }} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left block">
+                <button onClick={() => handleNav('/watch')} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left">
                   Watch (Keynotes & Talks)
-                </a>
+                </button>
               </li>
               <li>
-                <a href="/frameworks" onClick={(e) => { e.preventDefault(); handleNav('/frameworks'); }} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left block">
+                <button onClick={() => handleNav('/frameworks')} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left">
                   Proprietary Frameworks
-                </a>
+                </button>
               </li>
               <li>
-                <a href="/resources" onClick={(e) => { e.preventDefault(); handleNav('/resources'); }} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left block">
+                <button onClick={() => handleNav('/resources')} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left">
                   Resources & Playbooks
-                </a>
+                </button>
               </li>
               <li>
-                <a href="/speaking" onClick={(e) => { e.preventDefault(); handleNav('/speaking'); }} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left block">
+                <button onClick={() => handleNav('/speaking')} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left">
                   Speaking & Keynotes
-                </a>
+                </button>
               </li>
             </ul>
           </div>
 
           {/* Group 2: Services (3 cols) */}
           <div className="lg:col-span-3">
-            <h4 className="font-display font-bold text-white !text-white text-xs uppercase tracking-[0.2em] mb-4">
+            <h4 className="font-display font-bold text-white text-xs uppercase tracking-[0.2em] mb-4">
               Services
             </h4>
             <ul className="space-y-2.5 text-sm">
               <li>
-                <a href="/services/growth-systems" onClick={(e) => { e.preventDefault(); handleNav('/services/growth-systems'); }} className="hover:text-white text-white font-medium transition-colors cursor-pointer text-left block">
-                  Growth Systems
-                </a>
-              </li>
-              <li>
-                <a href="/agency-services" onClick={(e) => { e.preventDefault(); handleNav('/agency-services'); }} className="hover:text-white text-[#FF6B00] font-semibold transition-colors cursor-pointer text-left block">
-                  Agency Services
-                </a>
-              </li>
-              <li>
-                <a href="/business-growth-consultation" onClick={(e) => { e.preventDefault(); handleNav('/business-growth-consultation'); }} className="hover:text-white text-[#60A5FA] font-medium transition-colors cursor-pointer text-left block">
-                  Business Growth Consultation
-                </a>
-              </li>
-              <li>
-                <a href="/services/growth-strategy" onClick={(e) => { e.preventDefault(); handleNav('/services/growth-strategy'); }} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left block">
+                <button onClick={() => handleNav('/services/growth-strategy')} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left">
                   Growth Strategy
-                </a>
+                </button>
               </li>
               <li>
-                <a href="/services/ai-automation" onClick={(e) => { e.preventDefault(); handleNav('/services/ai-automation'); }} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left block">
+                <button onClick={() => handleNav('/services/ai-automation')} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left">
                   AI & Automation
-                </a>
+                </button>
               </li>
               <li>
-                <a href="/services/modern-marketing" onClick={(e) => { e.preventDefault(); handleNav('/services/modern-marketing'); }} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left block">
+                <button onClick={() => handleNav('/services/modern-marketing')} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left">
                   Modern Marketing
-                </a>
+                </button>
               </li>
               <li>
-                <a href="/services/personal-branding" onClick={(e) => { e.preventDefault(); handleNav('/services/personal-branding'); }} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left block">
+                <button onClick={() => handleNav('/services/personal-branding')} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left">
                   Personal Branding
-                </a>
+                </button>
               </li>
               <li>
-                <a href="/services/digital-transformation" onClick={(e) => { e.preventDefault(); handleNav('/services/digital-transformation'); }} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left block">
+                <button onClick={() => handleNav('/services/digital-transformation')} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left">
                   Digital Transformation
-                </a>
+                </button>
               </li>
               <li>
-                <a href="/services/education" onClick={(e) => { e.preventDefault(); handleNav('/services/education'); }} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left block">
+                <button onClick={() => handleNav('/services/education')} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left">
                   Education & Workshops
-                </a>
-              </li>
-              <li>
-                <a href="/web" onClick={(e) => { e.preventDefault(); handleNav('/web'); }} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left block font-medium text-emerald-400">
-                  Web Design & Development
-                </a>
+                </button>
               </li>
             </ul>
           </div>
 
-          {/* Group 3: Courses & Connect (2 cols) */}
+          {/* Group 3: Learn & Connect (2 cols) */}
           <div className="lg:col-span-2 space-y-6">
             <div>
-              <h4 className="font-display font-bold text-white !text-white text-xs uppercase tracking-[0.2em] mb-4">
-                Education
+              <h4 className="font-display font-bold text-white text-xs uppercase tracking-[0.2em] mb-4">
+                Learn
               </h4>
               <ul className="space-y-2.5 text-sm">
                 <li>
-                  <a href="/academy" onClick={(e) => { e.preventDefault(); handleNav('/academy'); }} className="text-[#FF6B00] font-semibold hover:underline cursor-pointer text-left block">
-                    DigitalMUID Academy
-                  </a>
-                </li>
-                <li>
-                  <a href="/learn" onClick={(e) => { e.preventDefault(); handleNav('/learn'); }} className="text-[#60A5FA] font-medium hover:underline cursor-pointer text-left block">
-                    Courses &amp; Learning Catalog
-                  </a>
+                  <button onClick={() => handleNav('/learn')} className="text-[#60A5FA] font-medium hover:underline cursor-pointer text-left">
+                    Learn With Digital Muid
+                  </button>
                 </li>
               </ul>
             </div>
 
             <div>
-              <h4 className="font-display font-bold text-white !text-white text-xs uppercase tracking-[0.2em] mb-4">
+              <h4 className="font-display font-bold text-white text-xs uppercase tracking-[0.2em] mb-4">
                 Connect
               </h4>
               <ul className="space-y-2.5 text-sm">
                 <li>
-                  <a href="/blog" onClick={(e) => { e.preventDefault(); handleNav('/blog'); }} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left block">
-                    Blog
-                  </a>
+                  <button onClick={() => handleNav('/blog')} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left">
+                    Blog & Articles
+                  </button>
                 </li>
                 <li>
-                  <a href="/contact" onClick={(e) => { e.preventDefault(); handleNav('/contact'); }} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left block font-medium text-blue-400">
-                    Contact
-                  </a>
+                  <button onClick={() => handleNav('/contact')} className="hover:text-white text-[#CBD5E1]/70 transition-colors cursor-pointer text-left">
+                    Get in Touch
+                  </button>
+                </li>
+                <li>
+                  <button onClick={() => handleNav('/admin')} className="text-white/40 hover:text-white text-xs flex items-center gap-1 pt-2 cursor-pointer">
+                    <ShieldCheck className="w-3 h-3" /> Admin Center
+                  </button>
                 </li>
               </ul>
             </div>
@@ -324,15 +300,12 @@ export const Footer: React.FC<FooterProps> = ({ navigate }) => {
         </div>
 
         {/* Bottom Bar */}
-        <div className="flex flex-col sm:flex-row items-center justify-between text-xs text-white/50 gap-4 font-interface">
-          <p>© 2026 Digital Muid.</p>
-          <div className="flex flex-wrap items-center justify-center gap-6">
-            <a href="/services" onClick={(e) => { e.preventDefault(); handleNav('/services'); }} className="hover:text-white transition-colors cursor-pointer">Services</a>
-            <a href="/learn" onClick={(e) => { e.preventDefault(); handleNav('/learn'); }} className="hover:text-white transition-colors cursor-pointer">Courses</a>
-            <a href="/about" onClick={(e) => { e.preventDefault(); handleNav('/about'); }} className="hover:text-white transition-colors cursor-pointer">About</a>
-            <a href="/blog" onClick={(e) => { e.preventDefault(); handleNav('/blog'); }} className="hover:text-white transition-colors cursor-pointer">Blog</a>
-            <a href="/contact" onClick={(e) => { e.preventDefault(); handleNav('/contact'); }} className="hover:text-white transition-colors cursor-pointer">Contact</a>
-            <a href="/terms" onClick={(e) => { e.preventDefault(); handleNav('/terms'); }} className="hover:text-white transition-colors cursor-pointer">Privacy Policy</a>
+        <div className="flex flex-col sm:flex-row items-center justify-between text-xs text-white/40 gap-4 font-interface">
+          <p>© {new Date().getFullYear()} Digital Muid. All rights reserved. Intellectual property & strategic frameworks.</p>
+          <div className="flex items-center gap-6">
+            <button onClick={() => handleNav('/contact')} className="hover:text-white cursor-pointer">Privacy Policy</button>
+            <button onClick={() => handleNav('/contact')} className="hover:text-white cursor-pointer">Terms of Service</button>
+            <button onClick={() => handleNav('/business-growth-consultation')} className="hover:text-white cursor-pointer">Consultation Terms</button>
           </div>
         </div>
       </div>

@@ -20,18 +20,8 @@ import {
 } from 'lucide-react';
 
 interface AuthPageProps {
-  initialMode?: 'login' | 'register' | 'reset';
+  initialMode?: 'login' | 'register';
   navigate: (path: string) => void;
-}
-
-/**
- * Validates that a redirect path is strictly an internal, relative website route.
- * Rejects external URLs, protocol-relative '//', and javascript: or data: URIs.
- */
-export function isValidInternalRedirect(path: string | null | undefined): boolean {
-  if (!path || typeof path !== 'string') return false;
-  const trimmed = path.trim();
-  return trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('://');
 }
 
 export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login', navigate }) => {
@@ -45,18 +35,10 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login', navig
     studentRegister,
     studentLogout,
     requestPasswordReset,
-    updatePassword,
-    isPasswordRecovery,
-    clearPasswordRecovery,
     adminLogout
   } = useApp();
 
-  const [mode, setMode] = useState<'login' | 'register' | 'forgot' | 'reset'>(() => {
-    if (typeof window !== 'undefined' && window.location.hash.includes('type=recovery')) {
-      return 'reset';
-    }
-    return initialMode;
-  });
+  const [mode, setMode] = useState<'login' | 'register' | 'forgot'>(initialMode);
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -67,28 +49,15 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login', navig
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Sync mode if initialMode prop changes or if recovery event triggers
+  // Sync mode if initialMode prop changes
   useEffect(() => {
-    if (isPasswordRecovery || (typeof window !== 'undefined' && window.location.hash.includes('type=recovery')) || initialMode === 'reset') {
-      setMode('reset');
-    } else if (initialMode) {
+    if (initialMode) {
       setMode(initialMode);
     }
-  }, [initialMode, isPasswordRecovery]);
-
-  // Immediate post-authentication destination resumption (avoids dashboard diversion)
-  useEffect(() => {
-    if (!isAuthLoading && currentUser && !isPasswordRecovery && mode !== 'reset') {
-      const redirectPath = sessionStorage.getItem('auth_redirect');
-      if (isValidInternalRedirect(redirectPath)) {
-        sessionStorage.removeItem('auth_redirect');
-        navigate(redirectPath!.trim());
-      }
-    }
-  }, [currentUser, isAuthLoading, isPasswordRecovery, mode, navigate]);
+  }, [initialMode]);
 
   // Clear messages on mode switch
-  const handleSwitchMode = (targetMode: 'login' | 'register' | 'forgot' | 'reset') => {
+  const handleSwitchMode = (targetMode: 'login' | 'register' | 'forgot') => {
     setMode(targetMode);
     setErrorMessage(null);
     setSuccessMessage(null);
@@ -98,40 +67,6 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login', navig
     e.preventDefault();
     setErrorMessage(null);
     setSuccessMessage(null);
-
-    // Dedicated Password Reset Workflow (Triggered via Recovery Link)
-    if (mode === 'reset') {
-      if (!password) {
-        setErrorMessage('Please enter your new password.');
-        return;
-      }
-      if (password.length < 8) {
-        setErrorMessage('Password must be at least 8 characters long for security.');
-        return;
-      }
-      if (password !== confirmPassword) {
-        setErrorMessage('Passwords do not match. Please verify and re-type.');
-        return;
-      }
-
-      setIsSubmitting(true);
-      try {
-        const res = await updatePassword(password);
-        if (res.success) {
-          setSuccessMessage('Your password has been changed successfully! You may now proceed.');
-          setPassword('');
-          setConfirmPassword('');
-          clearPasswordRecovery();
-        } else {
-          setErrorMessage(res.error || 'Failed to update password. Your recovery link may be invalid or expired.');
-        }
-      } catch (err: any) {
-        setErrorMessage(err?.message || 'An unexpected error occurred while resetting your password.');
-      } finally {
-        setIsSubmitting(false);
-      }
-      return;
-    }
 
     // Validation
     const cleanEmail = email.trim().toLowerCase();
@@ -192,10 +127,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login', navig
         if (res.success) {
           setSuccessMessage('Account registered successfully!');
           const redirectPath = sessionStorage.getItem('auth_redirect');
-          if (isValidInternalRedirect(redirectPath)) {
+          if (redirectPath) {
             sessionStorage.removeItem('auth_redirect');
-            navigate(redirectPath!.trim());
-            return;
+            setTimeout(() => navigate(redirectPath), 600);
           }
         } else {
           setErrorMessage(res.error || 'Registration failed. Please check your details.');
@@ -213,10 +147,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login', navig
         if (res.success) {
           setSuccessMessage('Signed in successfully!');
           const redirectPath = sessionStorage.getItem('auth_redirect');
-          if (isValidInternalRedirect(redirectPath)) {
+          if (redirectPath) {
             sessionStorage.removeItem('auth_redirect');
-            navigate(redirectPath!.trim());
-            return;
+            setTimeout(() => navigate(redirectPath), 600);
           }
         } else {
           setErrorMessage(res.error || 'Invalid credentials. Please verify your email and password.');
@@ -246,8 +179,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login', navig
   }
 
   // 2. Authenticated State View (Student or Admin Session Active)
-  // Only display the logged-in account overview when NOT in password recovery or reset mode
-  if (currentUser && !isPasswordRecovery && mode !== 'reset') {
+  if (currentUser) {
     const displayName = userProfile?.fullName || currentUser.user_metadata?.full_name || currentUser.user_metadata?.name || 'Member';
     const initials = displayName
       .split(' ')
@@ -258,8 +190,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login', navig
       .toUpperCase() || 'DM';
 
     return (
-      <div className="min-h-[75vh] pt-28 pb-16 px-4 flex items-center justify-center bg-[#F8FAFC]">
-        <div className="w-full max-w-xl bg-white border border-slate-200 rounded-3xl shadow-xl p-6 sm:p-10 space-y-8">
+      <div className="min-h-[75vh] py-16 px-4 flex items-center justify-center bg-[#F8FAFC]">
+        <div className="w-full max-w-xl bg-white border border-slate-200 rounded-3xl shadow-xl p-8 sm:p-10 space-y-8">
           {/* Header Badge */}
           <div className="flex items-center justify-between border-b border-slate-100 pb-6">
             <div className="flex items-center gap-3">
@@ -289,25 +221,27 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login', navig
             )}
           </div>
 
-          {/* Account Overview */}
+          {/* Session Details */}
           <div className="space-y-4">
-            {!isAdminAuthenticated && (
-              <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100 space-y-2">
-                <div className="flex items-center justify-between text-xs gap-2">
-                  <span className="text-slate-500 font-medium">Account Status</span>
-                  <span className="inline-flex items-center gap-1 text-emerald-600 font-semibold">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    Active Member
-                  </span>
-                </div>
-                <div className="flex items-center justify-between text-xs gap-2">
-                  <span className="text-slate-500 font-medium">Registered Email</span>
-                  <span className="font-mono text-[11px] text-slate-700 truncate max-w-[220px]">
-                    {currentUser.email || 'Member Email'}
-                  </span>
-                </div>
+            <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-500 font-medium">Session Status</span>
+                <span className="inline-flex items-center gap-1 text-emerald-600 font-semibold">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Authenticated & Persistent
+                </span>
               </div>
-            )}
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-500 font-medium">Account ID</span>
+                <span className="font-mono text-[11px] text-slate-700 truncate max-w-[200px]">
+                  {currentUser.id}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-500 font-medium">Authentication Source</span>
+                <span className="text-slate-700 font-medium">Supabase Auth (Official)</span>
+              </div>
+            </div>
 
             {isAdminAuthenticated ? (
               <div className="p-4 bg-slate-900 text-white rounded-2xl space-y-3">
@@ -340,13 +274,13 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login', navig
                 <p className="text-xs text-slate-600 leading-relaxed">
                   Your student dashboard and learning progress are ready. Track your courses, continue learning, and master high-leverage frameworks.
                 </p>
-                {typeof window !== 'undefined' && isValidInternalRedirect(sessionStorage.getItem('auth_redirect')) && (
+                {typeof window !== 'undefined' && sessionStorage.getItem('auth_redirect') && (
                   <button
                     type="button"
                     onClick={() => {
                       const redirectPath = sessionStorage.getItem('auth_redirect');
                       sessionStorage.removeItem('auth_redirect');
-                      if (isValidInternalRedirect(redirectPath)) navigate(redirectPath!.trim());
+                      if (redirectPath) navigate(redirectPath);
                     }}
                     className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-2 cursor-pointer shadow-sm"
                   >
@@ -408,43 +342,27 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login', navig
 
   // 3. Unauthenticated Login / Register Form View
   return (
-    <div className="min-h-[85vh] pt-28 pb-16 px-4 flex items-center justify-center bg-[#F8FAFC]">
-      <div className="w-full max-w-md bg-white border border-slate-200/90 rounded-3xl shadow-xl p-6 sm:p-10 space-y-8">
+    <div className="min-h-[85vh] py-16 px-4 flex items-center justify-center bg-[#F8FAFC]">
+      <div className="w-full max-w-md bg-white border border-slate-200/90 rounded-3xl shadow-xl p-8 sm:p-10 space-y-8">
         {/* Brand Header */}
         <div className="text-center space-y-2">
           <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-[#0F172A] text-white mx-auto shadow-md border border-slate-800">
-            {mode === 'reset' ? (
-              <Lock className="w-6 h-6 text-[#FF6B00]" />
-            ) : (
-              <GraduationCap className="w-6 h-6 text-[#FF6B00]" />
-            )}
+            <GraduationCap className="w-6 h-6 text-[#FF6B00]" />
           </div>
           <h1 className="text-2xl font-bold text-slate-900 font-display tracking-tight">
             {mode === 'login' && 'Student & Member Sign In'}
             {mode === 'register' && 'Create Student Account'}
             {mode === 'forgot' && 'Reset Password'}
-            {mode === 'reset' && 'Set New Password'}
           </h1>
           <p className="text-xs text-slate-500 font-medium">
             {mode === 'login' && 'Access your enrolled courses and verified learning assets.'}
             {mode === 'register' && 'Join Digital Muid to unlock high-leverage frameworks and courses.'}
             {mode === 'forgot' && 'Enter your email to receive password recovery instructions.'}
-            {mode === 'reset' && 'Choose a secure password for your account (minimum 8 characters).'}
           </p>
         </div>
 
-        {/* Account indicator for recovery session */}
-        {mode === 'reset' && currentUser?.email && (
-          <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-xl flex items-center justify-between text-xs">
-            <span className="text-slate-500 font-medium">Account:</span>
-            <span className="font-mono text-slate-800 font-semibold truncate max-w-[220px]">
-              {currentUser.email}
-            </span>
-          </div>
-        )}
-
         {/* Tab Switcher (Login vs Register) */}
-        {mode !== 'forgot' && mode !== 'reset' && (
+        {mode !== 'forgot' && (
           <div className="grid grid-cols-2 p-1 bg-slate-100 rounded-2xl border border-slate-200/60">
             <button
               type="button"
@@ -480,161 +398,133 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login', navig
         )}
 
         {successMessage && (
-          <div className="space-y-3 animate-in fade-in">
-            <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl flex items-start gap-3 text-emerald-800 text-xs">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-              <div className="leading-relaxed font-medium">{successMessage}</div>
-            </div>
-            {mode === 'reset' && (
-              <button
-                type="button"
-                onClick={() => navigate('/dashboard')}
-                className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-2 cursor-pointer shadow-sm"
-              >
-                <LayoutDashboard className="w-4 h-4" />
-                <span>Continue to Dashboard</span>
-              </button>
-            )}
+          <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl flex items-start gap-3 text-emerald-800 text-xs animate-in fade-in">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            <div className="leading-relaxed font-medium">{successMessage}</div>
           </div>
         )}
 
         {/* Form */}
-        {(!successMessage || mode !== 'reset') && (
-          <form onSubmit={handleAuthSubmit} className="space-y-4">
-            {mode === 'register' && (
-              <div className="space-y-1.5">
-                <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 font-interface">
-                  Full Name
-                </label>
-                <div className="relative">
-                  <UserIcon className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    required
-                    value={fullName}
-                    onChange={(e) => setFullName(e.target.value)}
-                    placeholder="e.g. Aditi Sharma"
-                    className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#FF6B00] focus:border-transparent transition-all"
-                  />
-                </div>
+        <form onSubmit={handleAuthSubmit} className="space-y-4">
+          {mode === 'register' && (
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 font-interface">
+                Full Name
+              </label>
+              <div className="relative">
+                <UserIcon className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  required
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder="e.g. Aditi Sharma"
+                  className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#FF6B00] focus:border-transparent transition-all"
+                />
               </div>
-            )}
+            </div>
+          )}
 
-            {mode !== 'reset' && (
-              <div className="space-y-1.5">
+          <div className="space-y-1.5">
+            <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 font-interface">
+              Email Address
+            </label>
+            <div className="relative">
+              <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="name@company.com"
+                className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#FF6B00] focus:border-transparent transition-all"
+              />
+            </div>
+          </div>
+
+          {mode !== 'forgot' && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
                 <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 font-interface">
-                  Email Address
+                  Password
                 </label>
-                <div className="relative">
-                  <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="email"
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="name@company.com"
-                    className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#FF6B00] focus:border-transparent transition-all"
-                  />
-                </div>
-              </div>
-            )}
-
-            {mode !== 'forgot' && (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 font-interface">
-                    {mode === 'reset' ? 'New Password' : 'Password'}
-                  </label>
-                  {mode === 'login' && (
-                    <button
-                      type="button"
-                      onClick={() => handleSwitchMode('forgot')}
-                      className="text-[11px] text-[#FF6B00] hover:underline font-medium cursor-pointer"
-                    >
-                      Forgot Password?
-                    </button>
-                  )}
-                </div>
-                <div className="relative">
-                  <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type={showPassword ? 'text' : 'password'}
-                    required
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder={mode === 'reset' ? 'Minimum 8 characters' : '••••••••'}
-                    className="w-full pl-10 pr-10 py-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#FF6B00] focus:border-transparent transition-all"
-                  />
+                {mode === 'login' && (
                   <button
                     type="button"
-                    onClick={() => setShowPassword(!showPassword)}
-                    className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    onClick={() => handleSwitchMode('forgot')}
+                    className="text-[11px] text-[#FF6B00] hover:underline font-medium cursor-pointer"
                   >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    Forgot Password?
                   </button>
-                </div>
+                )}
               </div>
-            )}
-
-            {(mode === 'register' || mode === 'reset') && (
-              <div className="space-y-1.5">
-                <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 font-interface">
-                  {mode === 'reset' ? 'Confirm New Password' : 'Confirm Password'}
-                </label>
-                <div className="relative">
-                  <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type={showPassword ? 'text' : 'password'}
-                    required
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder={mode === 'reset' ? 'Re-enter new password' : '••••••••'}
-                    className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#FF6B00] focus:border-transparent transition-all"
-                  />
-                </div>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full pl-10 pr-10 py-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#FF6B00] focus:border-transparent transition-all"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword(!showPassword)}
+                  className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
               </div>
-            )}
+            </div>
+          )}
 
-            <button
-              type="submit"
-              disabled={isSubmitting}
-              className="w-full py-3.5 px-6 bg-[#0F172A] hover:bg-[#1E293B] text-white rounded-xl text-xs font-bold uppercase tracking-widest transition-all cursor-pointer flex items-center justify-center gap-2 shadow-lg shadow-slate-900/10 active:scale-[0.99] disabled:opacity-60"
-            >
-              {isSubmitting ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin text-[#FF6B00]" />
-                  <span>Processing Request...</span>
-                </>
-              ) : (
-                <>
-                  <span>
-                    {mode === 'login' && 'Sign In to Student Account'}
-                    {mode === 'register' && 'Complete Student Registration'}
-                    {mode === 'forgot' && 'Send Password Reset Link'}
-                    {mode === 'reset' && 'Update & Save New Password'}
-                  </span>
-                  <ArrowRight className="w-4 h-4 text-[#FF6B00]" />
-                </>
-              )}
-            </button>
-          </form>
-        )}
+          {mode === 'register' && (
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 font-interface">
+                Confirm Password
+              </label>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#FF6B00] focus:border-transparent transition-all"
+                />
+              </div>
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={isSubmitting}
+            className="w-full py-3.5 px-6 bg-[#0F172A] hover:bg-[#1E293B] text-white rounded-xl text-xs font-bold uppercase tracking-widest transition-all cursor-pointer flex items-center justify-center gap-2 shadow-lg shadow-slate-900/10 active:scale-[0.99] disabled:opacity-60"
+          >
+            {isSubmitting ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin text-[#FF6B00]" />
+                <span>Processing Request...</span>
+              </>
+            ) : (
+              <>
+                <span>
+                  {mode === 'login' && 'Sign In to Student Account'}
+                  {mode === 'register' && 'Complete Student Registration'}
+                  {mode === 'forgot' && 'Send Password Reset Link'}
+                </span>
+                <ArrowRight className="w-4 h-4 text-[#FF6B00]" />
+              </>
+            )}
+          </button>
+        </form>
 
         {/* Footer info / Back button */}
         <div className="pt-2 text-center text-xs text-slate-500">
-          {mode === 'reset' ? (
-            <button
-              type="button"
-              onClick={() => {
-                clearPasswordRecovery();
-                handleSwitchMode('login');
-              }}
-              className="text-[#FF6B00] hover:underline font-bold cursor-pointer inline-flex items-center gap-1"
-            >
-              ← Back to Sign In
-            </button>
-          ) : mode === 'forgot' ? (
+          {mode === 'forgot' ? (
             <button
               type="button"
               onClick={() => handleSwitchMode('login')}

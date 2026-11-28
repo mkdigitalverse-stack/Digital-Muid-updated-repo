@@ -20,6 +20,14 @@ def quote_aware_normalize(expr, diag=False):
     if diag:
         print(f"canonicalizer input repr: {repr(expr)}", file=sys.stderr)
 
+    # Preprocessing: Remove redundant ::text cast immediately following string literals
+    for i in range(2, len(tokens), 2):
+        if tokens[i-1] != "":
+            tokens[i] = re.sub(r"^\s*::\s*text\b", "", tokens[i], flags=re.IGNORECASE)
+
+    for i in range(0, len(tokens), 2):
+        tokens[i] = re.sub(r"(E'(?:\\.|''|[^'])*'|e'(?:\\.|''|[^'])*'|'(?:''|[^'])*')\s*::text\b", r"\1", tokens[i], flags=re.IGNORECASE)
+
     # First pass: normalize Phase B btrim whitespace argument with strict context checking
     for i in range(0, len(tokens) - 2, 2):
         code_frag = tokens[i]
@@ -45,9 +53,6 @@ def quote_aware_normalize(expr, diag=False):
             canonical_tokens.append(token)
         else:
             code = token
-            # Remove redundant ::text only when it directly follows a SQL string literal
-            code = re.sub(r"(E'(?:\\.|''|[^'])*'|e'(?:\\.|''|[^'])*'|'(?:''|[^'])*')\s*::text\b", r"\1", code, flags=re.IGNORECASE)
-            
             code = code.replace('!=', '<>')
             keywords = {'and', 'or', 'is', 'not', 'btrim', 'null'}
             code = re.sub(r'\b[a-zA-Z_][a-zA-Z0-9_]*\b', lambda m: m.group(0).upper() if m.group(0).lower() in keywords else m.group(0), code)

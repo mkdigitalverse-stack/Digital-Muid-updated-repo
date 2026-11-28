@@ -34,10 +34,7 @@ import {
 } from 'lucide-react';
 import { Certificate, PaymentRecord } from '../types';
 import { CourseCertificateCelebrationModal } from '../components/CourseCertificateCelebrationModal';
-import { InvoiceModal } from '../components/InvoiceModal';
 import { downloadCertificatePdf, downloadInvoicePdf } from '../utils/pdfGenerator';
-import { formatStudentId, formatInvoiceNumber } from '../utils/studentId';
-import { paymentService } from '../services/paymentService';
 
 interface AccountPageProps {
   navigate: (path: string) => void;
@@ -45,27 +42,6 @@ interface AccountPageProps {
 }
 
 type ActiveTab = 'profile' | 'security' | 'certificates' | 'billing';
-
-const formatSafeDate = (
-  value: string | null | undefined,
-  locale: string = 'en-US',
-  options?: Intl.DateTimeFormatOptions,
-  fallback: string = 'Recent'
-): string => {
-  if (!value) return fallback;
-  const d = new Date(value);
-  if (isNaN(d.getTime())) return fallback;
-  try {
-    return d.toLocaleDateString(locale, options);
-  } catch {
-    return fallback;
-  }
-};
-
-const safeMoney = (value: unknown): number => {
-  const num = Number(value);
-  return Number.isFinite(num) ? num : 0;
-};
 
 export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }) => {
   const {
@@ -97,14 +73,8 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
 
   const [selectedCertForModal, setSelectedCertForModal] = useState<Certificate | null>(null);
   const [copiedPaymentId, setCopiedPaymentId] = useState<string | null>(null);
-  const [copiedInvoiceNumber, setCopiedInvoiceNumber] = useState<string | null>(null);
-  const [copiedStudentId, setCopiedStudentId] = useState(false);
   const [downloadingReceiptId, setDownloadingReceiptId] = useState<string | null>(null);
-  const [billingSubFilter, setBillingSubFilter] = useState<'all' | 'courses' | 'consultations' | 'resources'>('all');
-
-  // Interactive Invoice Modal State
-  const [isInvoiceModalOpen, setIsInvoiceModalOpen] = useState(false);
-  const [selectedInvoicePayment, setSelectedInvoicePayment] = useState<PaymentRecord | null>(null);
+  const [billingSubFilter, setBillingSubFilter] = useState<'all' | 'courses' | 'consultations'>('all');
 
   // Synchronize initialTab or URL query parameter
   useEffect(() => {
@@ -185,19 +155,13 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
     .join('')
     .toUpperCase() || 'ST';
 
-  // Human-friendly permanent Student ID (Supabase internal UUID is never displayed)
-  const studentId = formatStudentId(currentUser?.id, userProfile?.studentId);
-
-  const memberSince = formatSafeDate(
-    currentUser?.created_at,
-    'en-US',
-    {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric'
-    },
-    'Member'
-  );
+  const memberSince = currentUser?.created_at
+    ? new Date(currentUser.created_at).toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric'
+      })
+    : 'Member';
 
   // Handle Profile Submission
   const handleSaveProfile = async (e: React.FormEvent) => {
@@ -214,10 +178,10 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
     try {
       const res = await updateStudentProfile({
         fullName: fullName.trim(),
-        phone: phone.trim() || null,
-        headline: headline.trim() || null,
-        bio: bio.trim() || null,
-        avatarUrl: avatarUrl.trim() || null
+        phone: phone.trim() || undefined,
+        headline: headline.trim() || undefined,
+        bio: bio.trim() || undefined,
+        avatarUrl: avatarUrl.trim() || undefined
       });
 
       if (res.success) {
@@ -240,17 +204,6 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
       setHeadline(userProfile.headline || '');
       setBio(userProfile.bio || '');
       setAvatarUrl(userProfile.avatarUrl || '');
-    } else if (currentUser) {
-      const fallbackName =
-        currentUser.user_metadata?.full_name ||
-        currentUser.user_metadata?.name ||
-        currentUser.email?.split('@')[0] ||
-        '';
-      setFullName(fallbackName);
-      setPhone('');
-      setHeadline('');
-      setBio('');
-      setAvatarUrl('');
     }
     setProfileSuccessMsg(null);
     setProfileErrorMsg(null);
@@ -319,7 +272,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
   return (
     <div className="min-h-screen bg-[#F8FAFC] pb-24">
       {/* Header Banner */}
-      <div className="bg-[#0B1526] border-b border-slate-800 text-white pt-28 sm:pt-32 pb-12 px-4 sm:px-6 lg:px-8">
+      <div className="bg-[#0B1526] border-b border-slate-800 text-white pt-10 pb-12 px-4 sm:px-6 lg:px-8">
         <div className="max-w-6xl mx-auto">
           <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
             {/* Identity Card */}
@@ -355,21 +308,6 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
                   <span className="px-2.5 py-0.5 rounded-full bg-orange-500/20 border border-orange-500/40 text-orange-400 text-xs font-semibold uppercase tracking-wider">
                     Student / Member
                   </span>
-                  <span className="inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full bg-blue-500/20 border border-blue-500/40 text-blue-300 font-mono text-xs font-semibold">
-                    <span>Student ID: {studentId}</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard.writeText(studentId);
-                        setCopiedStudentId(true);
-                        setTimeout(() => setCopiedStudentId(false), 2000);
-                      }}
-                      className="hover:text-white transition-colors cursor-pointer"
-                      title="Copy Student ID"
-                    >
-                      {copiedStudentId ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                    </button>
-                  </span>
                 </div>
                 <p className="text-sm text-slate-300 font-sans">
                   {headline || 'Digital Transformation & Growth Learner'}
@@ -392,14 +330,14 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
               <button
                 type="button"
                 onClick={() => navigate('/dashboard')}
-                className="flex-1 md:flex-initial min-h-[44px] px-4 py-2.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-200 text-xs font-semibold tracking-wide border border-slate-700 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                className="flex-1 md:flex-initial px-4 py-2.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-200 text-xs font-semibold tracking-wide border border-slate-700 transition-all flex items-center justify-center gap-2 cursor-pointer"
               >
                 <span>Dashboard</span>
               </button>
               <button
                 type="button"
                 onClick={handleLogout}
-                className="flex-1 md:flex-initial min-h-[44px] px-4 py-2.5 rounded-xl bg-red-950/40 hover:bg-red-900/60 text-red-300 text-xs font-semibold tracking-wide border border-red-800/60 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                className="flex-1 md:flex-initial px-4 py-2.5 rounded-xl bg-red-950/40 hover:bg-red-900/60 text-red-300 text-xs font-semibold tracking-wide border border-red-800/60 transition-all flex items-center justify-center gap-2 cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span>Sign Out</span>
@@ -408,11 +346,11 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
           </div>
 
           {/* Navigation Tabs */}
-          <div className="flex flex-wrap sm:flex-nowrap gap-2 pt-8 border-t border-slate-800/80 mt-8 overflow-x-auto pb-1 scrollbar-none">
+          <div className="flex gap-2 pt-8 border-t border-slate-800/80 mt-8">
             <button
               type="button"
               onClick={() => setActiveTab('profile')}
-              className={`min-h-[44px] whitespace-nowrap px-4 sm:px-5 py-2.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer ${
+              className={`px-5 py-2.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer ${
                 activeTab === 'profile'
                   ? 'bg-[#FF6B00] text-white shadow-md'
                   : 'bg-slate-800/50 text-slate-400 hover:text-white hover:bg-slate-800'
@@ -424,7 +362,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
             <button
               type="button"
               onClick={() => setActiveTab('security')}
-              className={`min-h-[44px] whitespace-nowrap px-4 sm:px-5 py-2.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer ${
+              className={`px-5 py-2.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer ${
                 activeTab === 'security'
                   ? 'bg-[#FF6B00] text-white shadow-md'
                   : 'bg-slate-800/50 text-slate-400 hover:text-white hover:bg-slate-800'
@@ -436,7 +374,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
             <button
               type="button"
               onClick={() => setActiveTab('certificates')}
-              className={`min-h-[44px] whitespace-nowrap px-4 sm:px-5 py-2.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer ${
+              className={`px-5 py-2.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer ${
                 activeTab === 'certificates'
                   ? 'bg-amber-500 text-white shadow-md'
                   : 'bg-slate-800/50 text-slate-400 hover:text-white hover:bg-slate-800'
@@ -449,7 +387,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
               id="account-tab-billing-btn"
               type="button"
               onClick={() => setActiveTab('billing')}
-              className={`min-h-[44px] whitespace-nowrap px-4 sm:px-5 py-2.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer ${
+              className={`px-5 py-2.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer ${
                 activeTab === 'billing'
                   ? 'bg-[#FF6B00] text-white shadow-md'
                   : 'bg-slate-800/50 text-slate-400 hover:text-white hover:bg-slate-800'
@@ -681,12 +619,6 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
 
                 <div className="pt-3 border-t border-slate-100 space-y-2 text-xs">
                   <div className="flex items-center justify-between text-slate-500">
-                    <span>Student ID</span>
-                    <span className="font-mono font-bold text-[#2457D6] bg-blue-50 px-2 py-0.5 rounded border border-blue-200">
-                      {studentId}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-slate-500">
                     <span>Contact Phone</span>
                     <span className="font-mono text-slate-700">{phone || 'Not set'}</span>
                   </div>
@@ -841,26 +773,17 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
               <div className="bg-white border border-slate-200 rounded-3xl shadow-sm p-6 space-y-5">
                 <div className="border-b border-slate-100 pb-4">
                   <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
-                    Account Summary
+                    Account Identity & Security
                   </h3>
                   <p className="text-[11px] text-slate-500 mt-0.5">
-                    Your student account details and membership information.
+                    Official Supabase verified credentials.
                   </p>
                 </div>
 
                 <div className="space-y-3.5 text-xs">
                   <div className="p-3 bg-slate-50 rounded-xl border border-slate-100 space-y-1">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-mono">
-                      Student ID
-                    </span>
-                    <div className="text-sm font-bold text-[#2457D6] font-mono">
-                      {studentId}
-                    </div>
-                  </div>
-
-                  <div className="p-3 bg-slate-50 rounded-xl border border-slate-100 space-y-1">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-mono">
-                      Registered Email
+                      Verified Email
                     </span>
                     <div className="text-sm font-semibold text-slate-900 font-mono break-all">
                       {currentUser.email}
@@ -869,17 +792,26 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
 
                   <div className="p-3 bg-slate-50 rounded-xl border border-slate-100 space-y-1">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-mono">
-                      Account Status
+                      Account ID (UUID)
                     </span>
-                    <div className="flex items-center gap-1.5 text-emerald-600 font-semibold">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>Active Student Member</span>
+                    <div className="text-[11px] font-mono text-slate-600 break-all select-all">
+                      {currentUser.id}
                     </div>
                   </div>
 
                   <div className="p-3 bg-slate-50 rounded-xl border border-slate-100 space-y-1">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-mono">
-                      Member Since
+                      Session Status
+                    </span>
+                    <div className="flex items-center gap-1.5 text-emerald-600 font-semibold">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Authenticated & Active</span>
+                    </div>
+                  </div>
+
+                  <div className="p-3 bg-slate-50 rounded-xl border border-slate-100 space-y-1">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-mono">
+                      Account Created
                     </span>
                     <div className="text-slate-700 font-medium">
                       {memberSince}
@@ -986,7 +918,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
                               <span>Issued On</span>
                             </div>
                             <div className="font-semibold text-slate-800 text-[11px] truncate mt-0.5">
-                              {formatSafeDate(cert.issuedAt, 'en-US', { month: 'short', day: 'numeric', year: 'numeric' }, 'Issued')}
+                              {new Date(cert.issuedAt).toLocaleDateString()}
                             </div>
                           </div>
                         </div>
@@ -1090,7 +1022,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
                     <div className="text-2xl font-bold font-mono text-slate-900">
                       ₹{studentPayments
                         .filter((p) => p.status === 'captured')
-                        .reduce((acc, p) => acc + safeMoney(p.amount), 0)
+                        .reduce((acc, p) => acc + (p.amount || 0), 0)
                         .toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </div>
                   </div>
@@ -1159,16 +1091,13 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
                       <span>Explore Courses</span>
                       <ArrowRight className="w-3.5 h-3.5" />
                     </button>
-                    <a
-                      href="/business-growth-consultation"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        navigate('/business-growth-consultation');
-                      }}
+                    <button
+                      type="button"
+                      onClick={() => navigate('/consultation')}
                       className="px-4 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-xl text-xs font-bold uppercase tracking-wider transition-colors inline-flex items-center gap-2 cursor-pointer"
                     >
                       <span>Book Consultation</span>
-                    </a>
+                    </button>
                   </div>
                 </div>
               ) : (
@@ -1177,24 +1106,21 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
                   {(() => {
                     const coursePayments = studentPayments.filter((p) => p.itemType === 'course');
                     const consultationPayments = studentPayments.filter((p) => p.itemType === 'consultation');
-                    const resourcePayments = studentPayments.filter((p) => p.itemType === 'resource');
                     const displayedPayments =
                       billingSubFilter === 'courses'
                         ? coursePayments
                         : billingSubFilter === 'consultations'
                         ? consultationPayments
-                        : billingSubFilter === 'resources'
-                        ? resourcePayments
                         : studentPayments;
 
                     return (
                       <>
                         <div className="flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-slate-200">
-                          <div className="flex items-center gap-2 flex-wrap">
+                          <div className="flex items-center gap-2">
                             <button
                               type="button"
                               onClick={() => setBillingSubFilter('all')}
-                              className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer border ${
+                              className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer border ${
                                 billingSubFilter === 'all'
                                   ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
                                   : 'bg-white text-slate-600 hover:text-slate-900 border-slate-200 hover:bg-slate-50'
@@ -1205,7 +1131,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
                             <button
                               type="button"
                               onClick={() => setBillingSubFilter('courses')}
-                              className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer border flex items-center gap-1.5 ${
+                              className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer border flex items-center gap-1.5 ${
                                 billingSubFilter === 'courses'
                                   ? 'bg-[#FF6B00] text-white border-[#FF6B00] shadow-xs'
                                   : 'bg-white text-slate-600 hover:text-slate-900 border-slate-200 hover:bg-slate-50'
@@ -1217,7 +1143,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
                             <button
                               type="button"
                               onClick={() => setBillingSubFilter('consultations')}
-                              className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer border flex items-center gap-1.5 ${
+                              className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer border flex items-center gap-1.5 ${
                                 billingSubFilter === 'consultations'
                                   ? 'bg-purple-600 text-white border-purple-600 shadow-xs'
                                   : 'bg-white text-slate-600 hover:text-slate-900 border-slate-200 hover:bg-slate-50'
@@ -1225,18 +1151,6 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
                             >
                               <UserCheck className="w-3.5 h-3.5" />
                               <span>Paid Consultations ({consultationPayments.length})</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setBillingSubFilter('resources')}
-                              className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer border flex items-center gap-1.5 ${
-                                billingSubFilter === 'resources'
-                                  ? 'bg-[#2457D6] text-white border-[#2457D6] shadow-xs'
-                                  : 'bg-white text-slate-600 hover:text-slate-900 border-slate-200 hover:bg-slate-50'
-                              }`}
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              <span>Paid Resources ({resourcePayments.length})</span>
                             </button>
                           </div>
 
@@ -1250,8 +1164,6 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
                             <div className="w-12 h-12 rounded-2xl bg-white border border-slate-200 flex items-center justify-center mx-auto text-slate-400">
                               {billingSubFilter === 'courses' ? (
                                 <BookOpen className="w-6 h-6 text-[#FF6B00]" />
-                              ) : billingSubFilter === 'resources' ? (
-                                <Download className="w-6 h-6 text-[#2457D6]" />
                               ) : (
                                 <UserCheck className="w-6 h-6 text-purple-600" />
                               )}
@@ -1260,59 +1172,47 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
                               <h4 className="text-sm font-bold text-slate-900">
                                 {billingSubFilter === 'courses'
                                   ? 'No Paid Course Purchases Found'
-                                  : billingSubFilter === 'resources'
-                                  ? 'No Paid Resource Purchases Found'
                                   : 'No Paid Consultation Purchases Found'}
                               </h4>
                               <p className="text-xs text-slate-500">
                                 {billingSubFilter === 'courses'
                                   ? 'You have not completed any course masterclass transactions yet.'
-                                  : billingSubFilter === 'resources'
-                                  ? 'You have not completed any paid toolkit or resource purchases yet.'
                                   : 'You have not booked or completed any paid advisory consultation sessions yet.'}
                               </p>
                             </div>
                             <div className="pt-1">
-                              <a
-                                href={billingSubFilter === 'courses' ? '/learn' : billingSubFilter === 'resources' ? '/resources' : '/business-growth-consultation'}
-                                onClick={(e) => {
-                                  e.preventDefault();
-                                  navigate(billingSubFilter === 'courses' ? '/learn' : billingSubFilter === 'resources' ? '/resources' : '/business-growth-consultation');
-                                }}
+                              <button
+                                type="button"
+                                onClick={() => navigate(billingSubFilter === 'courses' ? '/learn' : '/consultation')}
                                 className="px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-[#FF6B00] text-white text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1.5"
                               >
-                                <span>{billingSubFilter === 'courses' ? 'Browse Masterclasses' : billingSubFilter === 'resources' ? 'Explore Resources' : 'Book a Consultation'}</span>
+                                <span>{billingSubFilter === 'courses' ? 'Browse Masterclasses' : 'Book a Consultation'}</span>
                                 <ArrowRight className="w-3.5 h-3.5" />
-                              </a>
+                              </button>
                             </div>
                           </div>
                         ) : (
                           <>
-                            {/* Desktop Table View (>= lg) */}
-                            <div className="hidden lg:block overflow-x-auto rounded-2xl border border-slate-200 bg-white">
+                            <div className="hidden md:block overflow-x-auto">
                               <table className="w-full text-left text-xs border-collapse">
                                 <thead>
-                                  <tr className="border-b border-slate-200 bg-slate-900 text-white font-mono uppercase tracking-wider text-[11px]">
-                                    <th className="py-3.5 px-4">Invoice No</th>
-                                    <th className="py-3.5 px-4">Date</th>
-                                    <th className="py-3.5 px-4">Item / Description</th>
-                                    <th className="py-3.5 px-4">Category</th>
-                                    <th className="py-3.5 px-4">Student ID</th>
-                                    <th className="py-3.5 px-4">Amount Paid</th>
-                                    <th className="py-3.5 px-4">Status</th>
-                                    <th className="py-3.5 px-4 text-right">Actions</th>
+                                  <tr className="border-b border-slate-200 text-slate-500 font-mono uppercase tracking-wider">
+                                    <th className="py-3 px-4">Date</th>
+                                    <th className="py-3 px-4">Description</th>
+                                    <th className="py-3 px-4">Category</th>
+                                    <th className="py-3 px-4">Amount</th>
+                                    <th className="py-3 px-4">Payment Status</th>
+                                    <th className="py-3 px-4">Payment Ref</th>
+                                    <th className="py-3 px-4 text-right">Receipt</th>
                                   </tr>
                                 </thead>
-                                <tbody className="divide-y divide-slate-100 text-slate-700">
+                                <tbody className="divide-y divide-slate-100">
                                   {displayedPayments.map((p) => {
                                     const isCaptured = p.status === 'captured';
                                     const isPending = p.status === 'pending';
+                                    const isFailed = p.status === 'failed';
                                     const isRefunded = p.status === 'refunded';
                                     const isCourse = p.itemType === 'course';
-                                    const isResource = p.itemType === 'resource';
-
-                                    const persistentInvoiceNo = p.invoiceNumber || formatInvoiceNumber(p.createdAt, p.razorpayPaymentId || p.id);
-                                    const displayStudentId = p.studentId || studentId;
 
                                     let formattedDate = 'Recent';
                                     try {
@@ -1328,74 +1228,29 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
 
                                     return (
                                       <tr key={p.id} className="hover:bg-slate-50/80 transition-colors">
-                                        {/* Invoice Number */}
-                                        <td className="py-4 px-4 whitespace-nowrap">
-                                          <div className="flex items-center gap-1.5">
-                                            <span className="font-mono font-bold text-slate-900 text-[11px]">
-                                              {persistentInvoiceNo}
-                                            </span>
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                navigator.clipboard.writeText(persistentInvoiceNo);
-                                                setCopiedInvoiceNumber(persistentInvoiceNo);
-                                                setTimeout(() => setCopiedInvoiceNumber(null), 2000);
-                                              }}
-                                              className="text-slate-400 hover:text-slate-600 cursor-pointer p-0.5"
-                                              title="Copy Invoice Number"
-                                            >
-                                              {copiedInvoiceNumber === persistentInvoiceNo ? (
-                                                <Check className="w-3 h-3 text-emerald-600" />
-                                              ) : (
-                                                <Copy className="w-3 h-3" />
-                                              )}
-                                            </button>
-                                          </div>
-                                        </td>
-
-                                        {/* Date */}
-                                        <td className="py-4 px-4 font-mono text-slate-600 whitespace-nowrap text-[11px]">
+                                        <td className="py-4 px-4 font-mono text-slate-600 whitespace-nowrap">
                                           {formattedDate}
                                         </td>
-
-                                        {/* Item Title */}
                                         <td className="py-4 px-4 font-medium text-slate-900 max-w-xs">
-                                          <div className="truncate font-semibold text-slate-900" title={p.itemTitle || ''}>
-                                            {p.itemTitle || (isResource ? 'Digital Toolkit / Resource' : (isCourse ? 'Course Masterclass' : 'Consultation Session'))}
-                                          </div>
+                                          <div className="truncate font-semibold">{p.itemTitle || (isCourse ? 'Course Masterclass' : 'Consultation Session')}</div>
                                           {p.razorpayOrderId && (
                                             <div className="text-[10px] font-mono text-slate-400 truncate">
                                               Order: {p.razorpayOrderId}
                                             </div>
                                           )}
                                         </td>
-
-                                        {/* Category */}
-                                        <td className="py-4 px-4 whitespace-nowrap">
+                                        <td className="py-4 px-4">
                                           <span className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider inline-flex items-center gap-1 ${
                                             isCourse
                                               ? 'bg-orange-50 text-[#FF6B00] border border-orange-200'
-                                              : isResource
-                                              ? 'bg-blue-50 text-[#2457D6] border border-blue-200'
                                               : 'bg-purple-50 text-purple-700 border border-purple-200'
                                           }`}>
-                                            {isCourse ? 'Course' : isResource ? 'Resource' : 'Consultation'}
+                                            {isCourse ? 'Course' : 'Consultation'}
                                           </span>
                                         </td>
-
-                                        {/* Student ID */}
-                                        <td className="py-4 px-4 whitespace-nowrap">
-                                          <span className="font-mono text-xs font-semibold text-[#2457D6] bg-blue-50 px-2 py-0.5 rounded border border-blue-100">
-                                            {displayStudentId}
-                                          </span>
-                                        </td>
-
-                                        {/* Amount Paid */}
                                         <td className="py-4 px-4 font-mono font-bold text-slate-900 whitespace-nowrap">
-                                          ₹{safeMoney(p.amount).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} {p.currency || 'INR'}
+                                          {p.currency || 'INR'} {p.amount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                                         </td>
-
-                                        {/* Status */}
                                         <td className="py-4 px-4 whitespace-nowrap">
                                           <span
                                             className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider inline-flex items-center gap-1 ${
@@ -1419,100 +1274,74 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
                                                   : 'bg-rose-500'
                                               }`}
                                             />
-                                            <span>{isCaptured ? 'Captured' : p.status}</span>
+                                            <span>{isCaptured ? 'Paid' : p.status}</span>
                                           </span>
                                         </td>
-
-                                        {/* Actions */}
+                                        <td className="py-4 px-4">
+                                          <div className="flex items-center gap-1.5">
+                                            <span className="font-mono text-[11px] text-slate-600 truncate max-w-[110px]" title={p.razorpayPaymentId || p.id}>
+                                              {p.razorpayPaymentId || p.id.slice(0, 12)}
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                const text = p.razorpayPaymentId || p.id;
+                                                navigator.clipboard.writeText(text);
+                                                setCopiedPaymentId(p.id);
+                                                setTimeout(() => setCopiedPaymentId(null), 2000);
+                                              }}
+                                              className="text-slate-400 hover:text-slate-700 transition-colors p-1 cursor-pointer"
+                                              title="Copy Payment ID"
+                                            >
+                                              {copiedPaymentId === p.id ? (
+                                                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                              ) : (
+                                                <Copy className="w-3.5 h-3.5" />
+                                              )}
+                                            </button>
+                                          </div>
+                                        </td>
                                         <td className="py-4 px-4 text-right whitespace-nowrap">
                                           <div className="flex items-center justify-end gap-2">
-                                            {isRefunded ? (
-                                              <>
-                                                <button
-                                                  type="button"
-                                                  onClick={() => {
-                                                    setSelectedInvoicePayment(p);
-                                                    setIsInvoiceModalOpen(true);
-                                                  }}
-                                                  className="px-2.5 py-1.5 rounded-lg border border-rose-200 hover:bg-rose-50 text-rose-700 text-[11px] font-semibold transition-colors inline-flex items-center gap-1 cursor-pointer"
-                                                  title="View Statutory Credit Note"
-                                                >
-                                                  <RotateCcw className="w-3.5 h-3.5 text-rose-600" />
-                                                  <span>Credit Note</span>
-                                                </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setDownloadingReceiptId(p.id);
+                                                try {
+                                                  downloadInvoicePdf({
+                                                    paymentId: p.razorpayPaymentId || p.id,
+                                                    orderId: p.razorpayOrderId,
+                                                    customerName: userProfile?.fullName || currentUser?.user_metadata?.full_name || 'Valued Student',
+                                                    customerEmail: currentUser?.email || '',
+                                                    itemTitle: p.itemTitle || (isCourse ? 'Digital Muid Masterclass' : 'Digital Muid Consultation'),
+                                                    itemType: p.itemType,
+                                                    amount: p.amount,
+                                                    currency: p.currency || 'INR',
+                                                    paymentDate: p.createdAt,
+                                                    status: p.status,
+                                                    invoiceUrl: p.invoiceUrl
+                                                  });
+                                                } finally {
+                                                  setTimeout(() => setDownloadingReceiptId(null), 500);
+                                                }
+                                              }}
+                                              disabled={downloadingReceiptId === p.id}
+                                              className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-[#FF6B00] text-white text-[11px] font-bold uppercase tracking-wider transition-colors inline-flex items-center gap-1.5 cursor-pointer shadow-2xs disabled:opacity-60"
+                                            >
+                                              <Download className="w-3 h-3 text-[#FF6B00] group-hover:text-white" />
+                                              <span>{downloadingReceiptId === p.id ? 'Generating...' : 'Receipt'}</span>
+                                            </button>
 
-                                                <button
-                                                  type="button"
-                                                  onClick={async () => {
-                                                    setDownloadingReceiptId(p.id);
-                                                    try {
-                                                      await paymentService.downloadOfficialCreditNote(p.razorpayPaymentId || p.id);
-                                                    } finally {
-                                                      setDownloadingReceiptId(null);
-                                                    }
-                                                  }}
-                                                  disabled={downloadingReceiptId === p.id}
-                                                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold uppercase tracking-wider transition-colors inline-flex items-center gap-1.5 cursor-pointer shadow-2xs disabled:opacity-60"
-                                                >
-                                                  <Download className="w-3 h-3 text-white" />
-                                                  <span>{downloadingReceiptId === p.id ? 'Loading...' : 'CN PDF'}</span>
-                                                </button>
-                                              </>
-                                            ) : isCaptured || p.status === 'paid' ? (
-                                              <>
-                                                <button
-                                                  type="button"
-                                                  onClick={() => {
-                                                    setSelectedInvoicePayment(p);
-                                                    setIsInvoiceModalOpen(true);
-                                                  }}
-                                                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-700 text-[11px] font-semibold transition-colors inline-flex items-center gap-1 cursor-pointer"
-                                                  title="View Interactive Invoice"
-                                                >
-                                                  <Eye className="w-3.5 h-3.5 text-slate-600" />
-                                                  <span>View</span>
-                                                </button>
-
-                                                <button
-                                                  type="button"
-                                                  onClick={async () => {
-                                                    setDownloadingReceiptId(p.id);
-                                                    try {
-                                                      const res = await paymentService.downloadOfficialInvoice(p.razorpayPaymentId || p.id, persistentInvoiceNo);
-                                                      if (!res.success) {
-                                                        // Fallback to client-side vector PDF
-                                                        downloadInvoicePdf({
-                                                          paymentId: p.razorpayPaymentId || p.id,
-                                                          orderId: p.razorpayOrderId,
-                                                          customerName: userProfile?.fullName || currentUser?.user_metadata?.full_name || 'Valued Student',
-                                                          customerEmail: currentUser?.email || '',
-                                                          customerState: userProfile?.state || undefined,
-                                                          studentId: displayStudentId,
-                                                          itemTitle: p.itemTitle || (isCourse ? 'Digital Muid Masterclass' : 'Digital Muid Consultation'),
-                                                          itemType: p.itemType,
-                                                          amount: p.amount,
-                                                          currency: p.currency || 'INR',
-                                                          paymentDate: p.createdAt,
-                                                          status: p.status,
-                                                          invoiceNumber: persistentInvoiceNo,
-                                                          invoiceUrl: p.invoiceUrl
-                                                        });
-                                                      }
-                                                    } finally {
-                                                      setDownloadingReceiptId(null);
-                                                    }
-                                                  }}
-                                                  disabled={downloadingReceiptId === p.id}
-                                                  className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-[#FF6B00] text-white text-[11px] font-bold uppercase tracking-wider transition-colors inline-flex items-center gap-1.5 cursor-pointer shadow-2xs disabled:opacity-60"
-                                                >
-                                                  <Download className="w-3 h-3 text-[#FF6B00] group-hover:text-white" />
-                                                  <span>{downloadingReceiptId === p.id ? 'Loading...' : 'PDF'}</span>
-                                                </button>
-                                              </>
-                                            ) : (
-                                              <span className="text-[10px] font-mono text-slate-400 italic px-2 py-1">
-                                                Unsettled
-                                              </span>
+                                            {p.invoiceUrl && (
+                                              <a
+                                                href={p.invoiceUrl}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+                                                title="External Invoice"
+                                              >
+                                                <ExternalLink className="w-3.5 h-3.5" />
+                                              </a>
                                             )}
                                           </div>
                                         </td>
@@ -1523,59 +1352,46 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
                               </table>
                             </div>
 
-                            {/* Mobile & Tablet Responsive Cards (< lg) */}
-                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:hidden gap-3">
+                            {/* Mobile Responsive Cards (< md) */}
+                            <div className="grid grid-cols-1 gap-3 md:hidden">
                               {displayedPayments.map((p) => {
                                 const isCaptured = p.status === 'captured';
-                                const isRefunded = p.status === 'refunded';
                                 const isCourse = p.itemType === 'course';
-                                const isResource = p.itemType === 'resource';
-                                const persistentInvoiceNo = p.invoiceNumber || formatInvoiceNumber(p.createdAt, p.razorpayPaymentId || p.id);
-                                const displayStudentId = p.studentId || studentId;
-
-                                const formattedDate = formatSafeDate(
-                                  p.createdAt,
-                                  'en-IN',
-                                  {
-                                    year: 'numeric',
-                                    month: 'short',
-                                    day: 'numeric'
-                                  },
-                                  'Recent'
-                                );
+                                let formattedDate = 'Recent';
+                                try {
+                                  const d = new Date(p.createdAt);
+                                  if (!isNaN(d.getTime())) {
+                                    formattedDate = d.toLocaleDateString('en-IN', {
+                                      year: 'numeric',
+                                      month: 'short',
+                                      day: 'numeric'
+                                    });
+                                  }
+                                } catch {}
 
                                 return (
                                   <div
                                     key={p.id}
-                                    className="p-4 rounded-2xl bg-white border border-slate-200 shadow-2xs space-y-3 min-w-0"
+                                    className="p-4 rounded-2xl bg-slate-50/70 border border-slate-200 space-y-3"
                                   >
                                     <div className="flex items-start justify-between gap-2">
-                                      <div className="min-w-0">
+                                      <div>
                                         <div className="flex items-center gap-2 mb-1">
-                                          <span className="text-[10px] font-mono font-bold text-[#FF6B00] truncate">{persistentInvoiceNo}</span>
-                                          <span className="text-[10px] font-mono text-slate-400">·</span>
-                                          <span className="text-[10px] font-mono text-slate-500 shrink-0">{formattedDate}</span>
+                                          <span className="text-[10px] font-mono text-slate-500">{formattedDate}</span>
+                                          <span className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase tracking-wider ${
+                                            isCourse ? 'bg-orange-50 text-[#FF6B00]' : 'bg-purple-50 text-purple-700'
+                                          }`}>
+                                            {isCourse ? 'Course' : 'Consultation'}
+                                          </span>
                                         </div>
-                                        <h4 className="text-sm font-bold text-slate-900 break-words">
-                                          {p.itemTitle || (isResource ? 'Digital Toolkit / Resource' : (isCourse ? 'Course Masterclass' : 'Consultation Session'))}
-                                        </h4>
-                                        <div className="text-[10px] font-mono text-[#2457D6] font-semibold mt-0.5">
-                                          Student ID: {displayStudentId}
-                                        </div>
+                                        <h4 className="text-sm font-bold text-slate-900">{p.itemTitle || (isCourse ? 'Course Masterclass' : 'Consultation Session')}</h4>
                                       </div>
-                                      <div className="text-right shrink-0">
-                                        <div className="font-mono font-bold text-slate-900 text-sm">
-                                          ₹{safeMoney(p.amount).toLocaleString('en-IN')}
-                                        </div>
-                                        <span className={`px-2 py-0.5 rounded text-[9px] font-mono font-bold uppercase tracking-wider inline-block mt-1 ${
-                                          isCourse ? 'bg-orange-50 text-[#FF6B00]' : isResource ? 'bg-blue-50 text-[#2457D6]' : 'bg-purple-50 text-purple-700'
-                                        }`}>
-                                          {isCourse ? 'Course' : isResource ? 'Resource' : 'Consultation'}
-                                        </span>
-                                      </div>
+                                      <span className="font-mono font-bold text-slate-900 text-sm">
+                                        {p.currency || 'INR'} {p.amount.toLocaleString('en-IN')}
+                                      </span>
                                     </div>
 
-                                    <div className="flex items-center justify-between text-xs pt-2 border-t border-slate-100">
+                                    <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-200/60">
                                       <span
                                         className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
                                           isCaptured
@@ -1583,94 +1399,31 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
                                             : 'bg-slate-100 text-slate-700'
                                         }`}
                                       >
-                                        {isCaptured ? 'Captured' : p.status}
+                                        {p.status}
                                       </span>
 
-                                      <div className="flex items-center gap-2">
-                                        {isRefunded ? (
-                                          <>
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                setSelectedInvoicePayment(p);
-                                                setIsInvoiceModalOpen(true);
-                                              }}
-                                              className="px-2.5 py-1.5 rounded-lg border border-rose-200 hover:bg-rose-50 text-rose-700 text-[11px] font-semibold transition-colors inline-flex items-center gap-1"
-                                            >
-                                              <RotateCcw className="w-3.5 h-3.5" />
-                                              <span>Credit Note</span>
-                                            </button>
-
-                                            <button
-                                              type="button"
-                                              onClick={async () => {
-                                                setDownloadingReceiptId(p.id);
-                                                try {
-                                                  await paymentService.downloadOfficialCreditNote(p.razorpayPaymentId || p.id);
-                                                } finally {
-                                                  setDownloadingReceiptId(null);
-                                                }
-                                              }}
-                                              disabled={downloadingReceiptId === p.id}
-                                              className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-[11px] font-bold uppercase tracking-wider transition-colors inline-flex items-center gap-1.5"
-                                            >
-                                              <Download className="w-3 h-3 text-white" />
-                                              <span>CN</span>
-                                            </button>
-                                          </>
-                                        ) : isCaptured || p.status === 'paid' ? (
-                                          <>
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                setSelectedInvoicePayment(p);
-                                                setIsInvoiceModalOpen(true);
-                                              }}
-                                              className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 text-[11px] font-semibold transition-colors inline-flex items-center gap-1"
-                                            >
-                                              <Eye className="w-3.5 h-3.5" />
-                                              <span>View</span>
-                                            </button>
-
-                                            <button
-                                              type="button"
-                                              onClick={async () => {
-                                                setDownloadingReceiptId(p.id);
-                                                try {
-                                                  const res = await paymentService.downloadOfficialInvoice(p.razorpayPaymentId || p.id, persistentInvoiceNo);
-                                                  if (!res.success) {
-                                                    downloadInvoicePdf({
-                                                      paymentId: p.razorpayPaymentId || p.id,
-                                                      orderId: p.razorpayOrderId,
-                                                      customerName: userProfile?.fullName || currentUser?.user_metadata?.full_name || 'Valued Student',
-                                                      customerEmail: currentUser?.email || '',
-                                                      customerState: userProfile?.state || undefined,
-                                                      studentId: displayStudentId,
-                                                      itemTitle: p.itemTitle || (isCourse ? 'Digital Muid Masterclass' : 'Digital Muid Consultation'),
-                                                      itemType: p.itemType,
-                                                      amount: p.amount,
-                                                      currency: p.currency || 'INR',
-                                                      paymentDate: p.createdAt,
-                                                      status: p.status,
-                                                      invoiceNumber: persistentInvoiceNo,
-                                                      invoiceUrl: p.invoiceUrl
-                                                    });
-                                                  }
-                                                } finally {
-                                                  setDownloadingReceiptId(null);
-                                                }
-                                              }}
-                                              disabled={downloadingReceiptId === p.id}
-                                              className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-[11px] font-bold uppercase tracking-wider transition-colors inline-flex items-center gap-1.5"
-                                            >
-                                              <Download className="w-3 h-3 text-[#FF6B00]" />
-                                              <span>PDF</span>
-                                            </button>
-                                          </>
-                                        ) : (
-                                          <span className="text-[10px] font-mono text-slate-400 italic">Unsettled</span>
-                                        )}
-                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          downloadInvoicePdf({
+                                            paymentId: p.razorpayPaymentId || p.id,
+                                            orderId: p.razorpayOrderId,
+                                            customerName: userProfile?.fullName || currentUser?.user_metadata?.full_name || 'Valued Student',
+                                            customerEmail: currentUser?.email || '',
+                                            itemTitle: p.itemTitle || (isCourse ? 'Digital Muid Masterclass' : 'Digital Muid Consultation'),
+                                            itemType: p.itemType,
+                                            amount: p.amount,
+                                            currency: p.currency || 'INR',
+                                            paymentDate: p.createdAt,
+                                            status: p.status,
+                                            invoiceUrl: p.invoiceUrl
+                                          });
+                                        }}
+                                        className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-[11px] font-bold uppercase tracking-wider transition-colors inline-flex items-center gap-1.5"
+                                      >
+                                        <Download className="w-3 h-3 text-[#FF6B00]" />
+                                        <span>Receipt PDF</span>
+                                      </button>
                                     </div>
                                   </div>
                                 );
@@ -1688,7 +1441,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
         )}
       </div>
 
-      {/* Certificate Celebration Modal */}
+      {/* Certificate Modal */}
       {selectedCertForModal && (
         <CourseCertificateCelebrationModal
           isOpen={Boolean(selectedCertForModal)}
@@ -1699,16 +1452,6 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
           navigate={navigate}
         />
       )}
-
-      {/* Interactive Tax Invoice Modal */}
-      <InvoiceModal
-        isOpen={isInvoiceModalOpen}
-        onClose={() => {
-          setIsInvoiceModalOpen(false);
-          setSelectedInvoicePayment(null);
-        }}
-        paymentRecord={selectedInvoicePayment}
-      />
     </div>
   );
 };

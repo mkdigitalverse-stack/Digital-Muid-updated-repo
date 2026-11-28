@@ -23,22 +23,10 @@ import {
 import { StudentEnrollmentWithCourse, Certificate } from '../types';
 import { CourseCertificateCelebrationModal } from '../components/CourseCertificateCelebrationModal';
 import { downloadCertificatePdf } from '../utils/pdfGenerator';
-import { formatEnrollmentId } from '../utils/studentId';
 
 interface MyCoursesPageProps {
   navigate: (path: string) => void;
 }
-
-const formatSafeDate = (value?: string | null, fallback = 'Recent'): string => {
-  if (!value) return fallback;
-  const d = new Date(value);
-  if (isNaN(d.getTime())) return fallback;
-  try {
-    return d.toLocaleDateString();
-  } catch {
-    return fallback;
-  }
-};
 
 export const MyCoursesPage: React.FC<MyCoursesPageProps> = ({ navigate }) => {
   const {
@@ -74,12 +62,11 @@ export const MyCoursesPage: React.FC<MyCoursesPageProps> = ({ navigate }) => {
   }, [isAuthLoading, currentUser, navigate]);
 
   // Ensure fresh enrollments data on mount
-  const currentUserId = currentUser?.id;
   useEffect(() => {
-    if (currentUserId) {
+    if (currentUser) {
       refreshStudentEnrollments().catch(() => {});
     }
-  }, [currentUserId, refreshStudentEnrollments]);
+  }, [currentUser, refreshStudentEnrollments]);
 
   // Filtered course enrollments
   const filteredEnrollments = useMemo(() => {
@@ -194,11 +181,11 @@ export const MyCoursesPage: React.FC<MyCoursesPageProps> = ({ navigate }) => {
       {/* Filter Tabs (when courses exist) */}
       {studentEnrollments.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 p-1.5 bg-slate-100 rounded-xl border border-slate-200 max-w-full">
+          <div className="flex items-center gap-2 p-1 bg-slate-100 rounded-xl border border-slate-200">
             <button
               type="button"
               onClick={() => setFilter('all')}
-              className={`min-h-[44px] whitespace-nowrap px-3.5 sm:px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
+              className={`px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
                 filter === 'all'
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
@@ -209,7 +196,7 @@ export const MyCoursesPage: React.FC<MyCoursesPageProps> = ({ navigate }) => {
             <button
               type="button"
               onClick={() => setFilter('in-progress')}
-              className={`min-h-[44px] whitespace-nowrap px-3.5 sm:px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
+              className={`px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
                 filter === 'in-progress'
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
@@ -220,7 +207,7 @@ export const MyCoursesPage: React.FC<MyCoursesPageProps> = ({ navigate }) => {
             <button
               type="button"
               onClick={() => setFilter('completed')}
-              className={`min-h-[44px] whitespace-nowrap px-3.5 sm:px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
+              className={`px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
                 filter === 'completed'
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
@@ -231,7 +218,7 @@ export const MyCoursesPage: React.FC<MyCoursesPageProps> = ({ navigate }) => {
             <button
               type="button"
               onClick={() => setFilter('certificates')}
-              className={`min-h-[44px] whitespace-nowrap px-3.5 sm:px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition-all cursor-pointer flex items-center gap-1.5 ${
+              className={`px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition-all cursor-pointer flex items-center gap-1.5 ${
                 filter === 'certificates'
                   ? 'bg-amber-500 text-white shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
@@ -377,19 +364,14 @@ export const MyCoursesPage: React.FC<MyCoursesPageProps> = ({ navigate }) => {
                   </div>
 
                   {/* Enrollment Status & Timestamps */}
-                  <div className="pt-1 flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500 font-interface border-t border-slate-100">
+                  <div className="pt-1 flex items-center justify-between text-[11px] text-slate-500 font-interface border-t border-slate-100">
                     <span className="flex items-center gap-1 text-emerald-600 font-semibold">
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       <span>{item.status === 'active' ? 'Active Access' : item.status}</span>
                     </span>
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-[10px] font-bold text-orange-600 bg-orange-50 px-1.5 py-0.5 rounded border border-orange-200">
-                        {formatEnrollmentId(item.enrollmentId || item.id)}
-                      </span>
-                      <span className="font-mono text-slate-500">
-                        {formatSafeDate(item.enrolledAt)}
-                      </span>
-                    </div>
+                    <span className="font-mono text-slate-500">
+                      Enrolled {new Date(item.enrolledAt).toLocaleDateString()}
+                    </span>
                   </div>
 
                   {/* Progress Bar and Lesson Count */}
@@ -530,7 +512,7 @@ export const MyCoursesPage: React.FC<MyCoursesPageProps> = ({ navigate }) => {
                           <span>Issued On</span>
                         </div>
                         <div className="font-semibold text-slate-800 text-[11px] truncate mt-0.5">
-                          {formatSafeDate(cert.issuedAt, 'Issued')}
+                          {new Date(cert.issuedAt).toLocaleDateString()}
                         </div>
                       </div>
                     </div>

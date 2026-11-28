@@ -181,31 +181,9 @@ export interface Resource {
   leadCaptureRequired?: boolean;
   seoTitle?: string;
   seoDescription?: string;
-  accessType?: 'free' | 'paid';
-  access_type?: 'free' | 'paid'; // alias for DB compatibility
-  price?: number;
-  currency?: string;
   createdAt?: string;
   updatedAt?: string;
   downloadUrl?: string; // alias for UI compatibility
-}
-
-export interface ResourcePurchase {
-  id: string;
-  userId: string;
-  user_id?: string;
-  resourceId: string;
-  resource_id?: string;
-  razorpayOrderId?: string;
-  razorpay_order_id?: string;
-  razorpayPaymentId?: string;
-  razorpay_payment_id?: string;
-  amount: number;
-  currency: string;
-  status: 'active' | 'revoked';
-  purchasedAt: string;
-  purchased_at?: string;
-  createdAt?: string;
 }
 
 export interface CourseLesson {
@@ -402,7 +380,7 @@ export interface AvailabilityRules {
   maxAdvanceDays: number;
 }
 
-export type BookingStatus = 'confirmed' | 'rescheduled' | 'cancelled' | 'completed' | 'reschedule_pending';
+export type BookingStatus = 'confirmed' | 'rescheduled' | 'cancelled' | 'completed';
 
 export interface Booking {
   id: string;
@@ -437,8 +415,6 @@ export interface Booking {
 
 export type LeadStatus = 'New' | 'Contacted' | 'Qualified' | 'Converted' | 'Lost';
 
-export type WebEnquiryStatus = 'New' | 'Contacted' | 'Qualified' | 'Proposal Sent' | 'Won' | 'Lost';
-
 export type LeadSource =
   | 'Contact Form'
   | 'Contact'
@@ -448,44 +424,7 @@ export type LeadSource =
   | 'Consultation Intake Brief'
   | 'Consultation'
   | 'Course Enquiry'
-  | 'Speaking Enquiry'
-  | 'Web Enquiry';
-
-export interface WebEnquiryDetails {
-  projectType: string;
-  businessName: string;
-  businessStage: string;
-  goals: string[];
-  features: string[];
-  contentReadiness: string;
-  existingWebsiteUrl?: string;
-  referenceUrls?: string;
-  timeline: string;
-  readiness: string;
-  decisionMaker: string;
-  additionalRequirements?: string;
-  internalNotes?: string;
-  assignedTo?: string;
-  followUpDate?: string;
-  contactAttempts?: number;
-  webStatus?: WebEnquiryStatus;
-  consentAgreed?: boolean;
-}
-
-export interface WebEnquiry {
-  id: string;
-  referenceId: string;
-  name: string;
-  email: string;
-  phone: string;
-  businessName: string;
-  projectType: string;
-  timeline: string;
-  source: 'Web Enquiry';
-  details: WebEnquiryDetails;
-  status: WebEnquiryStatus;
-  createdAt: string;
-}
+  | 'Speaking Enquiry';
 
 export interface Lead {
   id: string;
@@ -539,14 +478,11 @@ export interface SiteSettings {
 
 export interface UserProfile {
   id: string; // matches auth.users.id
-  studentId?: string | null; // Human-friendly Permanent Student ID (e.g. DM-STU-010001)
   fullName?: string | null;
   avatarUrl?: string | null;
   phone?: string | null;
   headline?: string | null;
   bio?: string | null;
-  state?: string | null; // Place of supply / recipient state for GST compliance
-  billingAddress?: string | null; // Optional billing address for tax invoices
   createdAt: string;
   updatedAt: string;
 }
@@ -565,11 +501,11 @@ export interface LessonProgress {
 export interface PaymentRecord {
   id: string;
   userId: string;
-  studentId?: string | null;
-  invoiceNumber?: string | null;
   itemType: 'course' | 'consultation' | 'subscription' | 'resource';
   itemId?: string | null;
   itemTitle?: string | null;
+  studentId?: string | null;
+  invoiceNumber?: string | null;
   amount: number;
   currency: string;
   razorpayOrderId?: string | null;
@@ -579,81 +515,82 @@ export interface PaymentRecord {
   createdAt: string;
 }
 
-export interface InvoiceSellerInfo {
-  businessName: string;
-  brand: string;
-  gstin: string;
-  stateCode: string;
-  stateName: string;
-  businessAddress: string;
-  coverage: string;
-  supportEmail: string;
-  websiteUrl: string;
-  phone?: string;
+export interface CreateResourceOrderResult {
+  success: boolean;
+  orderId?: string;
+  amount?: number;
+  currency?: string;
+  keyId?: string;
+  resourceId?: string;
+  resourceTitle?: string;
+  error?: string;
 }
 
-export interface InvoiceCustomerInfo {
-  name: string;
-  email: string;
-  phone?: string;
-  studentId: string;
-  state?: string;
-  billingAddress?: string;
+export interface VerifyResourcePaymentResult {
+  success: boolean;
+  verified?: boolean;
+  lead_status?: string;
+  resourceAccessToken?: string;
+  orderId?: string;
+  paymentId?: string;
+  error?: string;
+  [key: string]: any;
 }
 
-export interface InvoicePaymentInfo {
-  gateway: string;
-  paymentId: string;
-  orderId: string;
-  status: string;
-  currency: string;
-  totalAmount: number;
-  baseAmount: number;
-  gstAmount: number;
-  taxRatePercent: number;
-  isInterState: boolean;
-  isExport: boolean;
-  cgstAmount: number;
-  sgstAmount: number;
-  igstAmount: number;
-}
-
-export interface InvoiceItemInfo {
-  title: string;
-  type: string;
-  rawType: string;
-  sacCode: string;
-  sacDescription: string;
-  enrollmentId?: string;
-  quantity: number;
-  unitPrice: number;
-  taxableAmount: number;
-  totalAmount: number;
+export interface RecoverLeadResult {
+  success: boolean;
+  verified?: boolean;
+  payment_verified?: boolean;
+  resourceAccessToken?: string;
+  orderId?: string;
+  paymentId?: string;
+  error?: string;
+  [key: string]: any;
 }
 
 export interface InvoiceModel {
   invoiceNumber: string;
+  paymentId: string;
+  orderId?: string;
+  customerName?: string;
+  customerEmail?: string;
+  customerPhone?: string;
+  customerState?: string;
+  billingAddress?: string;
+  userId?: string;
+  studentId?: string;
+  enrollmentId?: string;
+  itemTitle?: string;
+  itemType?: string;
+  amount: number;
+  currency: string;
   paymentDate: string;
   status: string;
-  seller: InvoiceSellerInfo;
-  customer: InvoiceCustomerInfo;
-  payment: InvoicePaymentInfo;
-  item: InvoiceItemInfo;
+  [key: string]: any;
 }
 
 export interface CreditNoteModel {
-  creditNoteNumber: string; // e.g. CN/26-27/0001 (<= 16 characters)
-  originalInvoiceNumber: string;
-  creditNoteDate: string;
-  reason: string;
-  refundId?: string | null;
+  creditNoteNumber: string;
   paymentId: string;
-  seller: InvoiceSellerInfo;
-  customer: InvoiceCustomerInfo;
-  refundAmount: number;
-  taxAdjustmentAmount: number;
-  baseRefundAmount: number;
+  orderId?: string;
+  customerName?: string;
+  customerEmail?: string;
+  customerPhone?: string;
+  customerState?: string;
+  billingAddress?: string;
+  userId?: string;
+  studentId?: string;
+  enrollmentId?: string;
+  itemTitle?: string;
+  itemType?: string;
+  amount: number;
   currency: string;
+  paymentDate: string;
+  refundDate: string;
+  invoiceNumber?: string;
+  refundId?: string;
+  reason?: string;
+  [key: string]: any;
 }
 
 export interface UserNotification {
@@ -793,45 +730,6 @@ export interface VerifyConsultationPaymentResult {
   warning?: string;
   error?: string;
 }
-
-export interface CreateResourceOrderResult {
-  success: boolean;
-  orderId?: string;
-  amount?: number;
-  currency?: string;
-  keyId?: string;
-  resourceId?: string;
-  resourceTitle?: string;
-  error?: string;
-}
-
-export interface VerifyResourcePaymentResult {
-  success: boolean;
-  verified?: boolean;
-  fulfilled?: boolean;
-  purchase?: ResourcePurchase;
-  paymentDbId?: string;
-  alreadyFulfilled?: boolean;
-  orderId?: string;
-  paymentId?: string;
-  resourceAccessToken?: string;
-  code?: string;
-  retryable?: boolean;
-  lead_status?: 'saved' | 'already_exists' | 'failed' | 'pending' | 'skipped';
-  lead_id?: string | null;
-  error?: string;
-}
-
-export interface RecoverLeadResult {
-  success: boolean;
-  payment_verified?: boolean;
-  lead_status: 'saved' | 'already_exists' | 'failed';
-  lead_id?: string;
-  message?: string;
-  error?: string;
-}
-
-
 
 
 

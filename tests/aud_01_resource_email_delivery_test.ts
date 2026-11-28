@@ -90,8 +90,7 @@ function createMockDb() {
         status: "published",
         access_type: "paid",
         price: 299,
-        currency: "INR",
-        file_url: "supabase://paid-resources/paid/meta-ads-campaign-planner-bundle.zip"
+        currency: "INR"
       },
       {
         id: STANDALONE_UUID,
@@ -100,8 +99,7 @@ function createMockDb() {
         status: "published",
         access_type: "paid",
         price: 499,
-        currency: "INR",
-        file_url: "supabase://paid-resources/paid/standalone-growth-kit.pdf"
+        currency: "INR"
       },
       {
         id: CHILD_BUNDLE_ITEM_UUID,
@@ -110,8 +108,7 @@ function createMockDb() {
         status: "published",
         access_type: "paid",
         price: 499,
-        currency: "INR",
-        file_url: "supabase://paid-resources/paid/ad-budget-break-even-calculator.xlsx"
+        currency: "INR"
       }
     ],
     profiles: [

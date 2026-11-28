@@ -3,7 +3,6 @@ import React from 'react';
 interface MarkdownRendererProps {
   content: string;
   className?: string;
-  dark?: boolean;
 }
 
 /**
@@ -11,10 +10,8 @@ interface MarkdownRendererProps {
  * Supports H1-H4, blockquotes, lists, links, bold, italics, inline code,
  * fenced code blocks, and horizontal dividers without any unsafe innerHTML.
  */
-export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, className = '', dark = false }) => {
+export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, className = '' }) => {
   if (!content) return null;
-
-  const isDark = dark || className.includes('dark');
 
   // Helper to parse inline styles (bold, italic, inline code, links)
   const parseInline = (text: string): React.ReactNode[] => {
@@ -73,7 +70,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, cla
         );
       } else if (first.type === 'bold') {
         tokens.push(
-          <strong key={`bold-${keyIdx++}`} className={`font-bold ${isDark ? 'text-white' : 'text-slate-900'}`}>
+          <strong key={`bold-${keyIdx++}`} className="font-bold text-slate-900 dark:text-white">
             {first.match[2]}
           </strong>
         );
@@ -87,112 +84,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, cla
         tokens.push(
           <code
             key={`code-${keyIdx++}`}
-            className={`px-1.5 py-0.5 rounded-md font-mono text-xs border ${isDark ? 'bg-slate-800 text-slate-200 border-slate-700' : 'bg-slate-100 text-slate-800 border-slate-200'}`}
-          >
-            {first.match[1]}
-          </code>
-        );
-      }
-
-      remaining = remaining.substring(first.index + first.match[0].length);
-    }
-
-    return tokens;
-  };
-
-  // Helper to parse H1 inline styles with support for exactly one orange-highlighted word (#F59E0B)
-  const parseH1Inline = (text: string, isDark: boolean): React.ReactNode[] => {
-    // If not dark mode, strip custom highlight markers and use standard inline parser
-    if (!isDark) {
-      const sanitized = text.replace(/(==|::)(.*?)\1/g, '$2');
-      return parseInline(sanitized);
-    }
-
-    const tokens: React.ReactNode[] = [];
-    let remaining = text;
-    let keyIdx = 0;
-    let orangeApplied = false;
-
-    while (remaining.length > 0) {
-      // 1. Highlight syntax: ==word== or ::word::
-      const markMatch = remaining.match(/(==|::)(.*?)\1/);
-      // 2. Bold: **word** or __word__
-      const boldMatch = remaining.match(/(\*\*|__)(.*?)\1/);
-      // 3. Links: [text](url)
-      const linkMatch = remaining.match(/\[(.*?)\]\((https?:\/\/[^\s)]+|\/[^\s)]+)\)/);
-      // 4. Code: `text`
-      const codeMatch = remaining.match(/`([^`]+)`/);
-
-      const matches = [
-        markMatch ? { type: 'mark', match: markMatch, index: markMatch.index! } : null,
-        boldMatch ? { type: 'bold', match: boldMatch, index: boldMatch.index! } : null,
-        linkMatch ? { type: 'link', match: linkMatch, index: linkMatch.index! } : null,
-        codeMatch ? { type: 'code', match: codeMatch, index: codeMatch.index! } : null,
-      ].filter((m): m is { type: string; match: RegExpMatchArray; index: number } => m !== null);
-
-      if (matches.length === 0) {
-        tokens.push(remaining);
-        break;
-      }
-
-      matches.sort((a, b) => a.index - b.index);
-      const first = matches[0];
-
-      if (first.index > 0) {
-        tokens.push(remaining.substring(0, first.index));
-      }
-
-      if (first.type === 'mark') {
-        if (!orangeApplied) {
-          tokens.push(
-            <span key={`h1-mark-${keyIdx++}`} className="text-[#F59E0B] font-bold">
-              {first.match[2]}
-            </span>
-          );
-          orangeApplied = true;
-        } else {
-          // Exactly one word is orange; subsequent marked words render in primary heading color
-          tokens.push(
-            <span key={`h1-mark-${keyIdx++}`} className="font-bold text-blue-400">
-              {first.match[2]}
-            </span>
-          );
-        }
-      } else if (first.type === 'bold') {
-        if (!orangeApplied) {
-          tokens.push(
-            <span key={`h1-bold-${keyIdx++}`} className="text-[#F59E0B] font-bold">
-              {first.match[2]}
-            </span>
-          );
-          orangeApplied = true;
-        } else {
-          tokens.push(
-            <strong key={`h1-bold-${keyIdx++}`} className="font-bold text-blue-200">
-              {first.match[2]}
-            </strong>
-          );
-        }
-      } else if (first.type === 'link') {
-        const linkText = first.match[1];
-        const linkUrl = first.match[2];
-        const isExternal = linkUrl.startsWith('http');
-        tokens.push(
-          <a
-            key={`h1-link-${keyIdx++}`}
-            href={linkUrl}
-            target={isExternal ? '_blank' : undefined}
-            rel={isExternal ? 'noopener noreferrer' : undefined}
-            className="text-blue-300 hover:text-blue-200 underline underline-offset-2 transition-colors"
-          >
-            {linkText || linkUrl}
-          </a>
-        );
-      } else if (first.type === 'code') {
-        tokens.push(
-          <code
-            key={`h1-code-${keyIdx++}`}
-            className="px-1.5 py-0.5 rounded-md font-mono text-xs border bg-slate-800 text-slate-200 border-slate-700"
+            className="px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 font-mono text-xs border border-slate-200 dark:border-slate-700"
           >
             {first.match[1]}
           </code>
@@ -248,7 +140,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, cla
     // 3. Headings
     if (trimmed.startsWith('#### ')) {
       blocks.push(
-        <h4 key={`h4-${i}`} className={`text-base sm:text-lg font-display font-bold ${isDark ? 'text-blue-300' : 'text-slate-900'} pt-4 pb-1`}>
+        <h4 key={`h4-${i}`} className="text-base sm:text-lg font-display font-bold text-slate-900 dark:text-white pt-4 pb-1">
           {parseInline(trimmed.replace('#### ', ''))}
         </h4>
       );
@@ -258,7 +150,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, cla
 
     if (trimmed.startsWith('### ')) {
       blocks.push(
-        <h3 key={`h3-${i}`} className={`text-xl sm:text-2xl font-display font-bold ${isDark ? 'text-blue-300 border-slate-800' : 'text-slate-900 border-slate-100'} pt-6 pb-2 border-b`}>
+        <h3 key={`h3-${i}`} className="text-xl sm:text-2xl font-display font-bold text-slate-900 dark:text-white pt-6 pb-2 border-b border-slate-100 dark:border-slate-800">
           {parseInline(trimmed.replace('### ', ''))}
         </h3>
       );
@@ -268,7 +160,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, cla
 
     if (trimmed.startsWith('## ')) {
       blocks.push(
-        <h2 key={`h2-${i}`} className={`text-2xl sm:text-3xl font-display font-bold ${isDark ? 'text-blue-300 border-slate-800' : 'text-slate-900 border-slate-200'} pt-8 pb-2.5 border-b`}>
+        <h2 key={`h2-${i}`} className="text-2xl sm:text-3xl font-display font-bold text-slate-900 dark:text-white pt-8 pb-2.5 border-b border-slate-200 dark:border-slate-800">
           {parseInline(trimmed.replace('## ', ''))}
         </h2>
       );
@@ -278,8 +170,8 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, cla
 
     if (trimmed.startsWith('# ')) {
       blocks.push(
-        <h1 key={`h1-${i}`} className={`text-3xl sm:text-4xl font-display font-bold ${isDark ? 'text-blue-400' : 'text-slate-900'} pt-8 pb-3`}>
-          {parseH1Inline(trimmed.replace('# ', ''), isDark)}
+        <h1 key={`h1-${i}`} className="text-3xl sm:text-4xl font-display font-bold text-slate-900 dark:text-white pt-8 pb-3">
+          {parseInline(trimmed.replace('# ', ''))}
         </h1>
       );
       i++;
@@ -289,7 +181,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, cla
     // 4. Horizontal Divider: --- or ***
     if (trimmed === '---' || trimmed === '***' || trimmed === '___') {
       blocks.push(
-        <hr key={`hr-${i}`} className={`my-8 border-t ${isDark ? 'border-slate-800' : 'border-slate-200'}`} />
+        <hr key={`hr-${i}`} className="my-8 border-t border-slate-200 dark:border-slate-800" />
       );
       i++;
       continue;
@@ -305,7 +197,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, cla
       blocks.push(
         <blockquote
           key={`quote-${i}`}
-          className={`my-5 pl-4 sm:pl-6 py-2 border-l-4 border-[#1877F2] ${isDark ? 'bg-blue-950/20 text-slate-300' : 'bg-blue-50/50 text-slate-700'} rounded-r-xl italic text-sm sm:text-base leading-relaxed`}
+          className="my-5 pl-4 sm:pl-6 py-2 border-l-4 border-[#1877F2] bg-blue-50/50 dark:bg-blue-950/20 rounded-r-xl italic text-slate-700 dark:text-slate-300 text-sm sm:text-base leading-relaxed"
         >
           {quoteLines.map((ql, qIdx) => (
             <p key={qIdx} className="my-1">
@@ -325,7 +217,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, cla
         i++;
       }
       blocks.push(
-        <ul key={`ul-${i}`} className={`my-4 pl-6 list-disc space-y-2 ${isDark ? 'text-slate-300' : 'text-slate-700'} text-sm sm:text-base leading-relaxed marker:text-[#1877F2]`}>
+        <ul key={`ul-${i}`} className="my-4 pl-6 list-disc space-y-2 text-slate-700 dark:text-slate-300 text-sm sm:text-base leading-relaxed marker:text-[#1877F2]">
           {listItems.map((item, itemIdx) => (
             <li key={itemIdx}>{parseInline(item)}</li>
           ))}
@@ -342,7 +234,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, cla
         i++;
       }
       blocks.push(
-        <ol key={`ol-${i}`} className={`my-4 pl-6 list-decimal space-y-2 ${isDark ? 'text-slate-300' : 'text-slate-700'} text-sm sm:text-base leading-relaxed marker:font-bold marker:text-[#1877F2]`}>
+        <ol key={`ol-${i}`} className="my-4 pl-6 list-decimal space-y-2 text-slate-700 dark:text-slate-300 text-sm sm:text-base leading-relaxed marker:font-bold marker:text-[#1877F2]">
           {listItems.map((item, itemIdx) => (
             <li key={itemIdx}>{parseInline(item)}</li>
           ))}
@@ -371,7 +263,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, cla
     }
 
     blocks.push(
-      <p key={`p-${i}`} className={`my-4 ${isDark ? 'text-slate-300' : 'text-slate-700'} text-sm sm:text-base leading-relaxed font-interface`}>
+      <p key={`p-${i}`} className="my-4 text-slate-700 dark:text-slate-300 text-sm sm:text-base leading-relaxed font-interface">
         {parseInline(paraLines.join(' '))}
       </p>
     );

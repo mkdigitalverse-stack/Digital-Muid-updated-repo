@@ -44,12 +44,11 @@ export const MyConsultationsPage: React.FC<MyConsultationsPageProps> = ({ naviga
   }, [isAuthLoading, currentUser, navigate]);
 
   // Load fresh bookings on mount
-  const currentUserId = currentUser?.id;
   useEffect(() => {
-    if (currentUserId) {
+    if (currentUser) {
       refreshStudentBookings().catch(() => {});
     }
-  }, [currentUserId, refreshStudentBookings]);
+  }, [currentUser, refreshStudentBookings]);
 
   const handleManualRefresh = async () => {
     setIsRefreshing(true);
@@ -74,9 +73,9 @@ export const MyConsultationsPage: React.FC<MyConsultationsPageProps> = ({ naviga
     return studentBookings
       .filter(isBookingUpcoming)
       .sort((a, b) => {
-        const dateDiff = (a.date || '').localeCompare(b.date || '');
+        const dateDiff = a.date.localeCompare(b.date);
         if (dateDiff !== 0) return dateDiff;
-        return (a.time || '').localeCompare(b.time || '');
+        return a.time.localeCompare(b.time);
       });
   }, [studentBookings]);
 
@@ -84,9 +83,9 @@ export const MyConsultationsPage: React.FC<MyConsultationsPageProps> = ({ naviga
     return studentBookings
       .filter((b) => !isBookingUpcoming(b))
       .sort((a, b) => {
-        const dateDiff = (b.date || '').localeCompare(a.date || '');
+        const dateDiff = b.date.localeCompare(a.date);
         if (dateDiff !== 0) return dateDiff;
-        return (b.time || '').localeCompare(a.time || '');
+        return b.time.localeCompare(a.time);
       });
   }, [studentBookings]);
 
@@ -145,7 +144,6 @@ export const MyConsultationsPage: React.FC<MyConsultationsPageProps> = ({ naviga
         const month = parseInt(parts[1], 10) - 1;
         const day = parseInt(parts[2], 10);
         const d = new Date(year, month, day);
-        if (isNaN(d.getTime())) return dateStr;
         return d.toLocaleDateString('en-US', {
           weekday: 'short',
           month: 'short',
@@ -208,17 +206,14 @@ export const MyConsultationsPage: React.FC<MyConsultationsPageProps> = ({ naviga
           >
             <RefreshCw className={`w-4 h-4 ${isRefreshing || isBookingsLoading ? 'animate-spin text-[#FF6B00]' : ''}`} />
           </button>
-          <a
-            href="/business-growth-consultation"
-            onClick={(e) => {
-              e.preventDefault();
-              navigate('/business-growth-consultation');
-            }}
+          <button
+            type="button"
+            onClick={() => navigate('/consultation')}
             className="px-5 py-2.5 bg-[#FF6B00] hover:bg-[#e66000] text-white rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer shadow-sm shadow-[#FF6B00]/20"
           >
             <CalendarClock className="w-4 h-4" />
             <span>Book New Session</span>
-          </a>
+          </button>
         </div>
       </div>
 
@@ -282,12 +277,12 @@ export const MyConsultationsPage: React.FC<MyConsultationsPageProps> = ({ naviga
       </div>
 
       {/* 3. Filter Tabs */}
-      <div className="flex flex-wrap items-center justify-between border-b border-slate-200 pb-3 gap-4">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="flex items-center justify-between border-b border-slate-200 pb-3 gap-4">
+        <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => setActiveTab('upcoming')}
-            className={`min-h-[44px] whitespace-nowrap px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
+            className={`px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
               activeTab === 'upcoming'
                 ? 'bg-[#0F172A] text-white shadow-xs'
                 : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
@@ -298,7 +293,7 @@ export const MyConsultationsPage: React.FC<MyConsultationsPageProps> = ({ naviga
           <button
             type="button"
             onClick={() => setActiveTab('past')}
-            className={`min-h-[44px] whitespace-nowrap px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
+            className={`px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
               activeTab === 'past'
                 ? 'bg-[#0F172A] text-white shadow-xs'
                 : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
@@ -309,7 +304,7 @@ export const MyConsultationsPage: React.FC<MyConsultationsPageProps> = ({ naviga
           <button
             type="button"
             onClick={() => setActiveTab('all')}
-            className={`min-h-[44px] whitespace-nowrap px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
+            className={`px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
               activeTab === 'all'
                 ? 'bg-[#0F172A] text-white shadow-xs'
                 : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
@@ -353,18 +348,15 @@ export const MyConsultationsPage: React.FC<MyConsultationsPageProps> = ({ naviga
           </div>
 
           <div className="pt-2">
-            <a
-              href="/business-growth-consultation"
-              onClick={(e) => {
-                e.preventDefault();
-                navigate('/business-growth-consultation');
-              }}
+            <button
+              type="button"
+              onClick={() => navigate('/consultation')}
               className="px-6 py-3 bg-[#FF6B00] hover:bg-[#e66000] text-white rounded-xl text-xs font-bold uppercase tracking-widest transition-all inline-flex items-center gap-2 cursor-pointer shadow-md shadow-[#FF6B00]/20"
             >
               <Video className="w-4 h-4" />
               <span>Book Strategy Session</span>
               <ArrowRight className="w-3.5 h-3.5" />
-            </a>
+            </button>
           </div>
         </div>
       ) : (
@@ -504,17 +496,14 @@ export const MyConsultationsPage: React.FC<MyConsultationsPageProps> = ({ naviga
                         <span>Open Meet Room</span>
                       </a>
                     )}
-                    <a
-                      href="/business-growth-consultation"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        navigate('/business-growth-consultation');
-                      }}
-                      className="text-xs font-bold text-[#FF6B00] hover:text-[#e66000] flex items-center gap-1 cursor-pointer"
+                    <button
+                      type="button"
+                      onClick={() => navigate('/consultation')}
+                      className="text-xs font-bold text-[#FF6B00] hover:text-[#e66000] flex items-center gap-1"
                     >
                       <span>Book Another</span>
                       <ArrowRight className="w-3.5 h-3.5" />
-                    </a>
+                    </button>
                   </div>
                 </div>
               </div>

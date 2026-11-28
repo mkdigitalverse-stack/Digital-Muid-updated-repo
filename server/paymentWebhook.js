@@ -3,14 +3,8 @@ import {
   isWebhookConfigured,
   getRazorpayClient
 } from "./razorpay.js";
-import { getSupabaseServerClient, isValidUUID } from "./supabaseServer.js";
-import {
-  calculateAuthoritativeCoursePrice,
-  fulfillCourseEnrollment,
-  fulfillResourcePurchase,
-  fulfillConsultationPayment,
-  toPaiseStrict
-} from "./paymentFulfillment.js";
+import { isValidUUID } from "./supabaseServer.js";
+import { fulfillCourseEnrollment } from "./paymentFulfillment.js";
 
 /**
  * Handles incoming Razorpay webhook notifications.
@@ -106,247 +100,65 @@ export async function handleRazorpayWebhook(req, res) {
           `[Razorpay Webhook] Cryptographically verified event: ${event} (orderId: ${orderId}, paymentId: ${paymentId})`
         );
 
-        // Attempt asynchronous enrollment / resource fulfillment
+        // Attempt asynchronous enrollment fulfillment (Phase 2K-E)
         let fulfillmentOutcome = { fulfilled: false };
         try {
-          // Authoritative order retrieval: check signed payload order entity first, then query gateway SDK if needed
-          let authoritativeOrder = null;
-          let orderEntityMismatch = false;
-          const payloadOrderEntity = payload?.payload?.order?.entity;
-          if (payloadOrderEntity?.id) {
-            if (orderId && payloadOrderEntity.id === orderId) {
-              authoritativeOrder = payloadOrderEntity;
-            } else {
-              orderEntityMismatch = true;
-            }
-          }
+          const notes = paymentEntity?.notes || payload?.payload?.order?.entity?.notes || {};
+          let courseId = notes.courseId;
+          let userId = notes.userId;
 
-          const razorpay = getRazorpayClient();
-          const needsOrderFetch = Boolean(orderId && !authoritativeOrder && !orderEntityMismatch);
-
-          if (needsOrderFetch && razorpay) {
-            try {
-              authoritativeOrder = await razorpay.orders.fetch(orderId);
-            } catch (fetchErr) {
-              console.warn("[Razorpay Webhook] Authoritative order fetch from gateway failed:", fetchErr?.error?.description || fetchErr?.message || "Order not found");
-            }
-          }
-
-          // Fail closed whenever Razorpay client is unavailable or authoritative order cannot be retrieved/verified
-          const hasAuthoritativeOrder = Boolean(razorpay && authoritativeOrder && !orderEntityMismatch);
-          const trustedNotes = hasAuthoritativeOrder ? (authoritativeOrder?.notes || {}) : {};
-
-          const courseId = trustedNotes.courseId;
-          const resourceId = trustedNotes.resourceId;
-          const itemType = trustedNotes.itemType;
-          const normalizedItemType = String(itemType || "").trim().toLowerCase();
-          const userId = trustedNotes.userId;
-
-          const rawPaymentAmount = paymentEntity?.amount;
-          const amountInPaise =
-            (typeof rawPaymentAmount === "number" ||
-              (typeof rawPaymentAmount === "string" && rawPaymentAmount.trim() !== ""))
-              ? Number(rawPaymentAmount)
-              : NaN;
-          const rawOrderAmount = authoritativeOrder?.amount;
-          const orderAmountInPaise =
-            (typeof rawOrderAmount === "number" ||
-              (typeof rawOrderAmount === "string" && rawOrderAmount.trim() !== ""))
-              ? Number(rawOrderAmount)
-              : NaN;
-          const amountInRupees = Number.isSafeInteger(amountInPaise) ? amountInPaise / 100 : NaN;
-          const currency = String(paymentEntity?.currency || "").trim().toUpperCase();
-
-          const isPaymentCaptured = Boolean(
-            paymentEntity &&
-            paymentId &&
-            paymentEntity.id === paymentId &&
-            String(paymentEntity.status || "").toLowerCase() === "captured"
-          );
-          const isOrderRelationshipValid = Boolean(
-            paymentEntity?.order_id &&
-            orderId &&
-            paymentEntity.order_id === orderId &&
-            !orderEntityMismatch &&
-            authoritativeOrder &&
-            authoritativeOrder.id === orderId
-          );
-          const isCurrencyValid = Boolean(
-            currency === "INR" &&
-            authoritativeOrder &&
-            String(authoritativeOrder.currency || "").toUpperCase() === "INR"
-          );
-          const isAmountValid = Boolean(
-            Number.isSafeInteger(amountInPaise) &&
-            amountInPaise > 0 &&
-            Number.isSafeInteger(orderAmountInPaise) &&
-            orderAmountInPaise > 0 &&
-            amountInPaise === orderAmountInPaise
-          );
-
-          if (!hasAuthoritativeOrder) {
-            console.warn(
-              `[Razorpay Webhook] Rejected fulfillment for ${event} (order ${orderId?.slice(0, 14) || "missing"}): Authoritative order or Razorpay client unavailable.`
-            );
-          } else if (normalizedItemType === "resource") {
-            if (!orderId || !paymentId || !paymentEntity) {
-              console.warn("[Razorpay Webhook] Resource rejected: Missing order ID, payment ID, or payment entity.");
-            } else if (!isPaymentCaptured) {
-              console.warn(`[Razorpay Webhook] Resource rejected: Payment ${paymentId?.slice(0, 14)} is not in confirmed captured status (status=${paymentEntity?.status}).`);
-            } else if (!isOrderRelationshipValid) {
-              console.warn(`[Razorpay Webhook] Resource rejected: Payment order_id mismatch for order ${orderId?.slice(0, 14)}...`);
-            } else if (!isCurrencyValid) {
-              console.warn(`[Razorpay Webhook] Resource rejected: Currency mismatch (expected INR, received ${currency}).`);
-            } else if (!isAmountValid) {
-              console.warn(`[Razorpay Webhook] Resource rejected: Amount mismatch (order: ${authoritativeOrder?.amount}, payment: ${amountInPaise}).`);
-            } else if (!resourceId || typeof resourceId !== "string" || !resourceId.trim()) {
-              console.warn("[Razorpay Webhook] Resource rejected: Missing resourceId in authoritative order notes.");
-            } else {
-              fulfillmentOutcome = await fulfillResourcePurchase({
-                userId: isValidUUID(userId) ? String(userId).trim() : null,
-                resourceId: resourceId.trim(),
-                amount: amountInRupees,
-                currency,
-                orderId,
-                paymentId,
-                customerName: trustedNotes.customerName || "",
-                customerEmail: trustedNotes.customerEmail || paymentEntity?.email || "",
-                customerPhone: trustedNotes.customerPhone || paymentEntity?.contact || "",
-                resourceTitle: trustedNotes.resourceTitle || ""
-              });
-
-              console.log(
-                `[Razorpay Webhook] Resource fulfillment result for payment ${paymentId?.slice(0, 14)}...: fulfilled=${Boolean(fulfillmentOutcome.fulfilled)}, already_fulfilled=${Boolean(fulfillmentOutcome.already_fulfilled)}`
-              );
-            }
-          } else if (normalizedItemType === "consultation") {
-            const customerEmail = String(trustedNotes.customerEmail || paymentEntity?.email || "").trim();
-            const customerName = String(trustedNotes.customerName || "").trim();
-            const customerPhone = String(trustedNotes.customerPhone || paymentEntity?.contact || "").trim();
-            const bookingDate = String(trustedNotes.bookingDate || trustedNotes.date || "").trim();
-            const bookingTime = String(trustedNotes.bookingTime || trustedNotes.time || "").trim();
-
-            if (!orderId || !paymentId || !paymentEntity) {
-              console.warn("[Razorpay Webhook] Consultation rejected: Missing order ID, payment ID, or payment entity.");
-            } else if (!isPaymentCaptured) {
-              console.warn(`[Razorpay Webhook] Consultation rejected: Payment ${paymentId?.slice(0, 14)} is not in confirmed captured status.`);
-            } else if (!isOrderRelationshipValid) {
-              console.warn(`[Razorpay Webhook] Consultation rejected: Payment order_id does not match order ${orderId?.slice(0, 14)}...`);
-            } else if (!isCurrencyValid) {
-              console.warn(`[Razorpay Webhook] Consultation rejected: Currency mismatch (expected INR, received ${currency})`);
-            } else if (!isAmountValid) {
-              console.warn(`[Razorpay Webhook] Consultation rejected: Amount mismatch (order: ${authoritativeOrder?.amount}, payment: ${amountInPaise})`);
-            } else if (!customerEmail || !bookingDate || !bookingTime) {
-              console.warn(`[Razorpay Webhook] Consultation rejected: Missing required booking schedule or email metadata.`);
-            } else {
-              fulfillmentOutcome = await fulfillConsultationPayment({
-                userId: isValidUUID(userId) ? String(userId).trim() : null,
-                bookingDetails: {
-                  customerName: customerName || "Valued Client",
-                  customerEmail,
-                  customerPhone,
-                  businessName: String(trustedNotes.businessName || "").trim(),
-                  primaryChallenge: String(trustedNotes.primaryChallenge || "Business Growth Strategy").trim(),
-                  desiredOutcome: String(trustedNotes.desiredOutcome || "").trim(),
-                  website: trustedNotes.website ? String(trustedNotes.website).trim() : null,
-                  linkedin: trustedNotes.linkedin ? String(trustedNotes.linkedin).trim() : null,
-                  date: bookingDate,
-                  time: bookingTime
-                },
-                orderId,
-                paymentId,
-                amount: amountInRupees,
-                currency: currency,
-                productId: trustedNotes.productId || "31bbb9bf-ce10-4da4-a517-dfc673f9b875"
-              });
-
-              console.log(
-                `[Razorpay Webhook] Consultation fulfillment outcome for payment ${paymentId?.slice(0, 14)}...: fulfilled=${Boolean(fulfillmentOutcome.fulfilled)}, already_fulfilled=${Boolean(fulfillmentOutcome.already_fulfilled)}`
-              );
-            }
-          } else if (normalizedItemType === "course") {
-            if (!courseId || !userId || !isValidUUID(courseId) || !isValidUUID(userId) || !paymentId || !orderId) {
-              console.warn(`[Razorpay Webhook] Course rejected: Missing or invalid courseId/userId/orderId/paymentId.`);
-            } else if (!paymentEntity || !isPaymentCaptured) {
-              console.warn(`[Razorpay Webhook] Course rejected: Payment ${paymentId?.slice(0, 14)} is not in confirmed captured status (status=${paymentEntity?.status}).`);
-            } else if (!isOrderRelationshipValid) {
-              console.warn(`[Razorpay Webhook] Course rejected: Payment order_id mismatch for order ${orderId?.slice(0, 14)}...`);
-            } else if (!isCurrencyValid) {
-              console.warn(`[Razorpay Webhook] Course rejected: Currency mismatch (expected INR, received ${currency}).`);
-            } else if (!isAmountValid) {
-              console.warn(`[Razorpay Webhook] Course rejected: Amount mismatch (order: ${authoritativeOrder?.amount}, payment: ${amountInPaise}).`);
-            } else {
-              const supabaseServer = getSupabaseServerClient();
-              if (!supabaseServer) {
-                console.warn("[Razorpay Webhook] Course rejected: Database service client is unavailable.");
-              } else {
-                const { data: courseRecord, error: courseErr } = await supabaseServer
-                  .from("courses")
-                  .select("id, slug, title, price, offer_price, offer_expires_at, currency, status")
-                  .eq("id", courseId)
-                  .maybeSingle();
-
-                const courseStatus = String(courseRecord?.status || "").trim().toLowerCase();
-                if (courseErr || !courseRecord || courseStatus !== "published") {
-                  console.warn(`[Razorpay Webhook] Course rejected: Course ${courseId} is not found or not published (status=${courseStatus || "missing"}).`);
-                } else {
-                  const { effectivePrice, currency: courseCurrency } = calculateAuthoritativeCoursePrice(courseRecord);
-                  const expectedCoursePaise = toPaiseStrict(effectivePrice);
-                  if (
-                    !expectedCoursePaise ||
-                    currency !== courseCurrency ||
-                    amountInPaise !== expectedCoursePaise
-                  ) {
-                    console.warn(
-                      `[Razorpay Webhook] Course rejected: Price/currency mismatch (expected ${courseCurrency} ${expectedCoursePaise} paise, got ${currency} ${amountInPaise} paise).`
-                    );
-                  } else {
-                    const studentEmail = String(trustedNotes.customerEmail || paymentEntity?.email || "").trim() || null;
-                    const studentName = String(trustedNotes.customerName || "").trim() || null;
-
-                    fulfillmentOutcome = await fulfillCourseEnrollment({
-                      userId: String(userId).trim(),
-                      courseId: String(courseId).trim(),
-                      amount: expectedCoursePaise / 100,
-                      currency,
-                      orderId,
-                      paymentId,
-                      studentEmail,
-                      studentName
-                    });
-
-                    console.log(
-                      `[Razorpay Webhook] Course fulfillment result for payment ${paymentId}: fulfilled=${Boolean(fulfillmentOutcome.fulfilled)}, already_fulfilled=${Boolean(fulfillmentOutcome.already_fulfilled)}`
-                    );
-                  }
+          // If notes are not directly attached to payment entity, fetch order from gateway if orderId exists
+          if ((!courseId || !userId) && orderId) {
+            const razorpay = getRazorpayClient();
+            if (razorpay) {
+              try {
+                const fetchedOrder = await razorpay.orders.fetch(orderId);
+                if (fetchedOrder?.notes) {
+                  courseId = courseId || fetchedOrder.notes.courseId;
+                  userId = userId || fetchedOrder.notes.userId;
                 }
+              } catch (fetchErr) {
+                console.warn("[Razorpay Webhook] Failed to fetch order notes from gateway:", fetchErr?.message);
               }
             }
+          }
+
+          if (
+            courseId &&
+            userId &&
+            isValidUUID(courseId) &&
+            isValidUUID(userId) &&
+            paymentId &&
+            orderId
+          ) {
+            const amountInPaise =
+              paymentEntity?.amount || payload?.payload?.order?.entity?.amount || 0;
+            const amountInRupees = amountInPaise / 100;
+            const currency = (
+              paymentEntity?.currency ||
+              payload?.payload?.order?.entity?.currency ||
+              "INR"
+            ).toUpperCase();
+
+            fulfillmentOutcome = await fulfillCourseEnrollment({
+              userId,
+              courseId,
+              amount: amountInRupees,
+              currency,
+              orderId,
+              paymentId
+            });
+
+            console.log(
+              `[Razorpay Webhook] Fulfillment result for payment ${paymentId}: fulfilled=${fulfillmentOutcome.fulfilled}, already_fulfilled=${fulfillmentOutcome.already_fulfilled}`
+            );
           } else {
             console.warn(
-              `[Razorpay Webhook] Rejected webhook event due to missing or unrecognized authoritative order itemType='${itemType || "missing"}': courseId=${courseId}, resourceId=${resourceId}, userId=${userId}, paymentId=${paymentId}`
+              `[Razorpay Webhook] Insufficient trusted metadata to auto-fulfill webhook event: courseId=${courseId}, userId=${userId}, paymentId=${paymentId}`
             );
           }
         } catch (fErr) {
           console.error("[Razorpay Webhook] Error executing webhook fulfillment:", fErr?.message || fErr);
-          fulfillmentOutcome = {
-            fulfilled: false,
-            retryable: true,
-            code: "RPC_UNAVAILABLE",
-            error: fErr?.message || "Unexpected error executing webhook fulfillment."
-          };
-        }
-
-        if (fulfillmentOutcome?.retryable === true) {
-          return res.status(503).json({
-            status: "retry_required",
-            event,
-            acknowledged: false,
-            fulfilled: false,
-            retryable: true,
-            code: fulfillmentOutcome.code || "RPC_UNAVAILABLE",
-            error: fulfillmentOutcome.error || "Fulfillment service temporarily unavailable."
-          });
         }
 
         return res.status(200).json({

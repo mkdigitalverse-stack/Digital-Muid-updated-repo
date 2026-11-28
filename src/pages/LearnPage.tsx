@@ -1,8 +1,6 @@
 import React, { useState } from 'react';
 import { useApp } from '../context/AppContext';
 import { GraduationCap, Sparkles, Clock, Users, CheckCircle2, ArrowRight, BookOpen, ShieldCheck, Heart } from 'lucide-react';
-import { SEOHead } from '../components/SEOHead';
-import { SafeImage } from '../components/SafeImage';
 
 interface LearnPageProps {
   navigate: (path: string) => void;
@@ -19,7 +17,6 @@ export const LearnPage: React.FC<LearnPageProps> = ({ navigate }) => {
 
   return (
     <div id="learn-page-root" className="pt-28 sm:pt-32 pb-24 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-16">
-      <SEOHead path="/learn" />
       {/* Header */}
       <div className="max-w-3xl space-y-4">
         <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-bold uppercase tracking-wider font-interface">
@@ -40,12 +37,12 @@ export const LearnPage: React.FC<LearnPageProps> = ({ navigate }) => {
           <p className="text-lg font-display font-bold text-slate-900">Don't Just Learn. Build. Launch. Measure. Improve.</p>
           <p className="text-xs text-slate-600">Every masterclass includes production-ready templates, direct accountability, and live campaign teardowns.</p>
         </div>
-        <div className="w-full sm:w-auto flex flex-wrap items-center gap-2">
+        <div className="shrink-0 flex items-center gap-2">
           {['Beginner', 'Intermediate', 'Advanced', 'All Levels'].map((lvl) => (
             <button
               key={lvl}
               onClick={() => setSelectedLevel(lvl === selectedLevel ? 'All' : lvl)}
-              className={`min-h-[44px] px-3 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
                 selectedLevel === lvl
                   ? 'bg-emerald-600 text-white shadow-sm'
                   : 'bg-slate-100 text-slate-700 hover:text-slate-900 hover:bg-slate-200'
@@ -70,12 +67,16 @@ export const LearnPage: React.FC<LearnPageProps> = ({ navigate }) => {
             >
               <div className="space-y-5">
                 <div className="aspect-[16/9] w-full rounded-2xl bg-slate-100 relative overflow-hidden flex items-center justify-center">
-                  <SafeImage
-                    src={thumbnail}
-                    alt={course.title}
-                    fallbackType="course"
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                  />
+                  {thumbnail ? (
+                    <img
+                      src={thumbnail}
+                      alt={course.title}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                    />
+                  ) : (
+                    <GraduationCap className="w-12 h-12 text-slate-400" />
+                  )}
                   <div className="absolute top-3 left-3 flex items-center gap-2">
                     <span className="px-2.5 py-1 rounded bg-white/95 backdrop-blur-md text-emerald-700 text-xs font-bold uppercase tracking-wider border border-slate-200 shadow-sm">
                       {course.level}

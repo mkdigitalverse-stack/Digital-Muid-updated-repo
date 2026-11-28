@@ -19,14 +19,8 @@ import {
   ChevronDown,
   ChevronUp,
   Send,
-  MessageSquare,
-  CreditCard,
-  Loader2
+  MessageSquare
 } from 'lucide-react';
-import { paymentService } from '../services/paymentService';
-import { loadRazorpayCheckoutScript, getClientRazorpayKeyId } from '../lib/razorpay';
-import { Booking, RazorpayCheckoutSuccessResponse } from '../types';
-import { SEOHead } from '../components/SEOHead';
 
 interface ConsultationPageProps {
   navigate: (path: string) => void;
@@ -39,13 +33,11 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
 }) => {
   const {
     consultationProduct,
+    createBooking,
     bookings,
     availabilityRules,
     getAvailableSlotsForDate,
     refreshAvailabilityRules,
-    currentUser,
-    refreshStudentBookings,
-    fetchStudentPayments,
     notify
   } = useApp();
 
@@ -148,15 +140,9 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
   const [primaryChallenge, setPrimaryChallenge] = useState('');
   const [desiredOutcome, setDesiredOutcome] = useState('');
 
-  // Submission & Checkout State
+  // Submission State
   const [isSubmitted, setIsSubmitted] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [checkoutStatus, setCheckoutStatus] = useState<
-    'idle' | 'creating_order' | 'opening_checkout' | 'verifying_signature' | 'fulfilled' | 'failed'
-  >('idle');
-  const [checkoutError, setCheckoutError] = useState<string | null>(null);
-  const [confirmedBooking, setConfirmedBooking] = useState<Booking | null>(null);
-  const [confirmedPaymentId, setConfirmedPaymentId] = useState<string | null>(null);
   const [expandedFaq, setExpandedFaq] = useState<number | null>(0);
 
   // Ensure selectedTime remains valid when date or slots change
@@ -170,17 +156,16 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
     }
   }, [availableSlots, selectedTime]);
 
-  // Dynamic Consultation Pricing read strictly from consultationProduct (single source of truth)
-  const basePrice = Number(consultationProduct?.basePrice) || 499;
-  const gstRate = Number(consultationProduct?.gstRate) || 0.18;
+  // Standardized Consultation Pricing (Base: ₹499 + 18% GST: ₹89.82 => Total: ₹589)
+  const basePrice = consultationProduct?.basePrice || 499;
+  const gstRate = consultationProduct?.gstRate || 0.18;
   const gstAmount = Number((basePrice * gstRate).toFixed(2));
-  const totalAmount = Number((basePrice + gstAmount).toFixed(2));
+  const totalAmount = Math.round(basePrice + gstAmount); // ₹589
 
   const handleIntakeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting) return;
 
-    // 1. Validate consultation intake fields
     if (!customerName.trim() || !customerEmail.trim() || !businessName.trim() || !primaryChallenge.trim()) {
       notify('Please fill in all required fields (Name, Email, Business Name, and Primary Challenge).', 'error');
       return;
@@ -192,150 +177,30 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
     }
 
     setIsSubmitting(true);
-    setCheckoutStatus('creating_order');
-    setCheckoutError(null);
-
-    const bookingBrief = {
-      customerName: customerName.trim(),
-      customerEmail: customerEmail.trim(),
-      customerPhone: customerPhone.trim(),
-      businessName: businessName.trim(),
-      primaryChallenge: primaryChallenge.trim(),
-      desiredOutcome: desiredOutcome.trim(),
-      website: website.trim(),
-      date: selectedDate,
-      time: selectedTime
-    };
-
     try {
-      // 2. Call backend order creation API - server calculates authoritative price from public.consultation_products
-      const orderResult = await paymentService.createConsultationOrder(bookingBrief);
-
-      if (!orderResult.success || !orderResult.orderId) {
-        const errMsg = orderResult.error || 'Failed to initialize consultation payment order with server.';
-        setCheckoutStatus('failed');
-        setCheckoutError(errMsg);
-        notify(errMsg, 'error');
-        setIsSubmitting(false);
-        return;
-      }
-
-      setCheckoutStatus('opening_checkout');
-
-      // 3. Load official Razorpay Checkout SDK script
-      const scriptLoaded = await loadRazorpayCheckoutScript();
-      if (!scriptLoaded || typeof window.Razorpay !== 'function') {
-        const errMsg = 'Payment gateway interface failed to load. Please check your network connection and retry.';
-        setCheckoutStatus('failed');
-        setCheckoutError(errMsg);
-        notify(errMsg, 'error');
-        setIsSubmitting(false);
-        return;
-      }
-
-      // 4. Resolve public browser-safe key
-      const publicKey = orderResult.keyId || getClientRazorpayKeyId();
-      if (!publicKey) {
-        const errMsg = 'Payment gateway public key is not configured in this environment.';
-        setCheckoutStatus('failed');
-        setCheckoutError(errMsg);
-        notify(errMsg, 'error');
-        setIsSubmitting(false);
-        return;
-      }
-
-      // 5. Open genuine Razorpay Checkout modal using server-created order details
-      const rzpOptions = {
-        key: publicKey,
-        order_id: orderResult.orderId,
-        amount: orderResult.amount, // Server authoritative amount in paise
-        currency: orderResult.currency || 'INR',
-        name: 'Digital Muid',
-        description: orderResult.productTitle || '1-on-1 Strategic Business Consultation',
-        prefill: {
-          name: customerName.trim(),
-          email: customerEmail.trim(),
-          contact: customerPhone.trim()
-        },
-        theme: {
-          color: '#1877F2'
-        },
-        handler: async function (response: RazorpayCheckoutSuccessResponse) {
-          // STEP 4 & 5: Server-side cryptographic HMAC-SHA256 signature verification & atomic database fulfillment
-          setCheckoutStatus('verifying_signature');
-
-          try {
-            const verifyResult = await paymentService.verifyConsultationPayment({
-              razorpay_order_id: response.razorpay_order_id,
-              razorpay_payment_id: response.razorpay_payment_id,
-              razorpay_signature: response.razorpay_signature,
-              bookingDetails: bookingBrief
-            });
-
-            if (verifyResult.success && verifyResult.verified && verifyResult.fulfilled) {
-              setCheckoutStatus('fulfilled');
-              setConfirmedBooking(verifyResult.booking || null);
-              setConfirmedPaymentId(response.razorpay_payment_id);
-              setIsSubmitted(true);
-
-              if (onBookingConfirmed && verifyResult.booking) {
-                onBookingConfirmed(verifyResult.booking);
-              }
-
-              notify('Payment verified and consultation confirmed!', 'success');
-
-              // Refresh student bookings and payment history in background
-              try {
-                await Promise.allSettled([
-                  refreshStudentBookings?.(),
-                  fetchStudentPayments?.()
-                ]);
-              } catch (bgErr) {
-                console.warn('[Consultation] Background sync notice:', bgErr);
-              }
-            } else {
-              const verifyErrMsg = verifyResult.error || 'Payment verification failed on the server.';
-              setCheckoutStatus('failed');
-              setCheckoutError(verifyErrMsg);
-              notify(verifyErrMsg, 'error');
-            }
-          } catch (vErr: any) {
-            console.error('[Consultation Verification] Error:', vErr);
-            const vMsg = vErr?.message || 'Network error verifying payment with server. Please retry.';
-            setCheckoutStatus('failed');
-            setCheckoutError(vMsg);
-            notify(vMsg, 'error');
-          } finally {
-            setIsSubmitting(false);
-          }
-        },
-        modal: {
-          ondismiss: function () {
-            // Customer dismissed or cancelled checkout modal - NEVER create confirmed booking
-            setCheckoutStatus('idle');
-            setIsSubmitting(false);
-            notify('Payment was cancelled. Your consultation has not been booked.', 'info');
-          }
-        }
-      };
-
-      const rzpInstance = new window.Razorpay(rzpOptions);
-      rzpInstance.on('payment.failed', function (resp: any) {
-        console.warn('[Razorpay Consultation Payment Failed]:', resp?.error);
-        const failMsg = resp?.error?.description || 'Payment failed or was declined by your bank.';
-        setCheckoutStatus('failed');
-        setCheckoutError(failMsg);
-        setIsSubmitting(false);
-        notify(failMsg, 'error');
+      const bookingResult = await createBooking({
+        customerName: customerName.trim(),
+        customerEmail: customerEmail.trim(),
+        customerPhone: customerPhone.trim(),
+        businessName: businessName.trim(),
+        primaryChallenge: primaryChallenge.trim(),
+        desiredOutcome: desiredOutcome.trim(),
+        website: website.trim(),
+        date: selectedDate,
+        time: selectedTime
       });
 
-      rzpInstance.open();
+      if (bookingResult.success && bookingResult.booking) {
+        if (onBookingConfirmed) {
+          onBookingConfirmed(bookingResult.booking);
+        }
+        setIsSubmitted(true);
+      } else if (bookingResult.error) {
+        notify(bookingResult.error, 'error');
+      }
     } catch (err: any) {
-      console.error('[Consultation Checkout] Initialization error:', err);
-      const errText = err?.message || 'Failed to initialize consultation payment order. Please try again.';
-      setCheckoutStatus('failed');
-      setCheckoutError(errText);
-      notify(errText, 'error');
+      notify(err?.message || 'Failed to submit consultation request. Please try again.', 'error');
+    } finally {
       setIsSubmitting(false);
     }
   };
@@ -350,65 +215,70 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
   const whatWeDiscuss = [
     {
       icon: TrendingUp,
-      title: 'Wasted Ad Capital',
-      desc: 'Spending ₹50,000 to ₹2,00,000+ monthly on Meta Ads that bring clicks, but zero qualified buyers due to broken attribution or poor creative hooks.'
+      title: 'Digital Growth Strategy & Marketing Architecture',
+      desc: 'Diagnosing paid acquisition efficiency, organic distribution loops, conversion drop-offs, and CAC-to-LTV unit economics.'
     },
     {
-      icon: Zap,
-      title: 'The Drag of Slow Tech',
-      desc: 'Losing 30% to 50% of your incoming traffic simply because a bloated WordPress or page-builder site takes more than 3 seconds to load.'
+      icon: Sparkles,
+      title: 'AI Adoption & Workflow Transformation',
+      desc: 'Implementing practical generative AI pipelines, operational automations, and LLM-augmented execution for modern teams.'
     },
     {
-      icon: Clock,
-      title: 'Manual Lead Decay',
-      desc: 'Letting hot inquiries sit untouched for hours because you lack automated CRM and instant WhatsApp triage.'
+      icon: Award,
+      title: 'Founder Authority & Personal Branding',
+      desc: 'Codifying deep domain expertise into proprietary intellectual property, signature frameworks, and market-commanding authority.'
     },
     {
       icon: Target,
-      title: 'Locked Agency Retainers',
-      desc: 'Paying recurring agency fees to teams that can\'t explain your CAC or customer lifetime value.'
+      title: 'Campaign Diagnosis & Performance Bottlenecks',
+      desc: 'Teardowns of existing landing pages, offer propositions, ad account structures, and messaging inconsistencies.'
+    },
+    {
+      icon: Layers,
+      title: 'Tech Stack & Growth Operations',
+      desc: 'Evaluating marketing automation tools, CRM orchestration, data tracking infrastructure, and conversion tooling.'
     }
   ];
 
   const whoThisIsFor = [
     {
-      title: 'Strict Intake Cap',
-      desc: 'We cap diagnostic intakes strictly at 4 founders per week.'
+      title: 'Founders & Business Owners',
+      desc: 'Looking for decisive strategic clarity before committing major capital, hiring teams, or launching new digital initiatives.'
     },
     {
-      title: 'First-Come Allocation',
-      desc: 'Applications and allocations are confirmed on a first-come, payment-cleared basis.'
+      title: 'Marketing Leaders & Growth Teams',
+      desc: 'Needing an objective, battle-tested outside perspective to audit stalled funnels and unlock untapped performance vectors.'
     },
     {
-      title: 'Rollover Queue',
-      desc: 'Once the weekly allocation is exhausted, registrations roll over to the subsequent intake window.'
+      title: 'Professionals & Executives',
+      desc: 'Building defensible personal authority, codifying their IP, or transitioning their leadership workflows to modern AI.'
     },
     {
-      title: 'Opportunity Cost',
-      desc: 'Every week you delay auditing your acquisition engine is another week of capital wasted on inefficient ad spend and lost pipeline velocity.'
+      title: 'Teams & Operating Units',
+      desc: 'Looking to safely integrate generative AI and autonomous workflows into daily production cycles.'
     }
   ];
 
   const whatYouGet = [
     {
-      icon: Layers,
-      title: 'The Funnel & Tech Stack Teardown',
-      desc: 'We inspect your live web assets, page speed metrics, and form conversion pathways. We highlight the exact code bloat and design friction killing your conversion rate.'
+      icon: Clock,
+      title: 'Up to 30 Minutes of Focused Advisory',
+      desc: 'Zero fluff, zero generic pleasantries. We immediately dive into diagnosing your exact commercial bottleneck.'
     },
     {
       icon: Target,
-      title: 'Paid Acquisition & Tracking Audit',
-      desc: 'We analyze your Meta Ads setup, pixel health, and conversion API attribution to show you which campaigns are genuinely driving pipeline value versus burning budget on vanity clicks.'
-    },
-    {
-      icon: Zap,
-      title: 'Lead Triage & Automation Diagnostic',
-      desc: 'We map out your current lead flow from click to close, identifying manual gaps and designing instant-response automation (CRM, webhook routing, WhatsApp triage).'
+      title: 'Direct Diagnostic Evaluation',
+      desc: 'An honest, transparent assessment of your current growth mechanics, positioning, and digital architecture.'
     },
     {
       icon: FileText,
-      title: 'The 90-Day Engineered Growth Blueprint',
-      desc: 'Following our audit, you receive a tailored Growth Architecture Document detailing the exact levers to pull, priority technical fixes, and budget allocation recommendations.'
+      title: 'Actionable Strategic Blueprint',
+      desc: 'Walk away with concrete recommendations, prioritized execution steps, and relevant framework models.'
+    },
+    {
+      icon: Video,
+      title: 'Private Session Recording',
+      desc: 'Full HD recording of the Google Meet session along with any shared resources and diagram references.'
     }
   ];
 
@@ -420,43 +290,50 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
     },
     {
       step: '02',
-      title: 'Secure Your Diagnostic Seat',
-      desc: 'Complete payment to reserve one of the 4 capped diagnostic sessions available this week.'
+      title: 'Submit Intake Brief',
+      desc: 'Share your business context, website URL, and primary challenges so Muid prepares prior to the call.'
     },
     {
       step: '03',
-      title: 'Onboarding & Triage Form',
-      desc: 'Our CRM automatically captures your details, analyzes your business profile, and dispatches your session link directly to WhatsApp and email.'
+      title: '30-Min Google Meet Call',
+      desc: 'Join the private video session focused 100% on dissecting your strategic bottleneck.'
     },
     {
       step: '04',
-      title: 'Engineered Roadmap Delivery',
-      desc: 'Join your private 1-on-1 strategy session and receive your custom 90-day Growth Architecture Document.'
+      title: 'Execute with Clarity',
+      desc: 'Receive session takeaways and implement your custom roadmap with absolute clarity.'
     }
   ];
 
   const faqs = [
     {
-      q: 'Why is this a paid session instead of a free discovery call?',
-      a: 'Free discovery calls are almost always generic, low-effort sales pitches delivered by junior reps reading from a script. By making this a paid diagnostic, we eliminate casual inquiries and allow Muid Khan to spend real time auditing your business metrics, tracking infrastructure, and funnel mechanics before we speak. You are paying for a high-level operational consultation.'
+      q: 'How should I prepare for the consultation?',
+      a: 'Complete the intake questionnaire with as much specific context as possible (metrics, current bottlenecks, and target goals). Having your current analytics, funnel links, or key questions ready ensures we spend the entire 30 minutes on strategic solutions rather than background discovery.'
     },
     {
-      q: 'How does scheduling and calendar coordination work?',
-      a: 'Immediately after completing your payment, our CRM will route you through our intake protocol. Your confirmation, session link, and agenda will be automatically dispatched to your email and WhatsApp based on the intake information you provide.'
+      q: 'Who conducts the session?',
+      a: 'Every 1-on-1 consultation is conducted personally and directly by Digital Muid. No junior strategists or surrogate team members.'
     },
     {
-      q: 'What happens if we decide to hire MK Digitalverse for custom development or management?',
-      a: 'If we mutually agree that your business is a prime fit for full-stack implementation (custom React/Node.js web engineering, Meta Ads performance management, or CRM automation), your entire diagnostic fee is credited directly toward your initial project or retainer.'
+      q: 'Is this a sales pitch for agency retainers?',
+      a: 'No. This is a standalone, paid strategic advisory working session. The objective is to provide objective, high-leverage clarity on your specific bottleneck without any pitch or sales pressure.'
     },
     {
-      q: 'Who is this diagnostic NOT suitable for?',
-      a: 'This session is not suitable for early-stage idea exploration, individuals seeking get-rich-quick hacks, or businesses without an active product, service, or dedicated budget to execute strategic recommendations.'
+      q: 'Can members of my team join the Google Meet call?',
+      a: 'Yes. Up to 3 key stakeholders or team members (e.g., co-founder, marketing lead, tech lead) are welcome to join the video session.'
+    },
+    {
+      q: 'What if I need to reschedule my session?',
+      a: 'You can reschedule your session with at least 24 hours notice prior to the scheduled time using the reschedule link in your confirmation email.'
+    },
+    {
+      q: 'Is our discussion kept confidential?',
+      a: 'Yes. All proprietary business data, metrics, roadmaps, and discussions shared during the consultation are treated with strict professional confidentiality.'
     }
   ];
 
   return (
     <div id="consultation-page-root" className="pt-28 sm:pt-32 pb-24 space-y-20">
-      <SEOHead path="/book-consultation" />
       {/* ========================================================================= */}
       {/* 1. HERO SECTION */}
       {/* ========================================================================= */}
@@ -467,30 +344,30 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
 
           <div className="relative z-10 max-w-3xl space-y-6">
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#FF6B00]/15 border border-[#FF6B00]/30 text-[#FF6B00] text-xs font-bold uppercase tracking-widest font-interface">
-              <CalendarIcon className="w-3.5 h-3.5" /> PRIVATE 1-ON-1 ADVISORY & SYSTEM AUDIT
+              <CalendarIcon className="w-3.5 h-3.5" /> BUSINESS GROWTH CONSULTATION
             </div>
 
             <h1 className="text-3xl sm:text-5xl lg:text-6xl font-display font-bold text-white tracking-tight leading-[1.15]">
-              One Diagnostic Intervention. Zero Agency Fluff. The Exact System to Eliminate Leaks and Scale Profit.
+              A focused 30-minute strategic conversation with Digital Muid.
             </h1>
 
             <p className="text-slate-300 text-base sm:text-lg font-interface leading-relaxed font-light">
-              A comprehensive, strategic deep dive into your unit economics, acquisition funnels, and tech stack. We dissect where capital is draining from your pipeline and deliver an engineered roadmap for predictable revenue.
+              Get focused perspective on your business growth, digital strategy, AI opportunities, marketing systems, or transformation challenges.
             </p>
 
-            {/* Key Booking Callouts */}
+            {/* Quick Highlights Pills */}
             <div className="flex flex-wrap items-center gap-3 pt-2">
               <div className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-white/10 border border-white/10 text-xs font-semibold text-white">
-                <ShieldCheck className="w-3.5 h-3.5 text-[#FF6B00]" />
-                <span>Direct 1-on-1 with Muid Khan (No junior staff or account reps)</span>
+                <Clock className="w-3.5 h-3.5 text-[#FF6B00]" />
+                <span>UP TO 30 MINUTES</span>
               </div>
               <div className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-white/10 border border-white/10 text-xs font-semibold text-white">
-                <FileText className="w-3.5 h-3.5 text-[#1877F2]" />
-                <span>Complete Revenue & Conversion Blueprint delivered directly to your inbox</span>
+                <Video className="w-3.5 h-3.5 text-[#1877F2]" />
+                <span>Google Meet HD Call</span>
               </div>
               <div className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-white/10 border border-white/10 text-xs font-semibold text-white">
-                <Clock className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Strict Client Intake: Capped at 4 diagnostic audits per week</span>
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                <span>1-on-1 Founder Advisory</span>
               </div>
             </div>
 
@@ -501,7 +378,7 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
                 className="px-7 py-4 bg-[#FF6B00] hover:bg-[#e66000] text-white font-bold text-xs uppercase tracking-widest transition-all flex items-center justify-center gap-2.5 cursor-pointer shadow-lg shadow-[#FF6B00]/25 active:scale-98"
               >
                 <CalendarIcon className="w-4 h-4 text-white" />
-                <span>SECURE YOUR DIAGNOSTIC SEAT</span>
+                <span>BOOK A CONSULTATION</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
               <button
@@ -516,18 +393,18 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
       </section>
 
       {/* ========================================================================= */}
-      {/* 2. THE ECONOMIC JUSTIFICATION (VALUE VS. FEE) */}
+      {/* 2. WHAT WE CAN DISCUSS */}
       {/* ========================================================================= */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-10">
         <div className="space-y-3 max-w-2xl">
           <div className="text-xs font-bold uppercase tracking-widest text-[#1877F2] font-interface">
-            THE ARITHMETIC OF ADVISORY
+            Strategic Agenda
           </div>
           <h2 className="text-3xl sm:text-4xl font-display font-bold text-slate-900 tracking-tight">
-            Why This Diagnostic Is the Most Inexpensive Investment in Your Pipeline
+            What We Can Discuss
           </h2>
           <p className="text-slate-600 text-sm sm:text-base font-interface">
-            Most founders hesitate to pay for strategic advisory because they have been burned by agency pitch decks that offer zero operational depth. Let’s look at the actual economics of an un-diagnosed acquisition funnel:
+            Every session is tailored to your highest-priority challenge across our core domains of expertise.
           </p>
         </div>
 
@@ -554,26 +431,22 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
             );
           })}
         </div>
-
-        <p className="text-slate-600 text-sm sm:text-base font-interface pt-2">
-          The cost of this diagnostic is a fraction of a single week's wasted ad spend or one lost high-ticket client. We charge for this session because it is an intensive technical intervention, not a disguised sales pitch. You walk away with concrete system architecture you can execute immediately—whether you choose to work with us long-term or not.
-        </p>
       </section>
 
       {/* ========================================================================= */}
-      {/* 3. CAPACITY CONSTRAINT & FOMO */}
+      {/* 3. WHO THIS IS FOR */}
       {/* ========================================================================= */}
       <section className="bg-slate-50 border-y border-slate-200 py-16">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-10">
           <div className="space-y-3 max-w-2xl">
             <div className="text-xs font-bold uppercase tracking-widest text-[#FF6B00] font-interface">
-              CAPACITY RESTRICTION
+              Target Audience
             </div>
             <h2 className="text-3xl sm:text-4xl font-display font-bold text-slate-900 tracking-tight">
-              Why We Only Accept 4 Advisory Clients Per Week
+              Who This Consultation Is For
             </h2>
             <p className="text-slate-600 text-sm sm:text-base font-interface">
-              I am an active growth operator, not a full-time content creator. The majority of my week is dedicated to engineering custom React/Node.js web systems and directing live ad campaigns for private agency clients. Because each diagnostic requires dedicated pre-call research and a custom 90-day blueprint delivered afterward:
+              Built for decision-makers who value structured diagnostic clarity over superficial advice.
             </p>
           </div>
 
@@ -595,26 +468,22 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
               </div>
             ))}
           </div>
-
-          <p className="text-slate-600 text-sm sm:text-base font-interface pt-2">
-            Every week you delay auditing your acquisition engine is another week of capital wasted on inefficient ad spend and lost pipeline velocity.
-          </p>
         </div>
       </section>
 
       {/* ========================================================================= */}
-      {/* 4. WHAT WE CONCRETELY DELIVER */}
+      {/* 4. WHAT YOU'LL GET */}
       {/* ========================================================================= */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-10">
         <div className="space-y-3 max-w-2xl">
           <div className="text-xs font-bold uppercase tracking-widest text-emerald-600 font-interface">
-            CLINICAL BREAKDOWN
+            Deliverables & Outcomes
           </div>
           <h2 className="text-3xl sm:text-4xl font-display font-bold text-slate-900 tracking-tight">
-            What We Audit and Engineer Inside Your Diagnostic
+            What You'll Get
           </h2>
           <p className="text-slate-600 text-sm sm:text-base font-interface">
-            Following our audit, you receive a tailored Growth Architecture Document detailing the exact levers to pull, priority technical fixes, and budget allocation recommendations.
+            Direct, practical takeaways designed to be immediately put into production.
           </p>
         </div>
 
@@ -642,17 +511,16 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
       </section>
 
       {/* ========================================================================= */}
-      {/* ========================================================================= */}
       {/* 5. HOW IT WORKS */}
       {/* ========================================================================= */}
       <section className="bg-slate-900 text-white py-16 border-y border-slate-800">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-12">
           <div className="text-center space-y-3 max-w-2xl mx-auto">
             <div className="text-xs font-bold uppercase tracking-widest text-[#FF6B00] font-interface">
-              INTAKE PROTOCOL
+              Simple 4-Step Process
             </div>
             <h2 className="text-3xl sm:text-4xl font-display font-bold text-white tracking-tight">
-              How Scheduling Works
+              How It Works
             </h2>
             <p className="text-slate-400 text-sm font-interface">
               From slot reservation to strategic execution in four seamless steps.
@@ -675,44 +543,23 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
       </section>
 
       {/* ========================================================================= */}
-      {/* 6. INVESTMENT & INTAKE PROTOCOL */}
+      {/* 6. FEE & PRICING TRANSPARENCY */}
       {/* ========================================================================= */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="p-8 sm:p-10 rounded-3xl bg-white border border-slate-200 shadow-md flex flex-col lg:flex-row items-start justify-between gap-8">
-          <div className="space-y-4 max-w-xl">
+        <div className="p-8 sm:p-10 rounded-3xl bg-white border border-slate-200 shadow-md flex flex-col lg:flex-row items-center justify-between gap-8">
+          <div className="space-y-3 max-w-xl">
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-blue-50 border border-blue-200 text-[#1877F2] text-xs font-bold uppercase tracking-wider">
-              THE PRIVATE GROWTH DIAGNOSTIC
+              Consultation Fee
             </div>
             <h2 className="text-2xl sm:text-3xl font-display font-bold text-slate-900">
-              Investment: ₹9,999 / $149 USD
+              Fixed Strategic Investment. Zero Upsell Pressure.
             </h2>
             <p className="text-slate-600 text-sm font-interface leading-relaxed">
-              (100% credited toward your implementation build if we partner for agency or development services)
+              We believe in complete pricing transparency. The consultation is a 100% focused strategic session dedicated entirely to solving your challenge.
             </p>
-            <div className="space-y-2 pt-1 text-xs sm:text-sm text-slate-700 font-interface">
-              <div className="flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>Direct 1-on-1 Strategy & System Audit Session with Muid Khan</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>Pre-Session Audit of Your Ads, Web Architecture & Conversion Paths</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>Attribution & Tracking Health Check (Pixel, CAPI, Server-side)</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>Written 90-Day Custom Growth & Automation Blueprint</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>Direct Follow-up Access for implementation questions</span>
-              </div>
-            </div>
-            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-600 font-interface leading-relaxed italic">
-              &ldquo;If after our diagnostic session you feel you didn’t get at least 5x the value in actionable system clarity, simply let me know before we conclude, and your fee will be refunded in full. No debates.&rdquo;
+            <div className="flex items-center gap-2 text-xs text-slate-500 pt-1">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span>Official GST invoice provided for business expense deduction</span>
             </div>
           </div>
 
@@ -728,7 +575,7 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
                 <span className="font-semibold">₹{basePrice}</span>
               </div>
               <div className="flex justify-between">
-                <span>+ {(gstRate * 100).toFixed(0)}% GST:</span>
+                <span>+ 18% GST:</span>
                 <span className="font-semibold">₹{gstAmount.toFixed(2)}</span>
               </div>
               <div className="flex justify-between text-slate-900 font-bold border-t border-slate-200/60 pt-1">
@@ -744,17 +591,16 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
       {/* 7. BOOKING SCHEDULING UI & INTAKE BRIEF */}
       {/* ========================================================================= */}
       <section id="consultation-scheduler" className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-8">
-        <div className="text-center space-y-3 max-w-3xl mx-auto">
+        <div className="text-center space-y-2 max-w-2xl mx-auto">
           <div className="text-xs font-bold uppercase tracking-widest text-[#FF6B00] font-interface">
-            STEP 1
+            Booking & Availability
           </div>
           <h2 className="text-3xl sm:text-4xl font-display font-bold text-slate-900 tracking-tight">
-            SECURE YOUR DIAGNOSTIC SEAT
+            Reserve Your Consultation
           </h2>
-          <div className="p-4 rounded-2xl bg-blue-50/70 border border-blue-200 text-left text-xs sm:text-sm text-slate-700 font-interface space-y-1">
-            <strong className="text-slate-900 block font-semibold">How Scheduling Works:</strong>
-            <span>Once your payment is confirmed, you will be redirected to our priority onboarding triage form. Our CRM will automatically capture your details, analyze your business profile, and send a priority calendar dispatch directly to your WhatsApp and email with your reserved session details.</span>
-          </div>
+          <p className="text-slate-600 text-sm font-interface">
+            Pick your preferred date and slot, then complete the brief below so Muid can prepare prior to the call.
+          </p>
         </div>
 
         {isSubmitted ? (
@@ -763,78 +609,28 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
               <CheckCircle2 className="w-10 h-10" />
             </div>
             <div className="space-y-2">
-              <span className="px-3 py-1 rounded-full text-[11px] font-mono font-bold uppercase tracking-wider bg-emerald-50 text-emerald-700 border border-emerald-200">
-                Payment Verified · Booking Confirmed
-              </span>
-              <h3 className="text-2xl font-display font-bold text-slate-900 pt-1">Consultation Confirmed!</h3>
+              <h3 className="text-2xl font-display font-bold text-slate-900">Intake Brief Received!</h3>
               <p className="text-slate-600 text-sm font-interface leading-relaxed">
-                Thank you, <strong className="text-slate-900">{customerName}</strong>. Your 1-on-1 strategic advisory session for <strong className="text-slate-900">{businessName}</strong> has been secured for <strong className="text-slate-900">{selectedDate} at {selectedTime}</strong>.
+                Thank you, <strong className="text-slate-900">{customerName}</strong>. Our advisory team has received your brief for <strong className="text-slate-900">{businessName}</strong> regarding your preferred slot on <strong className="text-slate-900">{selectedDate} at {selectedTime}</strong>.
               </p>
             </div>
-
-            <div className="p-5 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-700 text-left space-y-2.5 font-interface">
-              <div className="font-bold text-slate-900 uppercase tracking-wider text-[11px] font-mono border-b border-slate-200 pb-2">
-                Booking & Transaction Summary:
-              </div>
-              <div className="flex justify-between items-center">
-                <span className="text-slate-500">Booking Code:</span>
-                <span className="font-mono font-bold text-slate-900">{confirmedBooking?.bookingCode || 'Generated on Server'}</span>
-              </div>
-              {confirmedPaymentId && (
-                <div className="flex justify-between items-center">
-                  <span className="text-slate-500">Razorpay Payment ID:</span>
-                  <span className="font-mono text-slate-800">{confirmedPaymentId}</span>
-                </div>
-              )}
-              <div className="flex justify-between items-center">
-                <span className="text-slate-500">Scheduled Date & Time:</span>
-                <span className="font-semibold text-slate-900">{selectedDate} · {selectedTime}</span>
-              </div>
-              <div className="flex justify-between items-center">
-                <span className="text-slate-500">Registered Email:</span>
-                <span className="font-semibold text-slate-900">{customerEmail}</span>
-              </div>
-              {confirmedBooking?.meetUrl && (
-                <div className="pt-2 border-t border-slate-200">
-                  <span className="text-slate-500 block mb-1">Google Meet Link:</span>
-                  <a
-                    href={confirmedBooking.meetUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-[#1877F2] font-mono font-medium hover:underline break-all inline-flex items-center gap-1"
-                  >
-                    <span>{confirmedBooking.meetUrl}</span>
-                  </a>
-                </div>
-              )}
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 text-left space-y-1 font-interface">
+              <div className="font-bold text-slate-800">Next Steps:</div>
+              <div>• We will review your context and send Google Meet confirmation to: <strong>{customerEmail}</strong></div>
+              <div>• You will receive calendar invite details within 24 hours.</div>
             </div>
-
-            <div className="p-4 rounded-xl bg-orange-50/60 border border-orange-200 text-xs text-orange-900 text-left space-y-1 font-interface">
-              <div className="font-bold">Next Steps:</div>
-              <div>• Calendar invite and Google Meet link have been dispatched to <strong>{customerEmail}</strong>.</div>
-              <div>• Your receipt is archived in your <strong>Account Billing & Invoices</strong> history.</div>
-            </div>
-
             <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-3">
               <button
-                type="button"
-                onClick={() => {
-                  setIsSubmitted(false);
-                  setCheckoutStatus('idle');
-                  setConfirmedBooking(null);
-                  setConfirmedPaymentId(null);
-                }}
+                onClick={() => setIsSubmitted(false)}
                 className="px-6 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold text-xs transition-all cursor-pointer"
               >
-                Book Another Session
+                Submit Another Request
               </button>
               <button
-                type="button"
-                onClick={() => navigate('/account?tab=billing')}
-                className="px-6 py-2.5 rounded-xl bg-slate-900 hover:bg-[#FF6B00] text-white font-semibold text-xs transition-all cursor-pointer inline-flex items-center gap-1.5"
+                onClick={() => navigate('/contact')}
+                className="px-6 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-semibold text-xs transition-all cursor-pointer"
               >
-                <CreditCard className="w-3.5 h-3.5" />
-                <span>View Receipt in Purchase History</span>
+                Get in Touch Directly
               </button>
             </div>
           </div>
@@ -1014,13 +810,6 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
                   />
                 </div>
 
-                {checkoutError && (
-                  <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-start gap-2">
-                    <span className="font-bold">Error:</span>
-                    <span>{checkoutError}</span>
-                  </div>
-                )}
-
                 <button
                   type="submit"
                   id="consultation-submit-btn"
@@ -1029,30 +818,15 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
                     isSubmitting || !selectedDate || !selectedTime ? 'opacity-70 cursor-not-allowed' : ''
                   }`}
                 >
-                  {isSubmitting ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>
-                        {checkoutStatus === 'creating_order'
-                          ? 'Generating Secure Order...'
-                          : checkoutStatus === 'opening_checkout'
-                          ? 'Opening Razorpay Gateway...'
-                          : checkoutStatus === 'verifying_signature'
-                          ? 'Verifying Payment Cryptographically...'
-                          : 'Processing Consultation...'}
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <CreditCard className="w-4 h-4" />
-                      <span>
-                        {selectedDate && selectedTime
-                          ? `Secure Your Diagnostic Seat (₹${totalAmount}) · ${selectedDate}`
-                          : 'Select Date & Time to Continue'}
-                      </span>
-                      <ArrowRight className="w-4 h-4" />
-                    </>
-                  )}
+                  <CalendarIcon className="w-4 h-4" />
+                  <span>
+                    {isSubmitting
+                      ? 'Securing Strategic Session...'
+                      : selectedDate && selectedTime
+                      ? `Request Strategic Session (${selectedDate} · ${selectedTime})`
+                      : 'Select Date & Time to Continue'}
+                  </span>
+                  <ArrowRight className="w-4 h-4" />
                 </button>
               </div>
             </div>
@@ -1066,10 +840,10 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
       <section className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 space-y-8">
         <div className="text-center space-y-2">
           <div className="text-xs font-bold uppercase tracking-widest text-[#1877F2] font-interface">
-            FREQUENT QUESTIONS
+            Common Inquiries
           </div>
           <h2 className="text-3xl font-display font-bold text-slate-900 tracking-tight">
-            Everything You Need to Know Before Reserving
+            Frequently Asked Questions
           </h2>
         </div>
 
@@ -1110,10 +884,10 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="p-8 sm:p-12 rounded-3xl bg-gradient-to-r from-slate-900 via-[#0B1E3B] to-slate-900 border border-slate-800 text-center space-y-6 shadow-xl">
           <h2 className="text-2xl sm:text-4xl font-display font-bold text-white tracking-tight">
-            One Diagnostic Intervention. Zero Agency Fluff.
+            Ready to Get Strategic Clarity?
           </h2>
           <p className="text-slate-300 text-sm sm:text-base max-w-xl mx-auto font-interface">
-            Dissect where capital is draining from your pipeline and receive an engineered roadmap for predictable revenue.
+            Book your 1-on-1 session to unpack your primary growth vector or get in touch for custom enterprise advisory.
           </p>
           <div className="flex flex-col sm:flex-row items-center justify-center gap-4 pt-2">
             <button
@@ -1121,7 +895,7 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
               className="px-8 py-3.5 rounded-xl bg-[#FF6B00] hover:bg-[#e66000] text-white font-bold text-xs uppercase tracking-widest shadow-xl inline-flex items-center gap-2 cursor-pointer transition-all"
             >
               <CalendarIcon className="w-4 h-4" />
-              <span>Secure Your Diagnostic Seat</span>
+              <span>Book a Consultation</span>
               <ArrowRight className="w-4 h-4" />
             </button>
             <button

@@ -4,10 +4,9 @@ import { Layers, ArrowRight, Sparkles, CheckCircle2, Star, Tag, Bookmark } from 
 
 interface FrameworksPageProps {
   navigate: (path: string) => void;
-  initialCategory?: string;
 }
 
-export const FrameworksPage: React.FC<FrameworksPageProps> = ({ navigate, initialCategory }) => {
+export const FrameworksPage: React.FC<FrameworksPageProps> = ({ navigate }) => {
   const {
     frameworks,
     frameworkCategories,
@@ -17,7 +16,7 @@ export const FrameworksPage: React.FC<FrameworksPageProps> = ({ navigate, initia
     currentUser,
     notify
   } = useApp();
-  const [selectedCategory, setSelectedCategory] = useState<string>(initialCategory || 'all');
+  const [selectedCategory, setSelectedCategory] = useState<string>('all');
 
   const handleToggleFrameworkBookmark = async (e: React.MouseEvent, frameworkId: string) => {
     e.stopPropagation();
@@ -244,17 +243,13 @@ export const FrameworksPage: React.FC<FrameworksPageProps> = ({ navigate, initia
           Book a 1-on-1 consultation to customize these models for your organization or explore our masterclasses and advisory engagements.
         </p>
         <div className="flex flex-col sm:flex-row items-center justify-center gap-4 pt-2">
-          <a
-            href="/business-growth-consultation"
-            onClick={(e) => {
-              e.preventDefault();
-              navigate('/business-growth-consultation');
-            }}
+          <button
+            onClick={() => navigate('/consultation')}
             className="px-8 py-3.5 rounded-xl bg-[#FF6B00] hover:bg-[#e66000] text-white font-bold text-xs uppercase tracking-widest shadow-xl inline-flex items-center gap-2 cursor-pointer transition-all"
           >
             <span>BOOK A CONSULTATION</span>
             <ArrowRight className="w-4 h-4" />
-          </a>
+          </button>
           <button
             onClick={() => navigate('/learn')}
             className="px-8 py-3.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold text-xs uppercase tracking-widest border border-white/20 inline-flex items-center gap-2 cursor-pointer transition-all"

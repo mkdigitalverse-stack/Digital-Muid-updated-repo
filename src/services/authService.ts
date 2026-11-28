@@ -38,18 +38,12 @@ export const authService = {
       }
     }
 
-    const isConfirmed = Boolean(
-      user.email_confirmed_at && String(user.email_confirmed_at).trim().length > 0
-    );
-    if (!isConfirmed) {
-      return false;
-    }
-
     const email = user.email.trim().toLowerCase();
     const isEmailAdmin = AUTHORIZED_ADMIN_EMAILS.includes(email);
     const hasAdminAppRole = user.app_metadata?.role === 'admin';
+    const hasAdminUserRole = user.user_metadata?.role === 'admin';
 
-    return isEmailAdmin || hasAdminAppRole;
+    return isEmailAdmin || hasAdminAppRole || hasAdminUserRole;
   },
 
   /**
@@ -105,25 +99,6 @@ export const authService = {
         const profileRes = await profileService.ensureProfile(data.user.id, {
           fullName: cleanName
         });
-
-        // Asynchronously dispatch official welcome email via server mailer
-        try {
-          const accessToken = data.session?.access_token;
-          fetch('/api/auth/send-welcome', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {})
-            },
-            body: JSON.stringify({
-              userId: data.user.id,
-              email: cleanEmail,
-              fullName: cleanName
-            })
-          }).catch((mailErr) => {
-            console.warn('[Auth Service] Welcome email dispatch notice:', mailErr?.message || mailErr);
-          });
-        } catch {}
 
         const isAdmin = await this.checkIsAdmin(data.user);
 

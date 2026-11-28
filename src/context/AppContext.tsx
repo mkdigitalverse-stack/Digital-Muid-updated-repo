@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import { User, Session } from '@supabase/supabase-js';
 import { supabase, isSupabaseConfigured, getSupabaseConfigStatus } from '../lib/supabase';
 import {
@@ -24,13 +24,11 @@ import {
   certificateService,
   paymentService,
   courseWishlistService,
-  webEnquiryService,
   extractYouTubeVideoId,
   getYouTubeEmbedUrl,
   getYouTubeThumbnail,
   slugify
 } from '../services';
-import { isAuthoritativePaidResource } from '../constants/authoritativePaidResources';
 import {
   Article,
   Video,
@@ -56,10 +54,7 @@ import {
   BookmarkContentType,
   StudentBookmark,
   Certificate,
-  PaymentRecord,
-  ResourcePurchase,
-  WebEnquiry,
-  WebEnquiryStatus
+  PaymentRecord
 } from '../types';
 import {
   INITIAL_ARTICLES,
@@ -134,11 +129,7 @@ interface AppContextType {
     name?: string,
     mobile?: string,
     profession?: string
-  ) => Promise<{ success: boolean; leadId?: string; error?: any }>;
-  hasUnlockedFreeResource: (resourceId: string) => { isUnlocked: boolean; submissionId?: string };
-  resourcePurchases: ResourcePurchase[];
-  hasPurchasedResource: (resourceId: string) => boolean;
-  purchaseResource: (resource: Resource, paymentId?: string, orderId?: string) => Promise<{ success: boolean; error?: string }>;
+  ) => Promise<{ success: boolean; error?: any }>;
 
   courses: Course[];
   coursesLoading: boolean;
@@ -238,8 +229,6 @@ interface AppContextType {
   refreshUserProfile: () => Promise<void>;
   updateStudentProfile: (updates: Partial<UserProfile>) => Promise<{ success: boolean; error?: string }>;
   updatePassword: (newPassword: string) => Promise<{ success: boolean; error?: string }>;
-  isPasswordRecovery: boolean;
-  clearPasswordRecovery: () => void;
 
   // Student Course Enrollments & Learning Progress (Phase 2A)
   studentEnrollments: StudentEnrollmentWithCourse[];
@@ -295,30 +284,6 @@ interface AppContextType {
   isPaymentsLoading: boolean;
   paymentsError: string | null;
   fetchStudentPayments: (overrideUserId?: string) => Promise<PaymentRecord[]>;
-  fetchStudentResourcePurchases: () => Promise<ResourcePurchase[]>;
-
-  // Admin / CRM Payment Ledger
-  adminPayments: PaymentRecord[];
-  isAdminPaymentsLoading: boolean;
-  adminPaymentsError: string | null;
-  fetchAdminPayments: () => Promise<PaymentRecord[]>;
-
-  // Web Enquiries (CRM)
-  webEnquiries: WebEnquiry[];
-  isWebEnquiriesLoading: boolean;
-  webEnquiriesError: string | null;
-  fetchAdminWebEnquiries: () => Promise<WebEnquiry[]>;
-  updateWebEnquiry: (
-    id: string,
-    updates: {
-      status?: WebEnquiryStatus;
-      internalNotes?: string;
-      assignedTo?: string;
-      followUpDate?: string;
-      contactAttempts?: number;
-    }
-  ) => Promise<{ success: boolean; data?: WebEnquiry; error?: any }>;
-  deleteWebEnquiry: (id: string) => Promise<{ success: boolean; error?: any }>;
 
 
   // Global search & UI
@@ -409,10 +374,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const stored = getStoredItem<Resource[]>('resources', INITIAL_RESOURCES);
     return Array.isArray(stored) && stored.length > 0 ? stored : INITIAL_RESOURCES;
   });
-  const [resourcePurchases, setResourcePurchases] = useState<ResourcePurchase[]>(() => {
-    const stored = getStoredItem<ResourcePurchase[]>('resource_purchases', []);
-    return Array.isArray(stored) ? stored : [];
-  });
   const [courses, setCourses] = useState<Course[]>(() => getStoredItem('courses', INITIAL_COURSES));
   const [coursesLoading, setCoursesLoading] = useState<boolean>(false);
   const [testimonials, setTestimonials] = useState<Testimonial[]>(() => getStoredItem('testimonials', INITIAL_TESTIMONIALS));
@@ -435,22 +396,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [adminSession, setAdminSession] = useState<Session | null>(null);
   const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(false);
   const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
-  const [isPasswordRecovery, setIsPasswordRecovery] = useState<boolean>(() => {
-    if (typeof window !== 'undefined') {
-      const hash = window.location.hash || '';
-      return hash.includes('type=recovery');
-    }
-    return false;
-  });
-
-  const clearPasswordRecovery = useCallback(() => {
-    setIsPasswordRecovery(false);
-    if (typeof window !== 'undefined' && window.location.hash.includes('type=recovery')) {
-      try {
-        window.history.replaceState(null, '', window.location.pathname + window.location.search);
-      } catch {}
-    }
-  }, []);
 
   // Student Course Enrollments & Learning Progress (Phase 2A)
   const [studentEnrollments, setStudentEnrollments] = useState<StudentEnrollmentWithCourse[]>([]);
@@ -531,18 +476,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [notification, setNotification] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
-  const notifyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const notify = useCallback((message: string, type: 'success' | 'error' | 'info' = 'success') => {
+  const notify = (message: string, type: 'success' | 'error' | 'info' = 'success') => {
     setNotification({ message, type });
-    if (notifyTimeoutRef.current) {
-      clearTimeout(notifyTimeoutRef.current);
-    }
-    notifyTimeoutRef.current = setTimeout(() => {
+    setTimeout(() => {
       setNotification(null);
-      notifyTimeoutRef.current = null;
     }, 4000);
-  }, []);
+  };
 
   // Student Bookmarks & Saved Content (Phase 2H)
   const [studentBookmarks, setStudentBookmarks] = useState<StudentBookmark[]>([]);
@@ -865,121 +805,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
-  const fetchStudentResourcePurchases = useCallback(async (): Promise<ResourcePurchase[]> => {
-    try {
-      const res = await resourceService.fetchMyPurchases();
-      if (!res.error && res.data && res.data.length > 0) {
-        setResourcePurchases((prev) => {
-          const map = new Map<string, ResourcePurchase>();
-          prev.forEach((p) => {
-            const key = `${p.userId || p.user_id}_${p.resourceId || p.resource_id}`;
-            map.set(key, p);
-          });
-          res.data.forEach((p) => {
-            const key = `${p.userId || p.user_id}_${p.resourceId || p.resource_id}`;
-            map.set(key, p);
-          });
-          return Array.from(map.values());
-        });
-        return res.data;
-      }
-      return [];
-    } catch (err: any) {
-      console.warn('[AppContext] Notice fetching student resource purchases:', err);
-      return [];
-    }
-  }, []);
-
-  const [adminPayments, setAdminPayments] = useState<PaymentRecord[]>([]);
-  const [isAdminPaymentsLoading, setIsAdminPaymentsLoading] = useState<boolean>(false);
-  const [adminPaymentsError, setAdminPaymentsError] = useState<string | null>(null);
-
-  const fetchAdminPayments = useCallback(async (): Promise<PaymentRecord[]> => {
-    setIsAdminPaymentsLoading(true);
-    setAdminPaymentsError(null);
-    try {
-      const res = await paymentService.fetchAllPaymentsForAdmin();
-      if (res.error && (!res.data || res.data.length === 0)) {
-        setAdminPaymentsError(typeof res.error === 'string' ? res.error : res.error?.message || 'Error loading payment ledger');
-      }
-      setAdminPayments(res.data || []);
-      return res.data || [];
-    } catch (err: any) {
-      console.error('[AppContext] Error fetching admin payments:', err);
-      setAdminPaymentsError(err?.message || 'Error loading payment ledger');
-      return [];
-    } finally {
-      setIsAdminPaymentsLoading(false);
-    }
-  }, []);
-
-  // Web Enquiries State & Operations
-  const [webEnquiries, setWebEnquiries] = useState<WebEnquiry[]>([]);
-  const [isWebEnquiriesLoading, setIsWebEnquiriesLoading] = useState<boolean>(false);
-  const [webEnquiriesError, setWebEnquiriesError] = useState<string | null>(null);
-
-  const fetchAdminWebEnquiries = useCallback(async (): Promise<WebEnquiry[]> => {
-    setIsWebEnquiriesLoading(true);
-    setWebEnquiriesError(null);
-    try {
-      const res = await webEnquiryService.fetchAdminWebEnquiries();
-      if (res.error && (!res.data || res.data.length === 0)) {
-        setWebEnquiriesError(typeof res.error === 'string' ? res.error : res.error?.message || 'Error loading web enquiries');
-      }
-      setWebEnquiries(res.data || []);
-      return res.data || [];
-    } catch (err: any) {
-      console.error('[AppContext] Error fetching admin web enquiries:', err);
-      setWebEnquiriesError(err?.message || 'Error loading web enquiries');
-      return [];
-    } finally {
-      setIsWebEnquiriesLoading(false);
-    }
-  }, []);
-
-  const updateWebEnquiry = useCallback(
-    async (
-      id: string,
-      updates: {
-        status?: WebEnquiryStatus;
-        internalNotes?: string;
-        assignedTo?: string;
-        followUpDate?: string;
-        contactAttempts?: number;
-      }
-    ): Promise<{ success: boolean; data?: WebEnquiry; error?: any }> => {
-      try {
-        const res = await webEnquiryService.updateWebEnquiry(id, updates);
-        if (res.success && res.data) {
-          setWebEnquiries((prev) =>
-            prev.map((item) => (item.id === id ? res.data! : item))
-          );
-        }
-        return res;
-      } catch (err: any) {
-        console.error('[AppContext] Error updating web enquiry:', err);
-        return { success: false, error: err };
-      }
-    },
-    []
-  );
-
-  const deleteWebEnquiry = useCallback(
-    async (id: string): Promise<{ success: boolean; error?: any }> => {
-      try {
-        const res = await webEnquiryService.deleteWebEnquiry(id);
-        if (res.success) {
-          setWebEnquiries((prev) => prev.filter((item) => item.id !== id));
-        }
-        return res;
-      } catch (err: any) {
-        console.error('[AppContext] Error deleting web enquiry:', err);
-        return { success: false, error: err };
-      }
-    },
-    []
-  );
-
 
   const refreshStudentEnrollments = useCallback(async (): Promise<void> => {
     if (!isSupabaseConfigured()) {
@@ -1029,14 +854,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
-  const inFlightSessionRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
-  const lastInitialSessionKeyRef = useRef<string | null>(null);
-
   // Unified Session Resolution: Differentiates verified Administrators from normal Students
-  const handleSessionResolution = useCallback(async (session: Session | null, options?: { isInitialEvent?: boolean }) => {
+  const handleSessionResolution = useCallback(async (session: Session | null) => {
     if (!session || !session.user) {
-      inFlightSessionRef.current = null;
-      lastInitialSessionKeyRef.current = null;
       setCurrentSession(null);
       setCurrentUser(null);
       setUserProfile(null);
@@ -1065,65 +885,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
-    const sessionKey = `${session.user.id}:${session.access_token || ''}`;
-    if (inFlightSessionRef.current?.key === sessionKey) {
-      return inFlightSessionRef.current.promise;
+    setCurrentSession(session);
+    setCurrentUser(session.user);
+
+    // Strictly verify administrative status against Supabase RPC / authorized claims
+    const isAdmin = await authService.checkIsAdmin(session.user);
+
+    if (isAdmin) {
+      setAdminSession(session);
+      setAdminUser(session.user);
+      setIsAdminAuthenticated(true);
+      setIsStudentAuthenticated(true);
+      setAuthRole('admin');
+      profileService.fetchProfile(session.user.id).then((res) => {
+        if (res.data) setUserProfile(res.data);
+      }).catch(() => {});
+    } else {
+      setAdminSession(null);
+      setAdminUser(null);
+      setIsAdminAuthenticated(false);
+      setIsStudentAuthenticated(true);
+      setAuthRole('student');
+      profileService.ensureProfile(session.user.id, {
+        fullName: session.user.user_metadata?.full_name || session.user.user_metadata?.name
+      }).then((res) => {
+        if (res.data) setUserProfile(res.data);
+      }).catch(() => {});
     }
-    if (options?.isInitialEvent && lastInitialSessionKeyRef.current === sessionKey) {
-      return;
-    }
-    lastInitialSessionKeyRef.current = sessionKey;
 
-    const runResolution = async () => {
-      setCurrentSession(session);
-      setCurrentUser(session.user);
-
-      // Strictly verify administrative status against Supabase RPC / authorized claims
-      const isAdmin = await authService.checkIsAdmin(session.user);
-
-      if (isAdmin) {
-        setAdminSession(session);
-        setAdminUser(session.user);
-        setIsAdminAuthenticated(true);
-        setIsStudentAuthenticated(true);
-        setAuthRole('admin');
-        profileService.fetchProfile(session.user.id).then((res) => {
-          if (res.data) setUserProfile(res.data);
-        }).catch(() => {});
-      } else {
-        setAdminSession(null);
-        setAdminUser(null);
-        setIsAdminAuthenticated(false);
-        setIsStudentAuthenticated(true);
-        setAuthRole('student');
-        profileService.ensureProfile(session.user.id, {
-          fullName: session.user.user_metadata?.full_name || session.user.user_metadata?.name
-        }).then((res) => {
-          if (res.data) setUserProfile(res.data);
-        }).catch(() => {});
-      }
-
-      // Refresh student enrollments, bookings, notifications, bookmarks, wishlist, certificates, billing, and resource purchases
-      await Promise.all([
-        refreshStudentEnrollments(),
-        refreshStudentBookings(),
-        fetchStudentNotifications(session.user.id),
-        fetchStudentBookmarks(session.user.id),
-        refreshCourseWishlist(session.user.id),
-        fetchStudentCertificates(session.user.id),
-        fetchStudentPayments(session.user.id),
-        fetchStudentResourcePurchases()
-      ]);
-    };
-
-    const promise = runResolution().finally(() => {
-      if (inFlightSessionRef.current?.key === sessionKey) {
-        inFlightSessionRef.current = null;
-      }
-    });
-    inFlightSessionRef.current = { key: sessionKey, promise };
-    return promise;
-  }, [refreshStudentEnrollments, refreshStudentBookings, fetchStudentNotifications, fetchStudentBookmarks, refreshCourseWishlist, fetchStudentCertificates, fetchStudentPayments, fetchStudentResourcePurchases]);
+    // Refresh student enrollments, bookings, notifications, bookmarks, wishlist, certificates, and billing for all authenticated sessions
+    await Promise.all([
+      refreshStudentEnrollments(),
+      refreshStudentBookings(),
+      fetchStudentNotifications(session.user.id),
+      fetchStudentBookmarks(session.user.id),
+      refreshCourseWishlist(session.user.id),
+      fetchStudentCertificates(session.user.id),
+      fetchStudentPayments(session.user.id)
+    ]);
+  }, [refreshStudentEnrollments, refreshStudentBookings, fetchStudentNotifications, fetchStudentBookmarks, refreshCourseWishlist, fetchStudentCertificates, fetchStudentPayments]);
 
   // Supabase Auth Session Initialization and Real-time State Listener
   useEffect(() => {
@@ -1154,16 +954,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     // 3. Listen for auth state changes across tabs/sessions
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, session) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_event, session) => {
       if (!isMounted) return;
-      if (event === 'PASSWORD_RECOVERY') {
-        setIsPasswordRecovery(true);
-      }
-      const isInitialEvent = event === 'INITIAL_SESSION';
-      if (!isInitialEvent) {
-        lastInitialSessionKeyRef.current = null;
-      }
-      await handleSessionResolution(session, { isInitialEvent });
+      await handleSessionResolution(session);
       if (isMounted) setIsAuthLoading(false);
     });
 
@@ -1179,7 +972,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => { setStoredItem('frameworks', frameworks); }, [frameworks]);
   useEffect(() => { setStoredItem('framework_categories', frameworkCategories); }, [frameworkCategories]);
   useEffect(() => { setStoredItem('resources', resources); }, [resources]);
-  useEffect(() => { setStoredItem('resource_purchases', resourcePurchases); }, [resourcePurchases]);
   useEffect(() => { setStoredItem('courses', courses); }, [courses]);
   useEffect(() => { setStoredItem('testimonials', testimonials); }, [testimonials]);
   useEffect(() => { setStoredItem('speaking', speakingEvents); }, [speakingEvents]);
@@ -1207,16 +999,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
-  const inFlightDashboardSyncRef = useRef<Promise<void> | null>(null);
-
   // Master Supabase Data Hydration (Supabase-first with LocalStorage Fallback)
   const refreshDashboardData = useCallback(async () => {
     if (!isSupabaseConfigured()) return;
-    if (inFlightDashboardSyncRef.current) {
-      return inFlightDashboardSyncRef.current;
-    }
 
-    const runSync = (async () => {
     try {
       // 1. Fetch public platform configurations (accessible publicly without authentication)
       const [prodRes, availRes, setRes] = await Promise.allSettled([
@@ -1471,12 +1257,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setFrameworksLoading(false);
       setCoursesLoading(false);
     }
-    })();
-
-    inFlightDashboardSyncRef.current = runSync.finally(() => {
-      inFlightDashboardSyncRef.current = null;
-    });
-    return inFlightDashboardSyncRef.current;
   }, []);
 
   useEffect(() => {
@@ -1630,13 +1410,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const allowedUpdates: {
       fullName?: string;
-      avatarUrl?: string | null;
-      phone?: string | null;
-      headline?: string | null;
-      bio?: string | null;
+      avatarUrl?: string;
+      phone?: string;
+      headline?: string;
+      bio?: string;
     } = {};
 
-    if (updates.fullName !== undefined && updates.fullName !== null) allowedUpdates.fullName = updates.fullName;
+    if (updates.fullName !== undefined) allowedUpdates.fullName = updates.fullName;
     if (updates.avatarUrl !== undefined) allowedUpdates.avatarUrl = updates.avatarUrl;
     if (updates.phone !== undefined) allowedUpdates.phone = updates.phone;
     if (updates.headline !== undefined) allowedUpdates.headline = updates.headline;
@@ -1674,7 +1454,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       const res = await authService.updatePassword(newPassword);
       if (res.success) {
-        clearPasswordRecovery();
         notify('Password updated successfully.', 'success');
         return { success: true };
       }
@@ -1808,7 +1587,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { success: false, error: errorMsg };
       }
 
-      const redirectUrl = typeof window !== 'undefined' ? `${window.location.origin}/login` : undefined;
+      const redirectUrl = typeof window !== 'undefined' ? `${window.location.origin}/admin` : undefined;
       const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
         redirectTo: redirectUrl
       });
@@ -1968,21 +1747,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const gstAmount = Number((baseAmount * gstRate).toFixed(2));
     const totalAmount = Number((baseAmount + gstAmount).toFixed(2));
 
-    const hasVerifiedPayment = Boolean(bookingData.paymentId && !bookingData.paymentId.startsWith('pay_rzp_mock_'));
-    if (!hasVerifiedPayment) {
-      console.warn('[Security Notice] createBooking rejected unverified paid confirmation attempt.');
-      return {
-        success: false,
-        error: 'Paid consultations require completed Razorpay payment and cryptographic server verification.'
-      };
-    }
-
     const bookingId = generateUUID();
     const bookingCode = `DM-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
     const randomMeetHash = Math.random().toString(36).substring(2, 6) + '-' + Math.random().toString(36).substring(2, 6) + '-' + Math.random().toString(36).substring(2, 6);
     const meetUrl = `https://meet.google.com/${randomMeetHash}`;
-    const paymentId = bookingData.paymentId!;
-    const razorpayOrderId = '';
+    const paymentId = bookingData.paymentId || `pay_rzp_${Math.random().toString(36).substring(2, 11)}`;
+    const razorpayOrderId = `order_${Math.random().toString(36).substring(2, 10)}`;
 
     const newBooking: Booking = {
       id: bookingId,
@@ -2967,7 +2737,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const refreshResources = useCallback(async () => {
     try {
       const { data: { session } } = isSupabaseConfigured() ? await supabase.auth.getSession() : { data: { session: null } };
-      const isAdmin = session?.user ? await authService.checkIsAdmin(session.user) : false;
+      const isAdmin = Boolean(session && session.user);
 
       if (isAdmin) {
         const res = await resourceService.fetchAllResources();
@@ -3043,12 +2813,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         leadCaptureRequired: true,
         seoTitle: resource.seoTitle,
         seoDescription: resource.seoDescription,
-        accessType: (resource.accessType || resource.access_type || 'free') === 'paid' ? 'paid' : 'free',
-        access_type: (resource.accessType || resource.access_type || 'free') === 'paid' ? 'paid' : 'free',
-        price: (resource.accessType || resource.access_type) === 'paid'
-          ? (typeof resource.price === 'number' ? Math.max(0, resource.price) : 0)
-          : 0,
-        currency: resource.currency || 'INR',
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString()
       };
@@ -3094,12 +2858,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const title = (updated.title || updated.name || r.title || r.name).trim();
           const fileUrl = updated.fileUrl || updated.downloadUrl || r.fileUrl || r.downloadUrl;
           const thumb = updated.thumbnailUrl || updated.coverImage || r.thumbnailUrl || r.coverImage;
-          const accessType = updated.accessType !== undefined
-            ? updated.accessType
-            : (updated.access_type !== undefined ? updated.access_type : (r.accessType || r.access_type || 'free'));
-          const price = accessType === 'paid'
-            ? (typeof updated.price === 'number' ? Math.max(0, updated.price) : (typeof r.price === 'number' ? r.price : 0))
-            : 0;
 
           const resObj: Resource = {
             ...r,
@@ -3112,10 +2870,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             coverImage: thumb,
             isFeatured,
             featured: isFeatured,
-            accessType,
-            access_type: accessType,
-            price,
-            currency: updated.currency || r.currency || 'INR',
             updatedAt: new Date().toISOString()
           };
           updatedRes = resObj;
@@ -3173,31 +2927,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  const hasUnlockedFreeResource = useCallback((resourceId: string): { isUnlocked: boolean; submissionId?: string } => {
-    if (isAdminAuthenticated) return { isUnlocked: true, submissionId: 'admin_session' };
-    if (currentUser) return { isUnlocked: true, submissionId: `student_${currentUser.id}` };
-    if (typeof window === 'undefined' || !window.localStorage) return { isUnlocked: false };
-    try {
-      const raw = window.localStorage.getItem('digitalmuid_free_unlocked_resources');
-      if (!raw) return { isUnlocked: false };
-      const parsed = JSON.parse(raw);
-      const match = parsed[resourceId] || (resources.find(r => r.slug === resourceId) ? parsed[resources.find(r => r.slug === resourceId)!.id] : null);
-      if (match && match.submissionId) {
-        return { isUnlocked: true, submissionId: match.submissionId };
-      }
-      return { isUnlocked: false };
-    } catch {
-      return { isUnlocked: false };
-    }
-  }, [isAdminAuthenticated, currentUser, resources]);
-
   const recordResourceDownload = async (
     resourceId: string,
     email: string,
     name?: string,
     mobile?: string,
     profession?: string
-  ): Promise<{ success: boolean; leadId?: string; error?: any }> => {
+  ): Promise<{ success: boolean; error?: any }> => {
     try {
       // 1. Optimistic / local state increment
       setResources(prev =>
@@ -3231,201 +2967,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       setLeads(prev => [newLead, ...prev]);
 
-      // Save unlock for returning visitor access without duplicate submissions
-      if (typeof window !== 'undefined' && window.localStorage) {
-        try {
-          const raw = window.localStorage.getItem('digitalmuid_free_unlocked_resources');
-          const map = raw ? JSON.parse(raw) : {};
-          map[resourceId] = {
-            submissionId: newLead.id,
-            timestamp: new Date().toISOString()
-          };
-          if (targetResource?.slug) {
-            map[targetResource.slug] = {
-              submissionId: newLead.id,
-              timestamp: new Date().toISOString()
-            };
-          }
-          window.localStorage.setItem('digitalmuid_free_unlocked_resources', JSON.stringify(map));
-        } catch (e) {
-          console.warn('[AppContext] Could not persist free resource unlock:', e);
-        }
-      }
-
       // 4. Supabase DB persistence for CRM lead
       leadService.insertLead(newLead).catch(err => {
         console.warn('[Supabase Lead Magnet] CRM lead insertion notice:', err);
       });
 
-      // 5. Increment free-resource download count via rate-limited server endpoint (never for paid resources).
-      // Unknown or unhydrated resource IDs remain safely rejected server-side by POST /api/resources/:id/record-download.
-      const isAuthoritativePaidTarget =
-        isAuthoritativePaidResource(resourceId) ||
-        Boolean(targetResource && (isAuthoritativePaidResource(targetResource.id) || isAuthoritativePaidResource(targetResource.slug)));
-      const isFreeLeadResource =
-        !isAuthoritativePaidTarget &&
-        (!targetResource ||
-          (targetResource.accessType !== 'paid' &&
-            targetResource.access_type !== 'paid' &&
-            Number(targetResource.price || 0) === 0));
-      if (isFreeLeadResource) {
-        resourceService.incrementDownloadCount(resourceId).catch(err => {
-          console.warn('[Resources] Download count increment notice:', err);
-        });
-      }
+      // 5. Increment resource download count in Supabase
+      resourceService.incrementDownloadCount(resourceId).catch(err => {
+        console.warn('[Supabase Resources] Download count increment notice:', err);
+      });
 
-      notify('Enquiry received! Your resource is unlocked.', 'success');
-      return { success: true, leadId: newLead.id };
+      notify('Access unlocked! Your download is ready.', 'success');
+      return { success: true };
     } catch (err: any) {
       console.error('[AppContext] Error in recordResourceDownload:', err);
       notify('Unable to register download. Please try again.', 'error');
       return { success: false, error: err };
-    }
-  };
-
-  const hasPurchasedResource = useCallback((resourceId: string): boolean => {
-    if (isAdminAuthenticated) return true;
-    const target = resources.find(r => r.id === resourceId || r.slug === resourceId);
-    if (!target) return false;
-    // Free resources do not require payment
-    if (target.accessType !== 'paid' && target.access_type !== 'paid') {
-      return true;
-    }
-
-    const BUNDLE_ID = '2d50e5e3-711d-4461-a70d-0ed54dd29f17';
-    const isBundleChild = [
-      '27ef2c04-4d4a-4dbe-a702-d4013b2542b9', // Workbook
-      'fafe5ffc-3323-4761-9d22-50a2588f6326', // Calculator
-      '004d374c-d872-4bfe-bf54-8083504e9174', // Copy frameworks
-      '6867ecdd-2797-40f0-bdc8-ead20600ac6c'  // Checklist
-    ].includes(target.id) || [
-      'meta-ads-campaign-planner-workbook',
-      'the-ad-budget-breat-even-calculate',
-      'the-ad-budget-break-even-calculator',
-      '10-high-converting-meta-ads-copy-frameworks',
-      'pre-launch-tracking-audit-checklist'
-    ].includes(target.slug || '');
-
-    const validIdsToCheck = isBundleChild ? [target.id, BUNDLE_ID] : [target.id];
-
-    // Authenticated user checks
-    if (currentUser) {
-      const hasPurchaseRecord = resourcePurchases.some(
-        p => validIdsToCheck.includes(p.resourceId || p.resource_id || '') &&
-             p.status === 'active' &&
-             (p.userId === currentUser.id || p.user_id === currentUser.id)
-      );
-      if (hasPurchaseRecord) return true;
-
-      const hasPayment = studentPayments.some(
-        p => (p.itemType === 'resource' || (p as any).itemType === 'resource') &&
-             validIdsToCheck.includes(p.itemId) &&
-             p.status === 'captured' &&
-             p.userId === currentUser.id
-      );
-      if (hasPayment) return true;
-    }
-
-    // Guest checkout session checks (strictly requires matching verified transaction key)
-    try {
-      if (typeof window !== 'undefined' && window.sessionStorage) {
-        for (const id of validIdsToCheck) {
-          if (window.sessionStorage.getItem(`verified_guest_purchase_${id}`)) {
-            return true;
-          }
-        }
-      }
-    } catch {}
-
-    return false;
-  }, [isAdminAuthenticated, resources, resourcePurchases, currentUser, studentPayments]);
-
-  const purchaseResource = async (
-    resource: Resource,
-    paymentId?: string,
-    orderId?: string
-  ): Promise<{ success: boolean; error?: string }> => {
-    try {
-      const isAuthoritativePaid =
-        isAuthoritativePaidResource(resource.id) || isAuthoritativePaidResource(resource.slug);
-      const isPaid =
-        isAuthoritativePaid ||
-        ((resource.accessType === 'paid' || resource.access_type === 'paid') && (resource.price || 0) > 0);
-      if (isPaid && (!paymentId || !orderId)) {
-        console.warn('[AppContext] Cannot purchase paid resource without verified server payment credentials');
-        return { success: false, error: 'Verified payment credentials are required to acquire this resource.' };
-      }
-      const amount = isPaid ? (resource.price || 0) : 0;
-      const finalPaymentId = paymentId || `free_res_${Date.now()}`;
-      const finalOrderId = orderId || `free_order_${Date.now()}`;
-
-      const newPurchase: ResourcePurchase = {
-        id: generateUUID(),
-        userId: currentUser?.id || 'guest',
-        user_id: currentUser?.id || 'guest',
-        resourceId: resource.id,
-        resource_id: resource.id,
-        razorpayOrderId: finalOrderId,
-        razorpay_order_id: finalOrderId,
-        razorpayPaymentId: finalPaymentId,
-        razorpay_payment_id: finalPaymentId,
-        amount,
-        currency: resource.currency || 'INR',
-        status: 'active',
-        purchasedAt: new Date().toISOString()
-      };
-
-      setResourcePurchases(prev => [newPurchase, ...prev]);
-
-      // Record in student payments ledger if student is logged in
-      if (isPaid && currentUser) {
-        const newPaymentRecord: PaymentRecord = {
-          id: generateUUID(),
-          userId: currentUser.id,
-          itemType: 'resource' as any,
-          itemId: resource.id,
-          itemTitle: resource.title || resource.name || 'Digital Resource',
-          amount,
-          currency: resource.currency || 'INR',
-          razorpayOrderId: finalOrderId,
-          razorpayPaymentId: finalPaymentId,
-          status: 'captured',
-          invoiceUrl: null,
-          createdAt: new Date().toISOString()
-        };
-        setStudentPayments(prev => [newPaymentRecord, ...prev]);
-      } else if (isPaid && typeof window !== 'undefined' && window.sessionStorage) {
-        try {
-          window.sessionStorage.setItem(`verified_guest_purchase_${resource.id}`, finalPaymentId);
-          if (resource.slug) {
-            window.sessionStorage.setItem(`verified_guest_purchase_${resource.slug}`, finalPaymentId);
-          }
-        } catch {}
-      }
-
-      // Increment resource download count in UI state
-      setResources(prev =>
-        prev.map(r => r.id === resource.id ? { ...r, downloadCount: (r.downloadCount || 0) + 1 } : r)
-      );
-
-      // Paid or non-zero-price purchases must NEVER call the public free-download counter endpoint (P0-3 / E-9)
-      const isStrictlyFreePurchase =
-        !isPaid &&
-        resource.accessType !== 'paid' &&
-        resource.access_type !== 'paid' &&
-        Number(resource.price || 0) === 0;
-      if (isStrictlyFreePurchase) {
-        resourceService.incrementDownloadCount(resource.id).catch(err => {
-          console.warn('[Resources] Free download count increment notice:', err);
-        });
-      }
-
-      notify(isPaid ? `Access unlocked for ${resource.title || resource.name}!` : 'Resource ready for download.', 'success');
-      return { success: true };
-    } catch (err: any) {
-      console.error('[AppContext] Error recording resource purchase:', err);
-      notify('Failed to finalize resource purchase. Please try again.', 'error');
-      return { success: false, error: err?.message || 'Failed to complete resource acquisition.' };
     }
   };
 
@@ -3890,7 +3447,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     notify('Settings saved', 'success');
   };
 
-  const contextValue = useMemo<AppContextType>(() => ({
+  return (
+    <AppContext.Provider
+      value={{
         articles,
         refreshArticles,
         addArticle,
@@ -3930,10 +3489,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         publishResource,
         unpublishResource,
         recordResourceDownload,
-        hasUnlockedFreeResource,
-        resourcePurchases,
-        hasPurchasedResource,
-        purchaseResource,
         courses,
         coursesLoading,
         refreshCourses,
@@ -3993,8 +3548,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         refreshUserProfile,
         updateStudentProfile,
         updatePassword,
-        isPasswordRecovery,
-        clearPasswordRecovery,
         studentEnrollments,
         isEnrollmentsLoading,
         enrollmentsError,
@@ -4030,17 +3583,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         isPaymentsLoading,
         paymentsError,
         fetchStudentPayments,
-        fetchStudentResourcePurchases,
-        adminPayments,
-        isAdminPaymentsLoading,
-        adminPaymentsError,
-        fetchAdminPayments,
-        webEnquiries,
-        isWebEnquiriesLoading,
-        webEnquiriesError,
-        fetchAdminWebEnquiries,
-        updateWebEnquiry,
-        deleteWebEnquiry,
         courseProgressMap,
         isProgressLoading,
         fetchCourseProgress,
@@ -4053,39 +3595,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setSearchQuery,
         notification,
         notify
-      }), [
-        articles, refreshArticles, addArticle, updateArticle, deleteArticle, publishArticle, unpublishArticle,
-        videos, refreshVideos, addVideo, updateVideo, deleteVideo, publishVideo, unpublishVideo,
-        frameworks, frameworksLoading, refreshFrameworks, addFramework, updateFramework, deleteFramework, publishFramework, unpublishFramework, toggleFeatureFramework, syncInitialFrameworks,
-        frameworkCategories, refreshFrameworkCategories, addFrameworkCategory, updateFrameworkCategory, deleteFrameworkCategory, toggleFrameworkCategoryStatus, reorderFrameworkCategories,
-        resources, refreshResources, addResource, updateResource, deleteResource, publishResource, unpublishResource, recordResourceDownload, hasUnlockedFreeResource, resourcePurchases, hasPurchasedResource, purchaseResource,
-        courses, coursesLoading, refreshCourses, addCourse, updateCourse, deleteCourse, publishCourse, unpublishCourse, syncInitialCourses,
-        testimonials, addTestimonial, deleteTestimonial,
-        speakingEvents, addSpeakingEvent, deleteSpeakingEvent,
-        consultationProduct, updateConsultationProduct,
-        availabilityRules, updateAvailabilityRules, refreshAvailabilityRules,
-        bookings, getAvailableSlotsForDate, fetchLiveAvailableSlots, createBooking, cancelBooking, rescheduleBooking, updateBookingStatus, deleteBooking,
-        leads, addLead, submitContactMessage, updateLeadStatus, deleteLead,
-        contactMessages, deleteContactMessage,
-        subscribers, addSubscriber, deleteSubscriber,
-        settings, updateSettings, refreshDashboardData,
-        adminUser, adminSession, isAdminAuthenticated, isAuthLoading, adminLogin, adminLogout, requestPasswordReset,
-        currentUser, currentSession, userProfile, isStudentAuthenticated, authRole, studentLogin, studentRegister, studentLogout, refreshUserProfile, updateStudentProfile, updatePassword, isPasswordRecovery, clearPasswordRecovery,
-        studentEnrollments, isEnrollmentsLoading, enrollmentsError, refreshStudentEnrollments,
-        studentBookings, isBookingsLoading, bookingsError, refreshStudentBookings,
-        studentNotifications, isNotificationsLoading, unreadNotificationsCount, fetchStudentNotifications, markNotificationAsRead, markAllNotificationsAsRead,
-        studentBookmarks, isBookmarksLoading, fetchStudentBookmarks, isBookmarked, toggleBookmark,
-        courseWishlist, isWishlistLoading, refreshCourseWishlist, isCourseWishlisted, toggleCourseWishlist, removeFromWishlist,
-        studentCertificates, isCertificatesLoading, certificatesError, fetchStudentCertificates, issueCourseCertificate, getCertificateForCourse,
-        studentPayments, isPaymentsLoading, paymentsError, fetchStudentPayments, fetchStudentResourcePurchases,
-        adminPayments, isAdminPaymentsLoading, adminPaymentsError, fetchAdminPayments,
-        webEnquiries, isWebEnquiriesLoading, webEnquiriesError, fetchAdminWebEnquiries, updateWebEnquiry, deleteWebEnquiry,
-        courseProgressMap, isProgressLoading, fetchCourseProgress, updateLessonPlaybackPosition, toggleLessonProgressCompletion, getCourseProgressStats,
-        isSearchOpen, searchQuery, notification, notify
-      ]);
-
-  return (
-    <AppContext.Provider value={contextValue}>
+      }}
+    >
       {children}
     </AppContext.Provider>
   );

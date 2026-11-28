@@ -43,22 +43,15 @@ import {
   Star,
   BookOpen,
   Image as ImageIcon,
-  Play,
-  CreditCard,
-  Receipt,
-  Building2
+  Play
 } from 'lucide-react';
-import { Article, Video, Framework, Course, Resource, Lead, Booking, ContactMessage, NewsletterSubscriber, AvailabilityRules, LeadStatus, LeadSource, BookingStatus, WebEnquiry, WebEnquiryStatus, PaymentRecord } from '../types';
+import { Article, Video, Framework, Course, Resource, Lead, Booking, ContactMessage, NewsletterSubscriber, AvailabilityRules, LeadStatus, LeadSource, BookingStatus } from '../types';
 import { ArticleEditorModal } from '../components/ArticleEditorModal';
 import { VideoEditorModal } from '../components/VideoEditorModal';
 import { ResourceEditorModal } from '../components/ResourceEditorModal';
 import { FrameworkEditorModal } from '../components/FrameworkEditorModal';
 import { FrameworkCategoriesModal } from '../components/FrameworkCategoriesModal';
 import { CourseEditorModal } from '../components/CourseEditorModal';
-import { InvoiceModal } from '../components/InvoiceModal';
-import { paymentService } from '../services/paymentService';
-import { formatStudentId, formatInvoiceNumber } from '../utils/studentId';
-import { downloadInvoicePdf } from '../utils/pdfGenerator';
 
 interface AdminPageProps {
   navigate: (path: string) => void;
@@ -133,16 +126,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
     updateAvailabilityRules,
     updateSettings,
     refreshDashboardData,
-    adminPayments,
-    isAdminPaymentsLoading,
-    adminPaymentsError,
-    fetchAdminPayments,
-    webEnquiries,
-    isWebEnquiriesLoading,
-    webEnquiriesError,
-    fetchAdminWebEnquiries,
-    updateWebEnquiry,
-    deleteWebEnquiry,
     notify
   } = useApp();
 
@@ -157,10 +140,10 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
 
   // Tabs
   const [activeTab, setActiveTab] = useState<
-    'overview' | 'payments' | 'bookings' | 'leads' | 'web-enquiries' | 'messages' | 'subscribers' | 'pricing' | 'availability' | 'settings' | 'articles' | 'videos' | 'frameworks' | 'courses' | 'resources'
+    'overview' | 'bookings' | 'leads' | 'messages' | 'subscribers' | 'pricing' | 'availability' | 'settings' | 'articles' | 'videos' | 'frameworks' | 'courses' | 'resources'
   >(() => {
     try {
-      const validTabs = ['overview', 'payments', 'bookings', 'leads', 'web-enquiries', 'messages', 'subscribers', 'pricing', 'availability', 'settings', 'articles', 'videos', 'frameworks', 'courses', 'resources'];
+      const validTabs = ['overview', 'bookings', 'leads', 'messages', 'subscribers', 'pricing', 'availability', 'settings', 'articles', 'videos', 'frameworks', 'courses', 'resources'];
       const params = new URLSearchParams(window.location.search);
       const urlTab = params.get('tab');
       if (urlTab && validTabs.includes(urlTab)) {
@@ -213,40 +196,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
       refreshFrameworks();
     }
   }, [activeTab, isAdminAuthenticated, refreshFrameworks]);
-
-  // Sync payments ledger when navigating to Payments tab
-  useEffect(() => {
-    if (activeTab === 'payments' && isAdminAuthenticated) {
-      fetchAdminPayments();
-    }
-  }, [activeTab, isAdminAuthenticated, fetchAdminPayments]);
-
-  // Sync web enquiries when navigating to Web Enquiries tab or Overview
-  useEffect(() => {
-    if ((activeTab === 'web-enquiries' || activeTab === 'overview') && isAdminAuthenticated) {
-      fetchAdminWebEnquiries();
-    }
-  }, [activeTab, isAdminAuthenticated, fetchAdminWebEnquiries]);
-
-  // Web Enquiries Filter & Inspection State
-  const [webEnquirySearch, setWebEnquirySearch] = useState('');
-  const [webEnquiryStatusFilter, setWebEnquiryStatusFilter] = useState<'all' | WebEnquiryStatus>('all');
-  const [webEnquiryTypeFilter, setWebEnquiryTypeFilter] = useState<'all' | string>('all');
-  const [webEnquiryDateFilter, setWebEnquiryDateFilter] = useState<'all' | 'today' | '7days' | '30days'>('all');
-  const [webEnquirySort, setWebEnquirySort] = useState<'newest' | 'oldest'>('newest');
-  const [inspectingWebEnquiry, setInspectingWebEnquiry] = useState<WebEnquiry | null>(null);
-  const [editingInternalNotes, setEditingInternalNotes] = useState('');
-  const [editingAssignedTo, setEditingAssignedTo] = useState('');
-  const [editingFollowUpDate, setEditingFollowUpDate] = useState('');
-  const [isUpdatingEnquiry, setIsUpdatingEnquiry] = useState(false);
-
-  // Payment Ledger Filter & Search State
-  const [paymentSearch, setPaymentSearch] = useState('');
-  const [paymentTypeFilter, setPaymentTypeFilter] = useState<'all' | 'course' | 'consultation' | 'resource'>('all');
-  const [paymentStatusFilter, setPaymentStatusFilter] = useState<'all' | string>('all');
-  const [adminInvoiceModalOpen, setAdminInvoiceModalOpen] = useState(false);
-  const [selectedAdminPayment, setSelectedAdminPayment] = useState<PaymentRecord | null>(null);
-  const [downloadingAdminInvoiceId, setDownloadingAdminInvoiceId] = useState<string | null>(null);
 
   // Bookings Filter & Search State
   const [bookingSearch, setBookingSearch] = useState('');
@@ -881,44 +830,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
     return matchesSearch && matchesStatus && matchesSource;
   });
 
-  // Filtered Web Enquiries
-  const filteredWebEnquiries = webEnquiries.filter((e) => {
-    const q = (webEnquirySearch || '').toLowerCase().trim();
-    const matchesSearch =
-      q === '' ||
-      (e.referenceId || '').toLowerCase().includes(q) ||
-      (e.name || '').toLowerCase().includes(q) ||
-      (e.businessName || '').toLowerCase().includes(q) ||
-      (e.email || '').toLowerCase().includes(q) ||
-      (e.phone || '').toLowerCase().includes(q) ||
-      (e.projectType || '').toLowerCase().includes(q) ||
-      (e.timeline || '').toLowerCase().includes(q) ||
-      (e.details?.additionalRequirements || '').toLowerCase().includes(q) ||
-      (e.details?.internalNotes || '').toLowerCase().includes(q);
-
-    const matchesStatus = webEnquiryStatusFilter === 'all' || e.status === webEnquiryStatusFilter;
-    const matchesType = webEnquiryTypeFilter === 'all' || e.projectType === webEnquiryTypeFilter;
-
-    let matchesDate = true;
-    if (webEnquiryDateFilter !== 'all' && e.createdAt) {
-      const createdDate = new Date(e.createdAt).getTime();
-      const now = Date.now();
-      if (webEnquiryDateFilter === 'today') {
-        matchesDate = now - createdDate <= 24 * 60 * 60 * 1000;
-      } else if (webEnquiryDateFilter === '7days') {
-        matchesDate = now - createdDate <= 7 * 24 * 60 * 60 * 1000;
-      } else if (webEnquiryDateFilter === '30days') {
-        matchesDate = now - createdDate <= 30 * 24 * 60 * 60 * 1000;
-      }
-    }
-
-    return matchesSearch && matchesStatus && matchesType && matchesDate;
-  }).sort((a, b) => {
-    const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-    const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-    return webEnquirySort === 'newest' ? timeB - timeA : timeA - timeB;
-  });
-
   // Filtered Contact Messages
   const filteredMessages = contactMessages.filter(m => {
     const q = (messageSearch || '').toLowerCase().trim();
@@ -941,27 +852,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
       ((s.name || '').toLowerCase().includes(q)) ||
       ((s.source || '').toLowerCase().includes(q))
     );
-  });
-
-  // Filtered Payments Ledger
-  const filteredPayments = adminPayments.filter(p => {
-    const q = (paymentSearch || '').toLowerCase().trim();
-    const invNo = (p.invoiceNumber || formatInvoiceNumber(p.createdAt, p.razorpayPaymentId || p.id)).toLowerCase();
-    const stuId = (p.studentId || formatStudentId(p.userId)).toLowerCase();
-
-    const matchesSearch =
-      q === '' ||
-      (p.itemTitle || '').toLowerCase().includes(q) ||
-      invNo.includes(q) ||
-      stuId.includes(q) ||
-      (p.razorpayOrderId || '').toLowerCase().includes(q) ||
-      (p.razorpayPaymentId || '').toLowerCase().includes(q) ||
-      (p.id || '').toLowerCase().includes(q) ||
-      (p.userId || '').toLowerCase().includes(q);
-
-    const matchesType = paymentTypeFilter === 'all' || p.itemType === paymentTypeFilter;
-    const matchesStatus = paymentStatusFilter === 'all' || p.status === paymentStatusFilter;
-    return matchesSearch && matchesType && matchesStatus;
   });
 
   // Session verification loading state
@@ -1187,10 +1077,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
       <div className="flex items-center gap-2 overflow-x-auto pb-2 scrollbar-none border-b border-slate-800">
         {[
           { id: 'overview', label: 'Overview', icon: TrendingUp },
-          { id: 'payments', label: `Purchase History (${adminPayments.length})`, icon: CreditCard },
           { id: 'bookings', label: `Consultations (${bookings.length})`, icon: Calendar },
           { id: 'leads', label: `Leads & CRM (${leads.length})`, icon: Users },
-          { id: 'web-enquiries', label: `Web Enquiries (${webEnquiries.length})`, icon: Globe },
           { id: 'messages', label: `Inquiries (${contactMessages.length})`, icon: MessageSquare },
           { id: 'subscribers', label: `Subscribers (${subscribers.length})`, icon: UserCheck },
           { id: 'pricing', label: 'Consultation Pricing', icon: DollarSign },
@@ -1227,50 +1115,36 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
       {activeTab === 'overview' && (
         <div className="space-y-8">
           {/* Key Metrics */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-            <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+            <div className="p-6 rounded-2xl bg-slate-900 border border-slate-800 space-y-2">
               <div className="text-xs text-slate-400 uppercase tracking-wider font-semibold">Total Revenue</div>
-              <div className="text-2xl lg:text-3xl font-display font-black text-white font-mono">₹{totalRevenue.toFixed(2)}</div>
+              <div className="text-3xl font-display font-black text-white font-mono">₹{totalRevenue.toFixed(2)}</div>
               <div className="text-[11px] text-emerald-400 flex items-center gap-1 font-mono">
-                <CheckCircle2 className="w-3.5 h-3.5" /> Live Payments
+                <CheckCircle2 className="w-3.5 h-3.5" /> Live Supabase Bookings
               </div>
             </div>
 
-            <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-2">
+            <div className="p-6 rounded-2xl bg-slate-900 border border-slate-800 space-y-2">
               <div className="text-xs text-slate-400 uppercase tracking-wider font-semibold">Booked Sessions</div>
-              <div className="text-2xl lg:text-3xl font-display font-black text-white font-mono">{bookings.length}</div>
+              <div className="text-3xl font-display font-black text-white font-mono">{bookings.length}</div>
               <div className="text-[11px] text-[#FF6B00]">
                 {bookings.filter((b) => b.status === 'confirmed').length} Active / Confirmed
               </div>
             </div>
 
-            <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-2">
+            <div className="p-6 rounded-2xl bg-slate-900 border border-slate-800 space-y-2">
               <div className="text-xs text-slate-400 uppercase tracking-wider font-semibold">CRM Leads</div>
-              <div className="text-2xl lg:text-3xl font-display font-black text-white font-mono">{leads.length}</div>
+              <div className="text-3xl font-display font-black text-white font-mono">{leads.length}</div>
               <div className="text-[11px] text-[#1877F2]">
                 {leads.filter(l => l.status === 'New').length} New Uncontacted
               </div>
             </div>
 
-            <div
-              onClick={() => handleSelectTab('web-enquiries')}
-              className="p-5 rounded-2xl bg-slate-900 border border-slate-800 hover:border-slate-700 transition-all cursor-pointer group space-y-2"
-            >
-              <div className="flex items-center justify-between text-xs text-slate-400 uppercase tracking-wider font-semibold">
-                <span>Web Enquiries</span>
-                <Globe className="w-3.5 h-3.5 text-emerald-400 group-hover:scale-110 transition-transform" />
-              </div>
-              <div className="text-2xl lg:text-3xl font-display font-black text-white font-mono">{webEnquiries.length}</div>
-              <div className="text-[11px] text-emerald-400">
-                {webEnquiries.filter(e => e.status === 'New').length} New Uncontacted
-              </div>
-            </div>
-
-            <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-2">
-              <div className="text-xs text-slate-400 uppercase tracking-wider font-semibold">Subscribers & Msg</div>
-              <div className="text-2xl lg:text-3xl font-display font-black text-white font-mono">{subscribers.length + contactMessages.length}</div>
-              <div className="text-[11px] text-slate-400 truncate">
-                {subscribers.length} Subs · {contactMessages.length} Msg
+            <div className="p-6 rounded-2xl bg-slate-900 border border-slate-800 space-y-2">
+              <div className="text-xs text-slate-400 uppercase tracking-wider font-semibold">Newsletter & Messages</div>
+              <div className="text-3xl font-display font-black text-white font-mono">{subscribers.length + contactMessages.length}</div>
+              <div className="text-[11px] text-slate-400">
+                {subscribers.length} Subs · {contactMessages.length} Messages
               </div>
             </div>
           </div>
@@ -1356,297 +1230,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
               )}
             </div>
           </div>
-        </div>
-      )}
-
-      {/* ========================================================================= */}
-      {/* TAB: PAYMENTS & PURCHASE HISTORY (CRM) */}
-      {/* ========================================================================= */}
-      {activeTab === 'payments' && (
-        <div className="space-y-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <div className="flex items-center gap-2">
-                <CreditCard className="w-5 h-5 text-[#FF6B00]" />
-                <h2 className="text-xl font-display font-bold text-white">Purchase History & Payment Ledger</h2>
-              </div>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Authoritative transaction ledger populated from <span className="font-mono text-slate-300">public.payments</span> across courses and consultations.
-              </p>
-            </div>
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                onClick={() => fetchAdminPayments()}
-                disabled={isAdminPaymentsLoading}
-                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition-colors flex items-center gap-1.5 cursor-pointer"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isAdminPaymentsLoading ? 'animate-spin text-[#FF6B00]' : ''}`} />
-                <span>Refresh Ledger</span>
-              </button>
-              <span className="text-xs text-slate-400 font-mono">
-                {filteredPayments.length} of {adminPayments.length} records
-              </span>
-            </div>
-          </div>
-
-          {/* Metrics summary cards */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {(() => {
-              const totalRevenue = adminPayments.reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
-              const courseRevenue = adminPayments
-                .filter((p) => p.itemType === 'course')
-                .reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
-              const consultationRevenue = adminPayments
-                .filter((p) => p.itemType === 'consultation')
-                .reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
-              const resourceRevenue = adminPayments
-                .filter((p) => p.itemType === 'resource' || (p as any).itemType === 'resource')
-                .reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
-              return (
-                <>
-                  <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-1">
-                    <div className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Total Captured Volume</div>
-                    <div className="text-2xl font-mono font-bold text-[#FF6B00]">₹{totalRevenue.toLocaleString('en-IN')}</div>
-                    <div className="text-[11px] text-slate-500 font-interface">{adminPayments.length} verified transactions</div>
-                  </div>
-                  <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-1">
-                    <div className="text-xs font-semibold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-                      <GraduationCap className="w-3.5 h-3.5 text-blue-400" />
-                      <span>Course Purchases</span>
-                    </div>
-                    <div className="text-2xl font-mono font-bold text-white">₹{courseRevenue.toLocaleString('en-IN')}</div>
-                    <div className="text-[11px] text-slate-500 font-interface">
-                      {adminPayments.filter((p) => p.itemType === 'course').length} enrollments
-                    </div>
-                  </div>
-                  <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-1">
-                    <div className="text-xs font-semibold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-                      <Calendar className="w-3.5 h-3.5 text-amber-400" />
-                      <span>Consultation Purchases</span>
-                    </div>
-                    <div className="text-2xl font-mono font-bold text-white">₹{consultationRevenue.toLocaleString('en-IN')}</div>
-                    <div className="text-[11px] text-slate-500 font-interface">
-                      {adminPayments.filter((p) => p.itemType === 'consultation').length} advisory sessions
-                    </div>
-                  </div>
-                  <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-1">
-                    <div className="text-xs font-semibold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-                      <Download className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>Resource Purchases</span>
-                    </div>
-                    <div className="text-2xl font-mono font-bold text-white">₹{resourceRevenue.toLocaleString('en-IN')}</div>
-                    <div className="text-[11px] text-slate-500 font-interface">
-                      {adminPayments.filter((p) => p.itemType === 'resource' || (p as any).itemType === 'resource').length} toolkits acquired
-                    </div>
-                  </div>
-                </>
-              );
-            })()}
-          </div>
-
-          {/* Filter Bar */}
-          <div className="p-4 rounded-2xl bg-slate-900 border border-slate-800 flex flex-col sm:flex-row gap-4 items-center justify-between">
-            <div className="relative w-full sm:w-80">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                placeholder="Search by title, Razorpay ID, order ID..."
-                value={paymentSearch}
-                onChange={(e) => setPaymentSearch(e.target.value)}
-                className="w-full pl-9 pr-4 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#FF6B00]"
-              />
-            </div>
-
-            {/* Type Filter Buttons */}
-            <div className="flex items-center gap-2 w-full sm:w-auto overflow-x-auto">
-              <span className="text-xs text-slate-400 font-medium whitespace-nowrap">Category:</span>
-              {[
-                { id: 'all', label: `All (${adminPayments.length})` },
-                { id: 'course', label: `Courses (${adminPayments.filter((p) => p.itemType === 'course').length})` },
-                { id: 'consultation', label: `Consultations (${adminPayments.filter((p) => p.itemType === 'consultation').length})` },
-                { id: 'resource', label: `Resources (${adminPayments.filter((p) => p.itemType === 'resource' || (p as any).itemType === 'resource').length})` }
-              ].map((filterTab) => (
-                <button
-                  key={filterTab.id}
-                  type="button"
-                  onClick={() => setPaymentTypeFilter(filterTab.id as any)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
-                    paymentTypeFilter === filterTab.id
-                      ? 'bg-[#FF6B00] text-white shadow-sm'
-                      : 'bg-slate-950 text-slate-400 hover:text-white border border-slate-800'
-                  }`}
-                >
-                  {filterTab.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Payments Table */}
-          {isAdminPaymentsLoading && adminPayments.length === 0 ? (
-            <div className="p-16 rounded-3xl bg-slate-900 border border-slate-800 flex flex-col items-center justify-center space-y-3">
-              <Loader2 className="w-8 h-8 text-[#FF6B00] animate-spin" />
-              <p className="text-sm text-slate-400">Loading purchase history from database...</p>
-            </div>
-          ) : filteredPayments.length === 0 ? (
-            <div className="p-16 rounded-3xl bg-slate-900 border border-slate-800 text-center space-y-3">
-              <Receipt className="w-10 h-10 text-slate-600 mx-auto" />
-              <h3 className="text-base font-display font-bold text-white">No Payment Records Found</h3>
-              <p className="text-xs text-slate-400 max-w-md mx-auto">
-                {paymentSearch || paymentTypeFilter !== 'all'
-                  ? 'No transaction records match the current filters. Try resetting the search or filter.'
-                  : 'Verified transactions from Razorpay checkout will automatically populate in this ledger.'}
-              </p>
-            </div>
-          ) : (
-            <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400 uppercase tracking-wider text-[11px]">
-                    <th className="py-3.5 px-4 font-semibold">Invoice No</th>
-                    <th className="py-3.5 px-4 font-semibold">Date & Time</th>
-                    <th className="py-3.5 px-4 font-semibold">Type</th>
-                    <th className="py-3.5 px-4 font-semibold">Item / Service Title</th>
-                    <th className="py-3.5 px-4 font-semibold">Student ID</th>
-                    <th className="py-3.5 px-4 font-semibold">Amount</th>
-                    <th className="py-3.5 px-4 font-semibold">Gateway Ref</th>
-                    <th className="py-3.5 px-4 font-semibold">Status</th>
-                    <th className="py-3.5 px-4 font-semibold text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800 text-slate-300">
-                  {filteredPayments.map((p) => {
-                    const isConsultation = p.itemType === 'consultation';
-                    const persistentInvoiceNo = p.invoiceNumber || formatInvoiceNumber(p.createdAt, p.razorpayPaymentId || p.id);
-                    const displayStudentId = p.studentId || formatStudentId(p.userId);
-
-                    const formattedDate = p.createdAt
-                      ? new Date(p.createdAt).toLocaleDateString('en-IN', {
-                          year: 'numeric',
-                          month: 'short',
-                          day: 'numeric',
-                          hour: '2-digit',
-                          minute: '2-digit'
-                        })
-                      : '—';
-
-                    return (
-                      <tr key={p.id} className="hover:bg-slate-800/50 transition-colors">
-                        <td className="py-3.5 px-4 whitespace-nowrap font-mono font-bold text-white text-[11px]">
-                          {persistentInvoiceNo}
-                        </td>
-                        <td className="py-3.5 px-4 whitespace-nowrap text-slate-400 font-mono text-[11px]">
-                          {formattedDate}
-                        </td>
-                        <td className="py-3.5 px-4 whitespace-nowrap">
-                          {p.itemType === 'resource' || (p as any).itemType === 'resource' ? (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 text-[10px] font-bold uppercase tracking-wider">
-                              <Download className="w-3 h-3" />
-                              <span>Resource</span>
-                            </span>
-                          ) : isConsultation ? (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/30 text-[10px] font-bold uppercase tracking-wider">
-                              <Calendar className="w-3 h-3" />
-                              <span>Consultation</span>
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-blue-500/10 text-blue-400 border border-blue-500/30 text-[10px] font-bold uppercase tracking-wider">
-                              <GraduationCap className="w-3 h-3" />
-                              <span>Course</span>
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-3.5 px-4 font-semibold text-white max-w-xs truncate" title={p.itemTitle || ''}>
-                          {p.itemTitle}
-                        </td>
-                        <td className="py-3.5 px-4 whitespace-nowrap">
-                          <span className="font-mono text-xs text-blue-400 bg-blue-500/10 px-2 py-0.5 rounded border border-blue-500/30">
-                            {displayStudentId}
-                          </span>
-                        </td>
-                        <td className="py-3.5 px-4 whitespace-nowrap font-mono font-bold text-[#FF6B00]">
-                          ₹{Number(p.amount).toLocaleString('en-IN')} {p.currency}
-                        </td>
-                        <td className="py-3.5 px-4 whitespace-nowrap font-mono text-slate-300 text-[11px]">
-                          <div>{p.razorpayPaymentId || '—'}</div>
-                          {p.razorpayOrderId && (
-                            <div className="text-[10px] text-slate-500 truncate max-w-[120px]">{p.razorpayOrderId}</div>
-                          )}
-                        </td>
-                        <td className="py-3.5 px-4 whitespace-nowrap">
-                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium capitalize ${
-                            p.status === 'captured' || p.status === 'paid'
-                              ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
-                              : 'bg-amber-500/10 text-amber-400 border border-amber-500/30'
-                          }`}>
-                            <CheckCircle2 className="w-3 h-3" />
-                            <span>{p.status}</span>
-                          </span>
-                        </td>
-                        <td className="py-3.5 px-4 whitespace-nowrap text-right">
-                          <div className="flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSelectedAdminPayment(p);
-                                setAdminInvoiceModalOpen(true);
-                              }}
-                              className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold transition-colors inline-flex items-center gap-1 cursor-pointer"
-                              title="View Document Details"
-                            >
-                              <Eye className="w-3.5 h-3.5 text-slate-400" />
-                              <span>View</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                setDownloadingAdminInvoiceId(p.id);
-                                try {
-                                  if (p.status === 'refunded') {
-                                    await paymentService.downloadOfficialCreditNote(p.razorpayPaymentId || p.id);
-                                  } else {
-                                    const res = await paymentService.downloadOfficialInvoice(p.razorpayPaymentId || p.id, persistentInvoiceNo);
-                                    if (!res.success) {
-                                      downloadInvoicePdf({
-                                        paymentId: p.razorpayPaymentId || p.id,
-                                        orderId: p.razorpayOrderId,
-                                        customerName: 'Valued Student',
-                                        studentId: displayStudentId,
-                                        itemTitle: p.itemTitle || 'Educational Service',
-                                        itemType: p.itemType,
-                                        amount: Number(p.amount) || 0,
-                                        currency: p.currency || 'INR',
-                                        paymentDate: p.createdAt,
-                                        status: p.status,
-                                        invoiceNumber: persistentInvoiceNo
-                                      });
-                                    }
-                                  }
-                                } finally {
-                                  setDownloadingAdminInvoiceId(null);
-                                }
-                              }}
-                              disabled={downloadingAdminInvoiceId === p.id}
-                              className={`px-2.5 py-1 rounded-lg text-white text-[11px] font-bold uppercase tracking-wider transition-colors inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
-                                p.status === 'refunded'
-                                  ? 'bg-rose-600 hover:bg-rose-700'
-                                  : 'bg-[#FF6B00] hover:bg-[#e66000]'
-                              }`}
-                              title={p.status === 'refunded' ? 'Download Credit Note PDF' : 'Download Tax Invoice PDF'}
-                            >
-                              <Download className="w-3 h-3" />
-                              <span>{downloadingAdminInvoiceId === p.id ? '...' : p.status === 'refunded' ? 'CN' : 'PDF'}</span>
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
         </div>
       )}
 
@@ -2033,545 +1616,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
               </tbody>
             </table>
           </div>
-        </div>
-      )}
-
-      {/* ========================================================================= */}
-      {/* TAB: WEB ENQUIRIES & PROJECT BRIEFS (CRM) */}
-      {/* ========================================================================= */}
-      {activeTab === 'web-enquiries' && (
-        <div className="space-y-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <div className="flex items-center gap-2">
-                <Globe className="w-5 h-5 text-[#FF6B00]" />
-                <h2 className="text-xl font-display font-bold text-white">Web Enquiries & Project Briefs (CRM)</h2>
-              </div>
-              <p className="text-xs text-slate-400 mt-1">
-                Website design & development briefs submitted from /web. Track scope, client goals, status, and proposal progress.
-              </p>
-            </div>
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                onClick={() => fetchAdminWebEnquiries()}
-                disabled={isWebEnquiriesLoading}
-                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition-colors flex items-center gap-1.5 cursor-pointer"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isWebEnquiriesLoading ? 'animate-spin text-[#FF6B00]' : ''}`} />
-                <span>Refresh</span>
-              </button>
-              <span className="text-xs text-slate-400 font-mono bg-slate-900 px-3 py-1.5 rounded-xl border border-slate-800">
-                {filteredWebEnquiries.length} / {webEnquiries.length} Enquiries
-              </span>
-            </div>
-          </div>
-
-          {/* Summary Cards: All 7 Status Metrics */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
-            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
-              <div className="text-[10px] text-slate-400 uppercase tracking-wider font-semibold">Total</div>
-              <div className="text-xl font-display font-bold text-white font-mono">{webEnquiries.length}</div>
-            </div>
-            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
-              <div className="text-[10px] text-emerald-400 uppercase tracking-wider font-semibold">New</div>
-              <div className="text-xl font-display font-bold text-emerald-400 font-mono">
-                {webEnquiries.filter((e) => e.status === 'New').length}
-              </div>
-            </div>
-            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
-              <div className="text-[10px] text-blue-400 uppercase tracking-wider font-semibold">Contacted</div>
-              <div className="text-xl font-display font-bold text-blue-400 font-mono">
-                {webEnquiries.filter((e) => e.status === 'Contacted').length}
-              </div>
-            </div>
-            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
-              <div className="text-[10px] text-indigo-400 uppercase tracking-wider font-semibold">Qualified</div>
-              <div className="text-xl font-display font-bold text-indigo-400 font-mono">
-                {webEnquiries.filter((e) => e.status === 'Qualified').length}
-              </div>
-            </div>
-            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
-              <div className="text-[10px] text-amber-400 uppercase tracking-wider font-semibold">Proposal Sent</div>
-              <div className="text-xl font-display font-bold text-amber-400 font-mono">
-                {webEnquiries.filter((e) => e.status === 'Proposal Sent').length}
-              </div>
-            </div>
-            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
-              <div className="text-[10px] text-[#FF6B00] uppercase tracking-wider font-semibold">Won</div>
-              <div className="text-xl font-display font-bold text-[#FF6B00] font-mono">
-                {webEnquiries.filter((e) => e.status === 'Won').length}
-              </div>
-            </div>
-            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
-              <div className="text-[10px] text-rose-400 uppercase tracking-wider font-semibold">Lost</div>
-              <div className="text-xl font-display font-bold text-rose-400 font-mono">
-                {webEnquiries.filter((e) => e.status === 'Lost').length}
-              </div>
-            </div>
-          </div>
-
-          {/* Search & Filters */}
-          <div className="p-4 rounded-2xl bg-slate-900 border border-slate-800 flex flex-col lg:flex-row gap-4 items-center justify-between">
-            <div className="relative w-full lg:w-72">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                placeholder="Search by ref, name, business, email, phone..."
-                value={webEnquirySearch}
-                onChange={(e) => setWebEnquirySearch(e.target.value)}
-                className="w-full pl-9 pr-4 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#FF6B00]"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3 w-full lg:w-auto">
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-slate-400 font-medium">Status:</span>
-                <select
-                  value={webEnquiryStatusFilter}
-                  onChange={(e) => setWebEnquiryStatusFilter(e.target.value as any)}
-                  className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none"
-                >
-                  <option value="all">All Statuses</option>
-                  <option value="New">New</option>
-                  <option value="Contacted">Contacted</option>
-                  <option value="Qualified">Qualified</option>
-                  <option value="Proposal Sent">Proposal Sent</option>
-                  <option value="Won">Won</option>
-                  <option value="Lost">Lost</option>
-                </select>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-slate-400 font-medium">Project:</span>
-                <select
-                  value={webEnquiryTypeFilter}
-                  onChange={(e) => setWebEnquiryTypeFilter(e.target.value)}
-                  className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none max-w-[170px] truncate"
-                >
-                  <option value="all">All Project Types</option>
-                  <option value="New business website">New business website</option>
-                  <option value="Redesign an existing website">Redesign an existing website</option>
-                  <option value="LMS / E-learning website">LMS / E-learning website</option>
-                  <option value="Booking website">Booking website</option>
-                  <option value="Travel website">Travel website</option>
-                  <option value="E-commerce website">E-commerce website</option>
-                  <option value="Landing page">Landing page</option>
-                  <option value="Portfolio / Personal brand">Portfolio / Personal brand</option>
-                  <option value="Custom web application">Custom web application</option>
-                </select>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-slate-400 font-medium">Date:</span>
-                <select
-                  value={webEnquiryDateFilter}
-                  onChange={(e) => setWebEnquiryDateFilter(e.target.value as any)}
-                  className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none"
-                >
-                  <option value="all">All Time</option>
-                  <option value="today">Today (24h)</option>
-                  <option value="7days">Last 7 Days</option>
-                  <option value="30days">Last 30 Days</option>
-                </select>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-slate-400 font-medium">Sort:</span>
-                <select
-                  value={webEnquirySort}
-                  onChange={(e) => setWebEnquirySort(e.target.value as any)}
-                  className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none"
-                >
-                  <option value="newest">Newest First</option>
-                  <option value="oldest">Oldest First</option>
-                </select>
-              </div>
-            </div>
-          </div>
-
-          {/* Enquiries Table */}
-          <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900 shadow-xl">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-950 text-slate-400 uppercase font-semibold border-b border-slate-800">
-                <tr>
-                  <th className="p-4">Ref ID</th>
-                  <th className="p-4">Client / Business</th>
-                  <th className="p-4">Project Type & Timeline</th>
-                  <th className="p-4">Contact</th>
-                  <th className="p-4">Date</th>
-                  <th className="p-4">Status & Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800 text-slate-300">
-                {filteredWebEnquiries.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="p-8 text-center text-slate-500">
-                      {webEnquiries.length === 0
-                        ? 'No web enquiries received yet. Submissions from /web will appear here.'
-                        : 'No web enquiries match the search and filter criteria.'}
-                    </td>
-                  </tr>
-                ) : (
-                  filteredWebEnquiries.map((enquiry) => (
-                    <tr key={enquiry.id} className="hover:bg-slate-850/60 transition-colors">
-                      <td className="p-4 font-mono font-bold text-slate-200">
-                        <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-[11px] text-emerald-400">
-                          {enquiry.referenceId}
-                        </span>
-                      </td>
-                      <td className="p-4">
-                        <div className="font-bold text-white text-sm">{enquiry.name}</div>
-                        <div className="text-slate-400 text-xs flex items-center gap-1.5 mt-0.5">
-                          <Building2 className="w-3 h-3 text-[#FF6B00]" />
-                          <span>{enquiry.businessName}</span>
-                          {enquiry.details?.businessStage && (
-                            <span className="text-[10px] text-slate-500">· {enquiry.details.businessStage}</span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="p-4">
-                        <div className="font-semibold text-slate-200">{enquiry.projectType}</div>
-                        <div className="text-slate-400 text-[11px] flex items-center gap-1 mt-0.5">
-                          <Clock className="w-3 h-3 text-slate-500" />
-                          <span>{enquiry.timeline}</span>
-                        </div>
-                      </td>
-                      <td className="p-4">
-                        <div>
-                          <a
-                            href={`mailto:${enquiry.email}`}
-                            className="text-[#60A5FA] hover:underline flex items-center gap-1"
-                          >
-                            <Mail className="w-3 h-3" />
-                            <span>{enquiry.email}</span>
-                          </a>
-                        </div>
-                        {enquiry.phone && (
-                          <div className="mt-0.5">
-                            <a
-                              href={`https://wa.me/${enquiry.phone.replace(/[^0-9]/g, '')}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="text-emerald-400 hover:underline flex items-center gap-1 text-[11px]"
-                            >
-                              <Phone className="w-3 h-3" />
-                              <span>{enquiry.phone}</span>
-                            </a>
-                          </div>
-                        )}
-                      </td>
-                      <td className="p-4 text-slate-400 text-[11px] whitespace-nowrap">
-                        {enquiry.createdAt ? new Date(enquiry.createdAt).toLocaleDateString() : '—'}
-                      </td>
-                      <td className="p-4">
-                        <div className="flex items-center gap-2">
-                          <select
-                            value={enquiry.status}
-                            onChange={async (e) => {
-                              const newStatus = e.target.value as WebEnquiryStatus;
-                              await updateWebEnquiry(enquiry.id, { status: newStatus });
-                              notify(`Updated enquiry ${enquiry.referenceId} status to ${newStatus}`, 'success');
-                            }}
-                            className={`px-2 py-1 rounded-lg border text-[11px] font-semibold focus:outline-none ${
-                              enquiry.status === 'New'
-                                ? 'bg-emerald-950/80 border-emerald-700 text-emerald-300'
-                                : enquiry.status === 'Won'
-                                ? 'bg-[#FF6B00]/20 border-[#FF6B00] text-[#FF6B00]'
-                                : enquiry.status === 'Lost'
-                                ? 'bg-rose-950/60 border-rose-800 text-rose-300'
-                                : 'bg-slate-950 border-slate-700 text-slate-200'
-                            }`}
-                          >
-                            <option value="New">New</option>
-                            <option value="Contacted">Contacted</option>
-                            <option value="Qualified">Qualified</option>
-                            <option value="Proposal Sent">Proposal Sent</option>
-                            <option value="Won">Won</option>
-                            <option value="Lost">Lost</option>
-                          </select>
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setInspectingWebEnquiry(enquiry);
-                              setEditingInternalNotes(enquiry.details?.internalNotes || '');
-                              setEditingAssignedTo(enquiry.details?.assignedTo || '');
-                              setEditingFollowUpDate(enquiry.details?.followUpDate || '');
-                            }}
-                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-200 flex items-center gap-1 transition-colors cursor-pointer"
-                            title="View Full Brief Details"
-                          >
-                            <Eye className="w-3 h-3" />
-                            <span>View Brief</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              if (window.confirm(`Delete web enquiry record ${enquiry.referenceId} for ${enquiry.name}?`)) {
-                                await deleteWebEnquiry(enquiry.id);
-                                notify(`Deleted enquiry ${enquiry.referenceId}`, 'info');
-                              }
-                            }}
-                            className="p-1 text-slate-500 hover:text-red-400 hover:bg-slate-800 rounded transition-colors cursor-pointer"
-                            title="Delete Enquiry"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-
-          {/* INSPECTION MODAL FOR SELECTED WEB ENQUIRY */}
-          {inspectingWebEnquiry && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm overflow-y-auto">
-              <div className="w-full max-w-3xl my-8 p-6 sm:p-8 rounded-3xl bg-[#0A1A2F] border border-white/15 shadow-2xl space-y-6 text-left relative max-h-[90vh] overflow-y-auto">
-                <div className="flex items-start justify-between pb-4 border-b border-white/10">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-xs font-mono font-bold">
-                        {inspectingWebEnquiry.referenceId}
-                      </span>
-                      <span className="text-xs text-slate-400 font-mono">
-                        Submitted: {inspectingWebEnquiry.createdAt ? new Date(inspectingWebEnquiry.createdAt).toLocaleString() : '—'}
-                      </span>
-                    </div>
-                    <h3 className="text-xl sm:text-2xl font-display font-bold text-white mt-1">
-                      {inspectingWebEnquiry.businessName}
-                    </h3>
-                    <p className="text-xs text-slate-300">
-                      Primary Contact: <strong className="text-white">{inspectingWebEnquiry.name}</strong> ({inspectingWebEnquiry.email} · {inspectingWebEnquiry.phone})
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setInspectingWebEnquiry(null)}
-                    className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
-                  >
-                    <X className="w-5 h-5" />
-                  </button>
-                </div>
-
-                {/* Scope & Readiness Grid */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
-                    <span className="text-slate-400 font-semibold uppercase text-[10px]">Project Type</span>
-                    <p className="text-white font-medium">{inspectingWebEnquiry.projectType}</p>
-                  </div>
-                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
-                    <span className="text-slate-400 font-semibold uppercase text-[10px]">Business Stage</span>
-                    <p className="text-white font-medium">{inspectingWebEnquiry.details?.businessStage || '—'}</p>
-                  </div>
-                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
-                    <span className="text-slate-400 font-semibold uppercase text-[10px]">Timeline</span>
-                    <p className="text-white font-medium">{inspectingWebEnquiry.timeline}</p>
-                  </div>
-                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
-                    <span className="text-slate-400 font-semibold uppercase text-[10px]">Decision-Maker</span>
-                    <p className="text-white font-medium">{inspectingWebEnquiry.details?.decisionMaker || '—'}</p>
-                  </div>
-                </div>
-
-                {/* URLs & Content Readiness */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
-                    <span className="text-slate-400 font-semibold uppercase text-[10px]">Existing Website</span>
-                    <p>
-                      {inspectingWebEnquiry.details?.existingWebsiteUrl ? (
-                        <a
-                          href={inspectingWebEnquiry.details.existingWebsiteUrl.startsWith('http') ? inspectingWebEnquiry.details.existingWebsiteUrl : `https://${inspectingWebEnquiry.details.existingWebsiteUrl}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-[#60A5FA] hover:underline flex items-center gap-1 font-mono"
-                        >
-                          <ExternalLink className="w-3 h-3" />
-                          <span>{inspectingWebEnquiry.details.existingWebsiteUrl}</span>
-                        </a>
-                      ) : (
-                        <span className="text-slate-500">None specified (New website)</span>
-                      )}
-                    </p>
-                  </div>
-
-                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
-                    <span className="text-slate-400 font-semibold uppercase text-[10px]">Content Readiness</span>
-                    <p className="text-slate-200">{inspectingWebEnquiry.details?.contentReadiness || 'Not specified'}</p>
-                  </div>
-                </div>
-
-                {/* Reference URLs */}
-                {inspectingWebEnquiry.details?.referenceUrls && (
-                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-xs space-y-1">
-                    <span className="text-slate-400 font-semibold uppercase text-[10px]">Inspiration / Reference Websites</span>
-                    <p className="text-slate-200 font-mono break-all">{inspectingWebEnquiry.details.referenceUrls}</p>
-                  </div>
-                )}
-
-                {/* Goals & Features */}
-                <div className="space-y-3">
-                  <div>
-                    <span className="text-xs font-semibold uppercase tracking-wider text-slate-400 block mb-1.5">
-                      Client Goals ({inspectingWebEnquiry.details?.goals?.length || 0})
-                    </span>
-                    <div className="flex flex-wrap gap-1.5">
-                      {inspectingWebEnquiry.details?.goals && inspectingWebEnquiry.details.goals.length > 0 ? (
-                        inspectingWebEnquiry.details.goals.map((goal, idx) => (
-                          <span key={idx} className="px-2.5 py-1 rounded-lg bg-blue-500/10 border border-blue-500/30 text-blue-300 text-xs">
-                            {goal}
-                          </span>
-                        ))
-                      ) : (
-                        <span className="text-xs text-slate-500">No specific goals selected</span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div>
-                    <span className="text-xs font-semibold uppercase tracking-wider text-slate-400 block mb-1.5">
-                      Requested Features ({inspectingWebEnquiry.details?.features?.length || 0})
-                    </span>
-                    <div className="flex flex-wrap gap-1.5">
-                      {inspectingWebEnquiry.details?.features && inspectingWebEnquiry.details.features.length > 0 ? (
-                        inspectingWebEnquiry.details.features.map((feat, idx) => (
-                          <span key={idx} className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs">
-                            {feat}
-                          </span>
-                        ))
-                      ) : (
-                        <span className="text-xs text-slate-500">No specific features selected</span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Additional Requirements */}
-                {inspectingWebEnquiry.details?.additionalRequirements && (
-                  <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 text-xs space-y-1">
-                    <span className="text-slate-400 font-semibold uppercase text-[10px]">Additional Notes / Requirements</span>
-                    <p className="text-slate-200 whitespace-pre-wrap leading-relaxed">
-                      {inspectingWebEnquiry.details.additionalRequirements}
-                    </p>
-                  </div>
-                )}
-
-                {/* INTERNAL CRM MANAGEMENT */}
-                <div className="pt-4 border-t border-white/10 space-y-4">
-                  <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#FF6B00]">
-                    <ShieldCheck className="w-4 h-4" />
-                    <span>Internal CRM Records</span>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div>
-                      <label className="block text-[11px] font-medium text-slate-400 mb-1">Status</label>
-                      <select
-                        value={inspectingWebEnquiry.status}
-                        onChange={async (e) => {
-                          const newStatus = e.target.value as WebEnquiryStatus;
-                          setIsUpdatingEnquiry(true);
-                          await updateWebEnquiry(inspectingWebEnquiry.id, { status: newStatus });
-                          setInspectingWebEnquiry((prev) => prev ? { ...prev, status: newStatus } : null);
-                          setIsUpdatingEnquiry(false);
-                          notify('Status updated', 'success');
-                        }}
-                        className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
-                      >
-                        <option value="New">New</option>
-                        <option value="Contacted">Contacted</option>
-                        <option value="Qualified">Qualified</option>
-                        <option value="Proposal Sent">Proposal Sent</option>
-                        <option value="Won">Won</option>
-                        <option value="Lost">Lost</option>
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] font-medium text-slate-400 mb-1">Assigned Team Member</label>
-                      <input
-                        type="text"
-                        placeholder="e.g. Muid"
-                        value={editingAssignedTo}
-                        onChange={(e) => setEditingAssignedTo(e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] font-medium text-slate-400 mb-1">Next Follow-Up Date</label>
-                      <input
-                        type="date"
-                        value={editingFollowUpDate}
-                        onChange={(e) => setEditingFollowUpDate(e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-400 mb-1">Internal Notes</label>
-                    <textarea
-                      rows={3}
-                      placeholder="Add private sales notes, call summaries, or agreed project quote..."
-                      value={editingInternalNotes}
-                      onChange={(e) => setEditingInternalNotes(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between pt-2">
-                    <button
-                      type="button"
-                      disabled={isUpdatingEnquiry}
-                      onClick={async () => {
-                        setIsUpdatingEnquiry(true);
-                        const res = await updateWebEnquiry(inspectingWebEnquiry.id, {
-                          internalNotes: editingInternalNotes,
-                          assignedTo: editingAssignedTo,
-                          followUpDate: editingFollowUpDate
-                        });
-                        setIsUpdatingEnquiry(false);
-                        if (res.success) {
-                          notify('CRM notes and assignment saved', 'success');
-                          setInspectingWebEnquiry((prev) =>
-                            prev
-                              ? {
-                                  ...prev,
-                                  details: {
-                                    ...prev.details,
-                                    internalNotes: editingInternalNotes,
-                                    assignedTo: editingAssignedTo,
-                                    followUpDate: editingFollowUpDate
-                                  }
-                                }
-                              : null
-                          );
-                        } else {
-                          notify('Failed to save notes', 'error');
-                        }
-                      }}
-                      className="px-4 py-2 rounded-xl bg-[#FF6B00] hover:bg-[#e66000] text-white text-xs font-bold uppercase tracking-wider cursor-pointer"
-                    >
-                      {isUpdatingEnquiry ? 'Saving...' : 'Save CRM Details'}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setInspectingWebEnquiry(null)}
-                      className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300 cursor-pointer"
-                    >
-                      Close Brief
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
         </div>
       )}
 
@@ -4373,7 +3417,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
                           <th className="py-3.5 px-4">Resource</th>
                           <th className="py-3.5 px-4">Type & Category</th>
                           <th className="py-3.5 px-4">Status</th>
-                          <th className="py-3.5 px-4">Access & Price</th>
                           <th className="py-3.5 px-4">Format & Downloads</th>
                           <th className="py-3.5 px-4 text-right">Actions</th>
                         </tr>
@@ -4442,23 +3485,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
                                   <span className={`w-1.5 h-1.5 rounded-full ${res.status === 'published' ? 'bg-emerald-400' : 'bg-amber-400'}`}></span>
                                   <span>{res.status === 'published' ? 'Published' : 'Draft'}</span>
                                 </button>
-                              </td>
-                              <td className="py-3.5 px-4 whitespace-nowrap">
-                                {res.accessType === 'paid' ? (
-                                  <div className="space-y-0.5">
-                                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-amber-500/15 text-amber-300 font-bold border border-amber-500/30 text-[11px] font-mono">
-                                      Paid • ₹{res.price || 0}
-                                    </span>
-                                    <div className="text-[10px] text-slate-500">Requires checkout</div>
-                                  </div>
-                                ) : (
-                                  <div className="space-y-0.5">
-                                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 font-bold border border-emerald-500/30 text-[11px]">
-                                      Free • ₹0
-                                    </span>
-                                    <div className="text-[10px] text-slate-500">Direct / Lead Capture</div>
-                                  </div>
-                                )}
                               </td>
                               <td className="py-3.5 px-4 whitespace-nowrap text-slate-400 text-[11px]">
                                 <div className="space-y-0.5">
@@ -4568,20 +3594,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
                         </div>
 
                         <div className="flex items-center justify-between text-xs">
-                          <div className="flex items-center gap-1.5">
-                            <span className="px-2.5 py-0.5 rounded-md bg-amber-500/10 text-amber-300 font-semibold border border-amber-500/20">
-                              {res.category}
-                            </span>
-                            {res.accessType === 'paid' ? (
-                              <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-400 font-bold border border-emerald-500/30 text-[10px] font-mono">
-                                ₹{res.price || 0}
-                              </span>
-                            ) : (
-                              <span className="px-2 py-0.5 rounded-md bg-blue-500/15 text-blue-400 font-bold border border-blue-500/30 text-[10px]">
-                                Free
-                              </span>
-                            )}
-                          </div>
+                          <span className="px-2.5 py-0.5 rounded-md bg-amber-500/10 text-amber-300 font-semibold border border-amber-500/20">
+                            {res.category}
+                          </span>
                           {res.status === 'published' ? (
                             <span className="text-emerald-400 font-medium flex items-center gap-1">
                               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
@@ -5804,16 +4819,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
           </div>
         </div>
       )}
-
-      {/* Interactive Tax Invoice Modal for Admin */}
-      <InvoiceModal
-        isOpen={adminInvoiceModalOpen}
-        onClose={() => {
-          setAdminInvoiceModalOpen(false);
-          setSelectedAdminPayment(null);
-        }}
-        paymentRecord={selectedAdminPayment}
-      />
     </div>
   );
 };

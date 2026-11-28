@@ -35,19 +35,9 @@ export const FrameworkDetailPage: React.FC<FrameworkDetailPageProps> = ({ slug, 
     toggleBookmark
   } = useApp();
   
-  // Resolve proposed navigation aliases to matching frameworks
-  const resolvedSlug =
-    slug === 'growth-strategies' || slug === 'growth-strategy'
-      ? 'digital-growth-stack'
-      : slug === 'ai-automation' || slug === 'ai-and-automation'
-      ? 'ai-transformation-framework'
-      : slug === 'personal-branding' || slug === 'personal-authority'
-      ? 'personal-authority-framework'
-      : slug;
-
   // Strict publication check: Public users can only see published frameworks
   const framework = frameworks.find(
-    (f) => (f.slug === resolvedSlug || f.slug === slug) && (isAdminAuthenticated || f.status === 'published')
+    (f) => f.slug === slug && (isAdminAuthenticated || f.status === 'published')
   );
 
   const [activeStepIndex, setActiveStepIndex] = useState(0);
@@ -361,18 +351,14 @@ export const FrameworkDetailPage: React.FC<FrameworkDetailPageProps> = ({ slug, 
         <p className="text-slate-300 text-sm sm:text-base max-w-xl mx-auto">
           Book a 1-on-1 strategic consultation with Digital Muid to tailor this framework to your exact market positioning and business model.
         </p>
-        <a
-          href="/business-growth-consultation"
-          onClick={(e) => {
-            e.preventDefault();
-            navigate('/business-growth-consultation');
-          }}
+        <button
+          onClick={() => navigate('/consultation')}
           className="px-8 py-4 rounded-xl bg-[#FF6B00] hover:bg-[#FF7A1A] text-white font-bold text-base shadow-xl inline-flex items-center gap-2 cursor-pointer transition-all"
         >
           <Calendar className="w-5 h-5" />
           <span>Book Implementation Session (₹{totalCalculated})</span>
           <ArrowRight className="w-4 h-4" />
-        </a>
+        </button>
       </div>
     </div>
   );
