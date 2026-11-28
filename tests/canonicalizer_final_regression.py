@@ -9,13 +9,13 @@ print("=== STARTING CANONICALIZER & BASH PIPELINE REGRESSION TEST SUITE ===")
 
 # 1. Exact Bash read + psql INDEX_META capture reproduction fixture
 bash_test = r'''
-INDEX_META=$(printf "public|public|btree|t|t|t|1|1|t|credit_note_number|((credit_note_number IS NOT NULL) AND (btrim(credit_note_number, ' \t\n\r\f\v') <> ''))")
+INDEX_META=$(printf "public|public|btree|t|t|t|1|1|t|credit_note_number|((credit_note_number IS NOT NULL) AND (btrim(credit_note_number, ' \t\n\r\x0c\x0b') <> ''))")
 IFS='|' read -r -d '' actual_idx_schema actual_tbl_schema actual_am actual_unique actual_valid actual_ready actual_nkeyatts actual_natts actual_no_expr actual_cols actual_pred <<< "$INDEX_META" || true
 actual_pred="${actual_pred%$'\n'}"
 col_name="credit_note_number"
 EXPECTED_CANONICAL="(${col_name} IS NOT NULL) AND (btrim(${col_name}, E' \\t\\n\\r\\f\\v') <> '')"
 python3 -c "import sys; print('captured predicate repr:', repr(sys.argv[1]))" "$actual_pred"
-NORM_ACTUAL=$(python3 scripts/canonicalizer.py --diag "$actual_pred")
+NORM_ACTUAL=$(python3 scripts/canonicalizer.py "$actual_pred")
 NORM_EXPECTED=$(python3 scripts/canonicalizer.py "$EXPECTED_CANONICAL")
 python3 -c "import sys; print('normalized actual repr:', repr(sys.argv[1])); print('normalized expected repr:', repr(sys.argv[2]))" "$NORM_ACTUAL" "$NORM_EXPECTED"
 if [ "$NORM_ACTUAL" != "$NORM_EXPECTED" ]; then
