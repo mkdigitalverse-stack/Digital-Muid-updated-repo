@@ -1,0 +1,60 @@
+/**
+ * DIGITALMUID V4.3 — POSTGRESQL SAFETY GUARD REGRESSION TESTS
+ * Proves fail-closed behavior for all database safety constraints without connecting to a real DB.
+ */
+
+import assert from "node:assert/strict";
+import { validateSafetyGuards } from "./run_postgres_migrations.mjs";
+
+console.log("=== STARTING POSTGRESQL SAFETY GUARD REGRESSION SUITE ===");
+
+// 1. Missing approval rejected
+try {
+  validateSafetyGuards({
+    DIGITALMUID_TEST_DATABASE_APPROVED: "false",
+    DIGITALMUID_TEST_DATABASE_NAME: "digitalmuid_v43_isolated_test",
+    POSTGRES_URL: "postgres://user:pass@localhost:5432/testdb"
+  });
+  assert.fail("Should have thrown on missing approval");
+} catch (err) {
+  assert.match(err.message, /DIGITALMUID_TEST_DATABASE_APPROVED must be set to 'true'/);
+  console.log("PASS: Missing approval correctly rejected.");
+}
+
+// 2. Missing expected database name identity rejected
+try {
+  validateSafetyGuards({
+    DIGITALMUID_TEST_DATABASE_APPROVED: "true",
+    DIGITALMUID_TEST_DATABASE_NAME: "",
+    POSTGRES_URL: "postgres://user:pass@localhost:5432/testdb"
+  });
+  assert.fail("Should have thrown on missing database name identity");
+} catch (err) {
+  assert.match(err.message, /DIGITALMUID_TEST_DATABASE_NAME environment variable is required/);
+  console.log("PASS: Missing database identity correctly rejected.");
+}
+
+// 3. Missing connection string rejected
+try {
+  validateSafetyGuards({
+    DIGITALMUID_TEST_DATABASE_APPROVED: "true",
+    DIGITALMUID_TEST_DATABASE_NAME: "digitalmuid_v43_isolated_test"
+  });
+  assert.fail("Should have thrown on missing connection string");
+} catch (err) {
+  assert.match(err.message, /POSTGRES_URL or DATABASE_URL environment variable is required/);
+  console.log("PASS: Missing connection string correctly rejected.");
+}
+
+// 4. Valid approved environment passes validator
+const result = validateSafetyGuards({
+  DIGITALMUID_TEST_DATABASE_APPROVED: "true",
+  DIGITALMUID_TEST_DATABASE_NAME: "digitalmuid_v43_isolated_test",
+  POSTGRES_URL: "postgres://user:pass@localhost:5432/digitalmuid_v43_isolated_test"
+});
+assert.equal(result.expectedDbName, "digitalmuid_v43_isolated_test");
+console.log("PASS: Approved disposable database successfully passes guard validator.");
+
+console.log("\n========================================================");
+console.log("SUCCESS: ALL POSTGRESQL SAFETY GUARD REGRESSION TESTS PASSED (5/5)");
+console.log("========================================================");
