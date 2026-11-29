@@ -1,0 +1,61 @@
+name: DigitalMuid V4.3 Isolated PostgreSQL Tests
+
+on:
+  push:
+    branches:
+      - fix/hostinger-startup
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-migrations-test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: digitalmuid_v43_isolated_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test_secure_password_12345
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@1d0ff365bda4723173ef041f537091917d541280 # v4.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Run Safety Guard Tests
+        run: npx tsx tests/postgres_safety_guard_test.mjs
+
+      - name: Run Standalone Migrations Against Isolated Test DB
+        env:
+          POSTGRES_URL: postgres://postgres:test_secure_password_12345@localhost:5432/digitalmuid_v43_isolated_test
+          DIGITALMUID_TEST_DATABASE_APPROVED: "true"
+          DIGITALMUID_TEST_DATABASE_NAME: digitalmuid_v43_isolated_test
+        run: node tests/run_postgres_migrations.mjs
+
+      - name: Run Transactional Runtime Tests
+        env:
+          POSTGRES_URL: postgres://postgres:test_secure_password_12345@localhost:5432/digitalmuid_v43_isolated_test
+          DIGITALMUID_TEST_DATABASE_APPROVED: "true"
+          DIGITALMUID_TEST_DATABASE_NAME: digitalmuid_v43_isolated_test
+        run: node tests/postgres_runtime_tests.mjs
