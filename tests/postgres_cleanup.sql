@@ -1,6 +1,6 @@
 -- ==============================================================================
 -- DIGITALMUID V4.3 — SAFE POSTGRESQL TEST ENVIRONMENT CLEANUP
--- Fails closed if not connected to the designated isolated test database.
+-- Fails closed if not connected to the designated isolated test database or if setting is missing.
 -- ==============================================================================
 
 DO $$
@@ -11,7 +11,7 @@ BEGIN
     SELECT current_database() INTO current_db;
     
     IF expected_db IS NULL OR expected_db = '' THEN
-        expected_db := 'digitalmuid_v43_isolated_test';
+        RAISE EXCEPTION 'SAFETY GUARD TRIGGERED: expected_test_db session setting is missing or empty. Aborting cleanup to prevent data loss!';
     END IF;
 
     IF current_db <> expected_db THEN

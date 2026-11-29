@@ -1,7 +1,7 @@
 /**
  * DIGITALMUID V4.3 — STANDALONE POSTGRESQL MIGRATION RUNNER (SAFETY HARDENED)
- * Applies all 24 migration files in strict chronological dependency order
- * with strict fail-closed disposable database isolation guards.
+ * Dynamically discovers, validates, and applies all timestamped migration files
+ * in strict chronological order with strict fail-closed database isolation guards.
  */
 
 import fs from "fs";
@@ -10,32 +10,41 @@ import pg from "pg";
 
 const { Client } = pg;
 
-const MIGRATION_FILES = [
-  "20260826000001_prevent_duplicate_active_bookings.sql",
-  "20260826000002_create_contact_messages_table.sql",
-  "20260828000001_create_articles_table.sql",
-  "20260830000001_create_videos_table.sql",
-  "20260830000002_create_resources_table.sql",
-  "20260830000003_create_frameworks_table.sql",
-  "20260831000001_create_framework_categories_table.sql",
-  "20260831000002_create_courses_table.sql",
-  "20260906000001_create_course_enrollments_and_lesson_media.sql",
-  "20260918000001_create_student_dashboard_foundation.sql",
-  "20260918000002_harden_is_admin_and_profile_trigger.sql",
-  "20260919000001_create_student_bookmarks_table.sql",
-  "20260919000002_create_certificates_table.sql",
-  "20260919000003_harden_certificate_issuance_rpc.sql",
-  "20260921000001_atomic_course_payment_fulfillment.sql",
-  "20260925000001_create_student_course_wishlist_table.sql",
-  "20260925000002_fulfill_course_enrollment_wishlist_removal.sql",
-  "20260926000001_create_consultation_products_table.sql",
-  "20261107000001_student_id_and_invoices.sql",
-  "20261107000002_concurrent_indexes.sql",
-  "20261116000001_harden_consultation_rpc_amount_validation.sql",
-  "20261116000002_harden_course_fulfillment_published_check.sql",
-  "20261116000003_atomic_resource_payment_fulfillment.sql",
-  "20261117000001_consultation_order_drafts.sql"
-];
+export function discoverAndValidateMigrations(migrationsDir = path.resolve(process.cwd(), "supabase/migrations")) {
+  if (!fs.existsSync(migrationsDir)) {
+    throw new Error(`SAFETY REJECTED: Migration directory does not exist: ${migrationsDir}`);
+  }
+
+  const entries = fs.readdirSync(migrationsDir);
+  const sqlFiles = entries.filter(f => f.endsWith(".sql"));
+
+  if (sqlFiles.length === 0) {
+    throw new Error("SAFETY REJECTED: Migration directory is empty (0 migrations found).");
+  }
+
+  const timestampRegex = /^(\d{14})_([a-z0-9_]+)\.sql$/;
+  const seenTimestamps = new Map();
+  const validMigrations = [];
+
+  for (const file of sqlFiles) {
+    const match = file.match(timestampRegex);
+    if (!match) {
+      throw new Error(`SAFETY REJECTED: Invalid migration filename format "${file}". Must strictly match YYYYMMDDHHMMSS_name.sql.`);
+    }
+
+    const timestamp = match[1];
+    if (seenTimestamps.has(timestamp)) {
+      throw new Error(`SAFETY REJECTED: Duplicate migration timestamp "${timestamp}" detected in files "${seenTimestamps.get(timestamp)}" and "${file}".`);
+    }
+    seenTimestamps.set(timestamp, file);
+    validMigrations.push(file);
+  }
+
+  // Sort deterministically by filename (chronological timestamp order)
+  validMigrations.sort((a, b) => a.localeCompare(b));
+
+  return validMigrations;
+}
 
 export function validateSafetyGuards(env = process.env) {
   const isApproved = env.DIGITALMUID_TEST_DATABASE_APPROVED === "true";
@@ -49,39 +58,46 @@ export function validateSafetyGuards(env = process.env) {
   }
 
   const connectionString = env.POSTGRES_URL || env.DATABASE_URL;
-  if (!connectionString) {
+  if (!connectionString || typeof connectionString !== "string") {
     throw new Error("SAFETY REJECTED: POSTGRES_URL or DATABASE_URL environment variable is required.");
+  }
+
+  try {
+    const parsed = new URL(connectionString);
+    const hostname = (parsed.hostname || "").trim().toLowerCase();
+    const allowedHosts = ["localhost", "127.0.0.1", "postgres"];
+    if (!allowedHosts.includes(hostname)) {
+      throw new Error(`SAFETY REJECTED: Connection hostname "${hostname}" is not an approved local disposable PostgreSQL service host (${allowedHosts.join(", ")}). External database connections are strictly blocked.`);
+    }
+  } catch (urlErr) {
+    if (urlErr.message.includes("SAFETY REJECTED:")) {
+      throw urlErr;
+    }
+    throw new Error(`SAFETY REJECTED: Malformed connection URL: ${urlErr.message}`);
   }
 
   return { expectedDbName, connectionString };
 }
 
-async function runMigrations() {
-  let safety;
-  try {
-    safety = validateSafetyGuards(process.env);
-  } catch (err) {
-    console.error("❌ SAFETY GUARD FAILURE:", err.message);
-    process.exit(1);
-  }
+export async function runMigrations() {
+  const safety = validateSafetyGuards(process.env);
+  const migrationFiles = discoverAndValidateMigrations();
 
   const client = new Client({ connectionString: safety.connectionString });
   
   try {
     await client.connect();
 
-    // Verify actual connected database matches expected disposable test database name
     const dbCheckResult = await client.query("SELECT current_database() AS db_name;");
     const actualDbName = dbCheckResult.rows[0].db_name;
 
     if (actualDbName !== safety.expectedDbName) {
-      throw new Error(`SAFETY REJECTED: Connected to database "${actualDbName}", but expected designated isolated test database "${safety.expectedDbName}". Aborting to protect non-test environments.`);
+      throw new Error(`SAFETY REJECTED: Connected to database "${actualDbName}", but expected designated isolated test database "${safety.expectedDbName}". Aborting.`);
     }
 
     console.log("=== SAFETY GUARDS PASSED: DISPOSABLE TEST DATABASE VERIFIED ===");
-    console.log(`Applying migrations to isolated database: [REDACTED_IDENTITY]`);
+    console.log(`Applying ${migrationFiles.length} migrations to isolated database...`);
 
-    // Set config setting for cleanup safety
     await client.query(`SET LOCAL digitalmuid.expected_test_db = '${safety.expectedDbName}';`);
 
     // 1. Apply fixture
@@ -93,9 +109,9 @@ async function runMigrations() {
       console.log("✅ Fixture applied successfully.");
     }
 
-    // 2. Apply migrations in order
+    // 2. Apply migrations in chronological order
     const migrationsDir = path.resolve(process.cwd(), "supabase/migrations");
-    for (const file of MIGRATION_FILES) {
+    for (const file of migrationFiles) {
       const filePath = path.join(migrationsDir, file);
       if (!fs.existsSync(filePath)) {
         throw new Error(`Migration file not found: ${file}`);
@@ -107,17 +123,18 @@ async function runMigrations() {
     }
 
     console.log("\n========================================================");
-    console.log("SUCCESS: ALL 24 MIGRATIONS APPLIED SUCCESSFULLY");
+    console.log(`SUCCESS: ALL ${migrationFiles.length} MIGRATIONS APPLIED SUCCESSFULLY`);
     console.log("========================================================");
-  } catch (err) {
-    console.error("❌ Migration failed with safety error:", err.message);
-    process.exit(1);
+    return { success: true, count: migrationFiles.length };
   } finally {
-    await client.end();
+    await client.end().catch(() => {});
   }
 }
 
 // Only run if executed directly
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename || new URL(import.meta.url).pathname)) {
-  runMigrations();
+  runMigrations().catch(err => {
+    console.error("❌ Migration failed with safety error:", err.message);
+    process.exit(1);
+  });
 }

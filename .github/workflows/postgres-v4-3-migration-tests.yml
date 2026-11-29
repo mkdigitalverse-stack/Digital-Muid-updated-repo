@@ -63,17 +63,20 @@ jobs:
           sudo apt-get install -y postgresql-client-17
           psql --version
 
-      - name: Verify explicit chronological migration manifest matches repository
+      - name: Verify and discover chronological migration files
         run: |
           set -euo pipefail
-          ACTUAL_LIST=$(mktemp)
-          MANIFEST_LIST=$(mktemp)
-          find supabase/migrations -maxdepth 1 -type f -name '*.sql' | LC_ALL=C sort > "$ACTUAL_LIST"
-          grep -vE '^\s*(#|$)' supabase/tests/ci_migration_manifest.txt > "$MANIFEST_LIST"
-          diff -u "$MANIFEST_LIST" "$ACTUAL_LIST"
-          rm -f "$ACTUAL_LIST" "$MANIFEST_LIST"
+          echo "Discovered chronological migrations:"
+          MIGRATION_LIST=$(find supabase/migrations -maxdepth 1 -type f -name '*.sql' | LC_ALL=C sort)
+          if [ -z "$MIGRATION_LIST" ]; then
+            echo "::error::No migration files found under supabase/migrations."
+            exit 1
+          fi
+          echo "$MIGRATION_LIST"
+          COUNT=$(echo "$MIGRATION_LIST" | wc -l)
+          echo "Total discovered migrations: $COUNT"
 
-      - name: Initialize disposable DB and replay all 28 migrations chronologically
+      - name: Initialize disposable DB and replay all discovered migrations chronologically
         run: |
           set -euo pipefail
           CI_DB="digitalmuid_ci_chronological_replay"
@@ -89,18 +92,18 @@ jobs:
             exit "$bootstrap_rc"
           fi
 
-          echo "=== Step 2: Replaying explicit chronological migration manifest (no global -1 wrapper) ==="
-          while IFS= read -r migration_file; do
+          echo "=== Step 2: Replaying chronological migrations (no global -1 wrapper) ==="
+          find supabase/migrations -maxdepth 1 -type f -name '*.sql' | LC_ALL=C sort | while IFS= read -r migration_file; do
             [ -n "$migration_file" ] || continue
             echo "Applying migration: $migration_file"
-            # Execute without --single-transaction so 20261107000002 CONCURRENTLY statements run cleanly
+            # Execute without --single-transaction so CONCURRENTLY statements run cleanly
             migration_rc=0
             psql --echo-errors -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -d "$CI_DB" -f "$migration_file" < /dev/null || migration_rc=$?
             if [ "$migration_rc" -ne 0 ]; then
               echo "::error file=${migration_file}::Migration replay failed for ${migration_file} (psql exit status: ${migration_rc})"
               exit "$migration_rc"
             fi
-          done < supabase/tests/ci_migration_manifest.txt
+          done
 
       - name: Run actual PostgreSQL RPC, privilege, precision & lifecycle integration tests
         run: |
