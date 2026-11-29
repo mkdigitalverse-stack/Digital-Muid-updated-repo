@@ -3805,6 +3805,101 @@ async function runTests() {
       assert.equal(toPaiseStrict(0), null);
       assert.equal(toPaiseStrict(12.345), null);
     });
+
+    await test("13g. Missing named-export detector: verifies every local ESM import across payment server modules resolves and catches missing exports", async () => {
+      const serverRoot = path.resolve(process.cwd(), "server");
+      const filesToAudit = [
+        "paymentRoutes.js",
+        "paymentWebhook.js",
+        "paymentFulfillment.js",
+        "mailerService.js"
+      ];
+
+      function parseLocalStaticImports(sourceText: string) {
+        const results: Array<{ specifier: string; defaultImport: string | null; namedImports: string[] }> = [];
+        const importRx = /^import\s+(?:([A-Za-z0-9_$]+)\s*,?\s*)?(?:\{([^}]*)\})?\s*from\s*["'](\.[^"']+)["']\s*;/gm;
+        let match: RegExpExecArray | null;
+        while ((match = importRx.exec(sourceText)) !== null) {
+          const defaultImport = match[1] ? match[1].trim() : null;
+          const namedImports = match[2]
+            ? match[2]
+                .split(",")
+                .map((part) => part.trim())
+                .filter(Boolean)
+                .map((part) => part.split(/\s+as\s+/)[0].trim())
+            : [];
+          results.push({
+            specifier: match[3],
+            defaultImport,
+            namedImports
+          });
+        }
+        return results;
+      }
+
+      async function detectMissingNamedExports(
+        sourceFileLabel: string,
+        sourceText: string,
+        moduleOverrides?: Record<string, Record<string, unknown>>
+      ) {
+        const missing: string[] = [];
+        const parsed = parseLocalStaticImports(sourceText);
+        for (const imp of parsed) {
+          const resolvedPath = path.resolve(serverRoot, imp.specifier);
+          const targetExports =
+            moduleOverrides && Object.prototype.hasOwnProperty.call(moduleOverrides, imp.specifier)
+              ? moduleOverrides[imp.specifier]
+              : ((await import(resolvedPath)) as Record<string, unknown>);
+
+          if (imp.defaultImport && !Object.prototype.hasOwnProperty.call(targetExports, "default")) {
+            missing.push(`${sourceFileLabel} -> ${imp.specifier}: missing default export (${imp.defaultImport})`);
+          }
+          for (const named of imp.namedImports) {
+            if (!Object.prototype.hasOwnProperty.call(targetExports, named)) {
+              missing.push(`${sourceFileLabel} -> ${imp.specifier}: missing named export "${named}"`);
+            }
+          }
+        }
+        return missing;
+      }
+
+      // 1. Audit all 4 real payment server files against actual resolved ESM module exports
+      const actualMissing: string[] = [];
+      for (const fileName of filesToAudit) {
+        const src = fs.readFileSync(path.join(serverRoot, fileName), "utf8");
+        const found = await detectMissingNamedExports(`server/${fileName}`, src);
+        actualMissing.push(...found);
+      }
+      assert.deepEqual(
+        actualMissing,
+        [],
+        `All local named imports across payment server modules must resolve to real exports; found missing: ${actualMissing.join("; ")}`
+      );
+
+      // 2. Negative test: detector must catch missing exports when simulating stale paymentFulfillment.js (commit 8e382d79 regression)
+      const routesSource = fs.readFileSync(path.join(serverRoot, "paymentRoutes.js"), "utf8");
+      const staleFulfillmentExports: Record<string, unknown> = {
+        calculateAuthoritativeCoursePrice: () => ({}),
+        fulfillCourseEnrollment: async () => ({}),
+        fulfillConsultationPayment: async () => ({}),
+        fulfillResourcePurchase: async () => ({})
+      };
+      const simulatedMissing = await detectMissingNamedExports("server/paymentRoutes.js", routesSource, {
+        "./paymentFulfillment.js": staleFulfillmentExports
+      });
+      assert.equal(simulatedMissing.length, 3);
+      assert.ok(simulatedMissing.some((m) => m.includes('"AUTHORITATIVE_PAID_RESOURCES"')));
+      assert.ok(simulatedMissing.some((m) => m.includes('"getAuthoritativeResourcePricing"')));
+      assert.ok(simulatedMissing.some((m) => m.includes('"toPaiseStrict"')));
+
+      // 3. Negative test: detector must catch a bogus named import against the real paymentFulfillment.js module
+      const bogusMissing = await detectMissingNamedExports(
+        "server/syntheticCaller.js",
+        'import { toPaiseStrict, NON_EXISTENT_EXPORT_SYMBOL } from "./paymentFulfillment.js";'
+      );
+      assert.equal(bogusMissing.length, 1);
+      assert.ok(bogusMissing[0].includes('"NON_EXISTENT_EXPORT_SYMBOL"'));
+    });
   } finally {
     await server.close();
   }
