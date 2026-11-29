@@ -38,6 +38,169 @@ export function toPaiseStrict(amount) {
 }
 
 /**
+ * Strictly parses and validates a GST rate as a finite number in [0, 1].
+ * Rejects booleans, empty strings, NaN, Infinity, negative numbers, and values > 1.
+ *
+ * @param {number|string|null|undefined} rawRate
+ * @param {number|null} [defaultRate=0.18]
+ * @returns {number|null}
+ */
+export function parseGstRateStrict(rawRate, defaultRate = 0.18) {
+  if (rawRate === null || rawRate === undefined) {
+    return defaultRate;
+  }
+  if (typeof rawRate === "boolean") {
+    return null;
+  }
+  if (typeof rawRate === "string" && rawRate.trim() === "") {
+    return null;
+  }
+  const num = Number(rawRate);
+  if (!Number.isFinite(num) || num < 0 || num > 1) {
+    return null;
+  }
+  return num;
+}
+
+/**
+ * Conditionally and idempotently synchronizes a consultation_order_drafts row to 'fulfilled'.
+ * Safe under concurrent browser-verification and webhook requests:
+ * - Updates only rows currently in status='pending' and checks both error and affected rows.
+ * - If 0 rows were affected, inspects the current row to confirm whether a concurrent request
+ *   already synchronized it with the exact same payment ID.
+ * - Never throws, so an already-fulfilled payment is never reported as failed.
+ *
+ * @param {any} supabaseClient
+ * @param {{ orderId: string, paymentId: string, nowIso?: string, existingFulfilledAt?: string | null }} params
+ */
+export async function syncConsultationDraftFulfilled(
+  supabaseClient,
+  { orderId, paymentId, nowIso = new Date().toISOString(), existingFulfilledAt = null }
+) {
+  const cleanOrderId = String(orderId || "").trim();
+  const cleanPaymentId = String(paymentId || "").trim();
+  if (!supabaseClient || !cleanOrderId || !cleanPaymentId) {
+    return {
+      synced: false,
+      affectedRows: 0,
+      alreadySynced: false,
+      error: "Missing client, orderId, or paymentId for consultation draft synchronization."
+    };
+  }
+
+  try {
+    const { data: updatedRows, error: updateErr } = await supabaseClient
+      .from("consultation_order_drafts")
+      .update({
+        status: "fulfilled",
+        razorpay_payment_id: cleanPaymentId,
+        fulfilled_at: existingFulfilledAt || nowIso,
+        updated_at: nowIso
+      })
+      .eq("razorpay_order_id", cleanOrderId)
+      .eq("status", "pending")
+      .select("razorpay_order_id, status, razorpay_payment_id, fulfilled_at");
+
+    if (updateErr) {
+      console.warn(
+        `[Consultation Draft Sync] Error updating draft for order ${cleanOrderId}:`,
+        updateErr.message || updateErr
+      );
+      return {
+        synced: false,
+        affectedRows: 0,
+        alreadySynced: false,
+        error: updateErr.message || String(updateErr)
+      };
+    }
+
+    const affectedRows = Array.isArray(updatedRows)
+      ? updatedRows.length
+      : updatedRows
+      ? 1
+      : 0;
+
+    if (affectedRows > 0) {
+      return {
+        synced: true,
+        affectedRows,
+        alreadySynced: false,
+        status: "fulfilled"
+      };
+    }
+
+    // 0 affected rows: inspect current row to distinguish concurrent idempotent sync vs real conflict/missing row
+    const { data: currentDraft, error: lookupErr } = await supabaseClient
+      .from("consultation_order_drafts")
+      .select("razorpay_order_id, status, razorpay_payment_id, fulfilled_at")
+      .eq("razorpay_order_id", cleanOrderId)
+      .maybeSingle();
+
+    if (lookupErr) {
+      console.warn(
+        `[Consultation Draft Sync] Read-back error after 0-row update for order ${cleanOrderId}:`,
+        lookupErr.message || lookupErr
+      );
+      return {
+        synced: false,
+        affectedRows: 0,
+        alreadySynced: false,
+        error: lookupErr.message || String(lookupErr)
+      };
+    }
+
+    if (!currentDraft) {
+      console.warn(
+        `[Consultation Draft Sync] 0 affected rows: draft missing for order ${cleanOrderId}.`
+      );
+      return {
+        synced: false,
+        affectedRows: 0,
+        alreadySynced: false,
+        notFound: true,
+        error: "Consultation order draft not found during post-fulfillment synchronization."
+      };
+    }
+
+    const currentStatus = String(currentDraft.status || "").trim().toLowerCase();
+    const currentPaymentId = String(currentDraft.razorpay_payment_id || "").trim();
+
+    if (currentStatus === "fulfilled" && currentPaymentId === cleanPaymentId) {
+      return {
+        synced: true,
+        affectedRows: 0,
+        alreadySynced: true,
+        status: "fulfilled"
+      };
+    }
+
+    console.warn(
+      `[Consultation Draft Sync] Concurrent status/payment mismatch for order ${cleanOrderId}: status=${currentStatus}, paymentId=${currentPaymentId || "null"}, expected=${cleanPaymentId}`
+    );
+    return {
+      synced: false,
+      affectedRows: 0,
+      alreadySynced: false,
+      conflict: true,
+      currentStatus,
+      currentPaymentId: currentPaymentId || null,
+      error: `Draft status (${currentStatus}) or payment (${currentPaymentId || "none"}) did not allow transition to fulfilled.`
+    };
+  } catch (err) {
+    console.warn(
+      `[Consultation Draft Sync] Exception synchronizing draft for order ${cleanOrderId}:`,
+      err?.message || err
+    );
+    return {
+      synced: false,
+      affectedRows: 0,
+      alreadySynced: false,
+      error: err?.message || String(err)
+    };
+  }
+}
+
+/**
  * Strictly classifies PostgreSQL / PostgREST RPC failures without conflating
  * missing-function migrations with overload ambiguity, transient unavailability,
  * or constraint violations.
@@ -456,17 +619,22 @@ export async function fulfillCourseEnrollment({
           emailError = "Could not resolve student email for course access delivery.";
           emailRetryable = false;
           emailPermanentFailure = true;
-          emailRecoveryRecorded = true;
-          await recordEmailFailureRecoveryAlert({
-            paymentId: cleanPaymentId,
-            orderId: orderId.trim(),
-            recipientEmail: "unknown",
-            templateType: "course_access",
-            errorMessage: emailError,
-            retryable: false,
-            errorCode: "MISSING_RECIPIENT_EMAIL",
-            metadata: { userId, courseId, courseTitle: data.course_title || "Course Masterclass", amount: Number(data.amount) || amount }
-          });
+          try {
+            const alertRes = await recordEmailFailureRecoveryAlert({
+              paymentId: cleanPaymentId,
+              orderId: orderId.trim(),
+              recipientEmail: "unknown",
+              templateType: "course_access",
+              errorMessage: emailError,
+              retryable: false,
+              errorCode: "MISSING_RECIPIENT_EMAIL",
+              metadata: { userId, courseId, courseTitle: data.course_title || "Course Masterclass", amount: Number(data.amount) || amount }
+            });
+            emailRecoveryRecorded = Boolean(alertRes?.recorded);
+          } catch (alertErr) {
+            emailRecoveryRecorded = false;
+            console.warn("[Payment Fulfillment] Non-fatal recovery-log failure (payment remains fulfilled):", alertErr?.message || alertErr);
+          }
         }
       } catch (mailErr) {
         const classified = classifyEmailDeliveryFailure(mailErr);
@@ -475,17 +643,22 @@ export async function fulfillCourseEnrollment({
         emailError = mailErr?.message || "Unexpected error dispatching course access email.";
         emailRetryable = classified.retryable;
         emailPermanentFailure = !classified.retryable;
-        emailRecoveryRecorded = true;
-        await recordEmailFailureRecoveryAlert({
-          paymentId: cleanPaymentId,
-          orderId: orderId.trim(),
-          recipientEmail: directStudentEmail || "unknown",
-          templateType: "course_access",
-          errorMessage: emailError,
-          retryable: classified.retryable,
-          errorCode: classified.errorCode,
-          metadata: { userId, courseId }
-        });
+        try {
+          const alertRes = await recordEmailFailureRecoveryAlert({
+            paymentId: cleanPaymentId,
+            orderId: orderId.trim(),
+            recipientEmail: directStudentEmail || "unknown",
+            templateType: "course_access",
+            errorMessage: emailError,
+            retryable: classified.retryable,
+            errorCode: classified.errorCode,
+            metadata: { userId, courseId }
+          });
+          emailRecoveryRecorded = Boolean(alertRes?.recorded);
+        } catch (alertErr) {
+          emailRecoveryRecorded = false;
+          console.warn("[Payment Fulfillment] Non-fatal recovery-log failure (payment remains fulfilled):", alertErr?.message || alertErr);
+        }
       }
     })();
 
@@ -623,8 +796,8 @@ export async function fulfillConsultationPayment({
     }
 
     const basePaise = toPaiseStrict(product?.base_price);
-    const gstRate = product?.gst_rate != null ? Number(product.gst_rate) : 0.18;
-    if (!basePaise || !Number.isFinite(gstRate) || gstRate < 0 || gstRate > 1) {
+    const gstRate = parseGstRateStrict(product?.gst_rate, 0.18);
+    if (!basePaise || gstRate === null) {
       return {
         success: false,
         fulfilled: false,
@@ -824,17 +997,22 @@ export async function fulfillConsultationPayment({
         emailError = mailErr?.message || "Unexpected error dispatching consultation confirmation email.";
         emailRetryable = classified.retryable;
         emailPermanentFailure = !classified.retryable;
-        emailRecoveryRecorded = true;
-        await recordEmailFailureRecoveryAlert({
-          paymentId: cleanPaymentId,
-          orderId: cleanOrderId,
-          recipientEmail: intakeDetails.customerEmail || "unknown",
-          templateType: "consultation_confirmation",
-          errorMessage: emailError,
-          retryable: classified.retryable,
-          errorCode: classified.errorCode,
-          metadata: { bookingCode: rpcData.booking?.booking_code || bookingCode, amount: totalAmount }
-        });
+        try {
+          const alertRes = await recordEmailFailureRecoveryAlert({
+            paymentId: cleanPaymentId,
+            orderId: cleanOrderId,
+            recipientEmail: intakeDetails.customerEmail || "unknown",
+            templateType: "consultation_confirmation",
+            errorMessage: emailError,
+            retryable: classified.retryable,
+            errorCode: classified.errorCode,
+            metadata: { bookingCode: rpcData.booking?.booking_code || bookingCode, amount: totalAmount }
+          });
+          emailRecoveryRecorded = Boolean(alertRes?.recorded);
+        } catch (alertErr) {
+          emailRecoveryRecorded = false;
+          console.warn("[Consultation Fulfillment] Non-fatal recovery-log failure (payment remains fulfilled):", alertErr?.message || alertErr);
+        }
       }
     })();
 
@@ -1141,18 +1319,23 @@ export async function fulfillResourcePurchase({
         emailError = "Guest resource access token could not be generated; refusing to dispatch guest email without signed download link.";
         emailRetryable = true;
         emailPermanentFailure = false;
-        emailRecoveryRecorded = true;
         console.error(`[Resource Fulfillment] ${emailError}`);
-        await recordEmailFailureRecoveryAlert({
-          paymentId: cleanPaymentId,
-          orderId: cleanOrderId,
-          recipientEmail: toEmail || "unknown",
-          templateType: "resource_delivery",
-          errorMessage: emailError,
-          retryable: true,
-          errorCode: "GUEST_TOKEN_MISSING",
-          metadata: { resourceId: canonicalResourceId, resourceTitle: effectiveResourceTitle, amount: authoritativeAmount }
-        });
+        try {
+          const alertRes = await recordEmailFailureRecoveryAlert({
+            paymentId: cleanPaymentId,
+            orderId: cleanOrderId,
+            recipientEmail: toEmail || "unknown",
+            templateType: "resource_delivery",
+            errorMessage: emailError,
+            retryable: true,
+            errorCode: "GUEST_TOKEN_MISSING",
+            metadata: { resourceId: canonicalResourceId, resourceTitle: effectiveResourceTitle, amount: authoritativeAmount }
+          });
+          emailRecoveryRecorded = Boolean(alertRes?.recorded);
+        } catch (alertErr) {
+          emailRecoveryRecorded = false;
+          console.warn("[Resource Fulfillment] Non-fatal recovery-log failure (payment remains fulfilled):", alertErr?.message || alertErr);
+        }
       } else if (toEmail) {
         const mailRes = await sendResourceDeliveryEmail({
           to: toEmail,
@@ -1181,17 +1364,22 @@ export async function fulfillResourcePurchase({
         emailError = "Customer email is missing; resource delivery email could not be sent.";
         emailRetryable = false;
         emailPermanentFailure = true;
-        emailRecoveryRecorded = true;
-        await recordEmailFailureRecoveryAlert({
-          paymentId: cleanPaymentId,
-          orderId: cleanOrderId,
-          recipientEmail: "unknown",
-          templateType: "resource_delivery",
-          errorMessage: emailError,
-          retryable: false,
-          errorCode: "MISSING_RECIPIENT_EMAIL",
-          metadata: { resourceId: canonicalResourceId, resourceTitle: effectiveResourceTitle, amount: authoritativeAmount }
-        });
+        try {
+          const alertRes = await recordEmailFailureRecoveryAlert({
+            paymentId: cleanPaymentId,
+            orderId: cleanOrderId,
+            recipientEmail: "unknown",
+            templateType: "resource_delivery",
+            errorMessage: emailError,
+            retryable: false,
+            errorCode: "MISSING_RECIPIENT_EMAIL",
+            metadata: { resourceId: canonicalResourceId, resourceTitle: effectiveResourceTitle, amount: authoritativeAmount }
+          });
+          emailRecoveryRecorded = Boolean(alertRes?.recorded);
+        } catch (alertErr) {
+          emailRecoveryRecorded = false;
+          console.warn("[Resource Fulfillment] Non-fatal recovery-log failure (payment remains fulfilled):", alertErr?.message || alertErr);
+        }
       }
     } catch (mailErr) {
       const classified = classifyEmailDeliveryFailure(mailErr);
@@ -1200,17 +1388,22 @@ export async function fulfillResourcePurchase({
       emailError = mailErr?.message || "Unexpected error dispatching resource delivery email.";
       emailRetryable = classified.retryable;
       emailPermanentFailure = !classified.retryable;
-      emailRecoveryRecorded = true;
-      await recordEmailFailureRecoveryAlert({
-        paymentId: cleanPaymentId,
-        orderId: cleanOrderId,
-        recipientEmail: toEmail || "unknown",
-        templateType: "resource_delivery",
-        errorMessage: emailError,
-        retryable: classified.retryable,
-        errorCode: classified.errorCode,
-        metadata: { resourceId: canonicalResourceId, resourceTitle: effectiveResourceTitle }
-      });
+      try {
+        const alertRes = await recordEmailFailureRecoveryAlert({
+          paymentId: cleanPaymentId,
+          orderId: cleanOrderId,
+          recipientEmail: toEmail || "unknown",
+          templateType: "resource_delivery",
+          errorMessage: emailError,
+          retryable: classified.retryable,
+          errorCode: classified.errorCode,
+          metadata: { resourceId: canonicalResourceId, resourceTitle: effectiveResourceTitle }
+        });
+        emailRecoveryRecorded = Boolean(alertRes?.recorded);
+      } catch (alertErr) {
+        emailRecoveryRecorded = false;
+        console.warn("[Resource Fulfillment] Non-fatal recovery-log failure (payment remains fulfilled):", alertErr?.message || alertErr);
+      }
     }
 
     return {
@@ -1363,12 +1556,22 @@ export async function reconcileConsultationOrderDraft({
   }
 
   const basePaise = toPaiseStrict(productRecord.base_price);
-  const gstRate = productRecord.gst_rate != null ? Number(productRecord.gst_rate) : 0.18;
-  const expectedAmountInPaise = basePaise ? basePaise + Math.round(basePaise * gstRate) : null;
+  const gstRate = parseGstRateStrict(productRecord.gst_rate, 0.18);
+  const catalogCurrency = String(productRecord.currency || "INR").trim().toUpperCase();
+  if (!basePaise || gstRate === null || catalogCurrency !== "INR") {
+    return {
+      success: false,
+      retryable: false,
+      code: "INVALID_PRODUCT_PRICING",
+      error: "Invalid consultation product pricing or GST rate configuration."
+    };
+  }
+  const gstPaise = Math.round(basePaise * gstRate);
+  const expectedAmountInPaise = basePaise + gstPaise;
   const draftAmountPaise = Number(draftRecord.amount_paise);
 
   if (
-    !expectedAmountInPaise ||
+    !Number.isSafeInteger(expectedAmountInPaise) ||
     expectedAmountInPaise <= 0 ||
     !Number.isSafeInteger(draftAmountPaise) ||
     draftAmountPaise !== expectedAmountInPaise
@@ -1448,29 +1651,26 @@ export async function reconcileConsultationOrderDraft({
     }
 
     const nowIso = new Date(nowMs).toISOString();
-    const { error: syncErr } = await supabaseServer
-      .from("consultation_order_drafts")
-      .update({
-        status: "fulfilled",
-        razorpay_payment_id: verifiedPaymentId,
-        fulfilled_at: draftRecord.fulfilled_at || nowIso,
-        updated_at: nowIso
-      })
-      .eq("razorpay_order_id", cleanOrderId);
+    const syncRes = await syncConsultationDraftFulfilled(supabaseServer, {
+      orderId: cleanOrderId,
+      paymentId: verifiedPaymentId,
+      nowIso,
+      existingFulfilledAt: draftRecord.fulfilled_at || null
+    });
 
-    if (syncErr) {
+    if (!syncRes.synced) {
       return {
         success: false,
-        retryable: true,
-        code: "DATABASE_UNAVAILABLE",
-        error: syncErr.message || "Failed to update consultation_order_drafts status."
+        retryable: !syncRes.conflict,
+        code: syncRes.conflict ? "DRAFT_SYNC_CONFLICT" : "DATABASE_UNAVAILABLE",
+        error: syncRes.error || "Failed to update consultation_order_drafts status."
       };
     }
 
     return {
       success: true,
-      alreadyReconciled: false,
-      action: "synchronized_fulfilled_from_db",
+      alreadyReconciled: Boolean(syncRes.alreadySynced),
+      action: syncRes.alreadySynced ? "noop_already_fulfilled" : "synchronized_fulfilled_from_db",
       status: "fulfilled",
       orderId: cleanOrderId,
       paymentId: verifiedPaymentId
@@ -1592,21 +1792,20 @@ export async function reconcileConsultationOrderDraft({
     }
 
     const nowIso = new Date(nowMs).toISOString();
-    await supabaseServer
-      .from("consultation_order_drafts")
-      .update({
-        status: "fulfilled",
-        razorpay_payment_id: cleanPaymentId,
-        fulfilled_at: draftRecord.fulfilled_at || nowIso,
-        updated_at: nowIso
-      })
-      .eq("razorpay_order_id", cleanOrderId);
+    const syncRes = await syncConsultationDraftFulfilled(supabaseServer, {
+      orderId: cleanOrderId,
+      paymentId: cleanPaymentId,
+      nowIso,
+      existingFulfilledAt: draftRecord.fulfilled_at || null
+    });
 
     return {
       success: true,
       alreadyReconciled: Boolean(fulfillment.already_fulfilled),
       action: "fulfilled_from_gateway",
       status: "fulfilled",
+      draftSynced: Boolean(syncRes.synced),
+      ...(syncRes.error ? { draftSyncError: syncRes.error } : {}),
       orderId: cleanOrderId,
       paymentId: cleanPaymentId
     };
@@ -1634,13 +1833,15 @@ export async function reconcileConsultationOrderDraft({
 
   if (draftAgeMs >= minExpiryAgeMs) {
     const nowIso = new Date(nowMs).toISOString();
-    const { error: expErr } = await supabaseServer
+    const { data: expiredRows, error: expErr } = await supabaseServer
       .from("consultation_order_drafts")
       .update({
         status: "expired",
         updated_at: nowIso
       })
-      .eq("razorpay_order_id", cleanOrderId);
+      .eq("razorpay_order_id", cleanOrderId)
+      .eq("status", "pending")
+      .select("razorpay_order_id, status");
 
     if (expErr) {
       return {
@@ -1648,6 +1849,27 @@ export async function reconcileConsultationOrderDraft({
         retryable: true,
         code: "DATABASE_UNAVAILABLE",
         error: expErr.message || "Failed to update expired status on consultation_order_drafts."
+      };
+    }
+
+    const affectedRows = Array.isArray(expiredRows)
+      ? expiredRows.length
+      : expiredRows
+      ? 1
+      : 0;
+    if (affectedRows === 0) {
+      const { data: refreshed } = await supabaseServer
+        .from("consultation_order_drafts")
+        .select("status")
+        .eq("razorpay_order_id", cleanOrderId)
+        .maybeSingle();
+      const refreshedStatus = String(refreshed?.status || currentStatus || "pending").trim().toLowerCase();
+      return {
+        success: true,
+        alreadyReconciled: true,
+        action: refreshedStatus === "fulfilled" ? "noop_already_fulfilled" : "noop_terminal",
+        status: refreshedStatus,
+        orderId: cleanOrderId
       };
     }
 

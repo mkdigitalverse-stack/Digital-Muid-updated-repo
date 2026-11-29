@@ -12,7 +12,9 @@ import {
   fulfillConsultationPayment,
   fulfillResourcePurchase,
   getAuthoritativeResourcePricing,
-  toPaiseStrict
+  toPaiseStrict,
+  parseGstRateStrict,
+  syncConsultationDraftFulfilled
 } from "./paymentFulfillment.js";
 import {
   isResourceTokenSecretConfigured
@@ -707,6 +709,53 @@ export async function handleRazorpayWebhook(req, res) {
               });
             }
 
+            const draftStatus = String(draftRecord.status || "").trim().toLowerCase();
+            const draftPaymentId = draftRecord.razorpay_payment_id
+              ? String(draftRecord.razorpay_payment_id).trim()
+              : "";
+            if (draftStatus === "fulfilled") {
+              if (draftPaymentId && draftPaymentId !== cleanPaymentId) {
+                console.warn(
+                  `[Razorpay Webhook] Consultation draft payment conflict for order ${cleanOrderId}: draftPayment=${draftPaymentId}, incoming=${cleanPaymentId}`
+                );
+                return res.status(200).json({
+                  status: "received",
+                  event,
+                  acknowledged: true,
+                  fulfilled: false,
+                  alreadyFulfilled: false,
+                  code: "DRAFT_PAYMENT_CONFLICT"
+                });
+              }
+            } else if (draftStatus !== "pending") {
+              console.warn(
+                `[Razorpay Webhook] Consultation draft for order ${cleanOrderId} has non-fulfillable status=${draftStatus || "missing"}.`
+              );
+              return res.status(200).json({
+                status: "received",
+                event,
+                acknowledged: true,
+                fulfilled: false,
+                alreadyFulfilled: false,
+                code: "INVALID_DRAFT_STATUS"
+              });
+            }
+
+            const draftCurrency = String(draftRecord.currency || "").trim().toUpperCase();
+            if (draftCurrency !== "INR") {
+              console.warn(
+                `[Razorpay Webhook] Consultation draft for order ${cleanOrderId} has non-INR currency=${draftCurrency || "missing"}.`
+              );
+              return res.status(200).json({
+                status: "received",
+                event,
+                acknowledged: true,
+                fulfilled: false,
+                alreadyFulfilled: false,
+                code: "INVALID_CURRENCY"
+              });
+            }
+
             const draftProductId = String(draftRecord.product_id || "").trim();
             const noteProductId = String(orderNotes.productId || "").trim();
             if (
@@ -808,16 +857,13 @@ export async function handleRazorpayWebhook(req, res) {
             }
 
             const basePaise = toPaiseStrict(productRecord.base_price);
-            const gstRate =
-              productRecord.gst_rate != null ? Number(productRecord.gst_rate) : 0.18;
+            const gstRate = parseGstRateStrict(productRecord.gst_rate, 0.18);
             const catalogCurrency = String(productRecord.currency || "INR")
               .trim()
               .toUpperCase();
             if (
               !basePaise ||
-              !Number.isFinite(gstRate) ||
-              gstRate < 0 ||
-              gstRate > 1 ||
+              gstRate === null ||
               catalogCurrency !== "INR"
             ) {
               console.warn(
@@ -840,11 +886,12 @@ export async function handleRazorpayWebhook(req, res) {
             if (
               !Number.isSafeInteger(expectedAmountInPaise) ||
               expectedAmountInPaise <= 0 ||
+              !Number.isSafeInteger(draftAmountPaise) ||
+              draftAmountPaise <= 0 ||
               payAmountPaise !== expectedAmountInPaise ||
               ordAmountPaise !== expectedAmountInPaise ||
-              (Number.isSafeInteger(draftAmountPaise) &&
-                draftAmountPaise > 0 &&
-                draftAmountPaise !== expectedAmountInPaise)
+              draftAmountPaise !== expectedAmountInPaise ||
+              payAmountPaise !== draftAmountPaise
             ) {
               console.warn(
                 `[Razorpay Webhook] Consultation paise mismatch: paid=${payAmountPaise}, order=${ordAmountPaise}, draft=${draftAmountPaise}, expected=${expectedAmountInPaise}`
@@ -883,20 +930,16 @@ export async function handleRazorpayWebhook(req, res) {
             });
 
             if (fulfillmentOutcome.fulfilled) {
-              try {
-                await supabaseServer
-                  .from("consultation_order_drafts")
-                  .update({
-                    status: "fulfilled",
-                    razorpay_payment_id: cleanPaymentId,
-                    fulfilled_at: new Date().toISOString(),
-                    updated_at: new Date().toISOString()
-                  })
-                  .eq("razorpay_order_id", cleanOrderId);
-              } catch (draftUpdateErr) {
+              const syncResult = await syncConsultationDraftFulfilled(supabaseServer, {
+                orderId: cleanOrderId,
+                paymentId: cleanPaymentId,
+                existingFulfilledAt: draftRecord.fulfilled_at || null
+              });
+              fulfillmentOutcome.draftSynced = Boolean(syncResult.synced);
+              if (!syncResult.synced) {
                 console.warn(
-                  "[Razorpay Webhook] Non-fatal error updating consultation_order_drafts status:",
-                  draftUpdateErr?.message || draftUpdateErr
+                  `[Razorpay Webhook] Non-fatal notice synchronizing consultation_order_drafts status for order ${cleanOrderId} (code=${syncResult.code}):`,
+                  syncResult.error || "draft row not updated"
                 );
               }
             }
@@ -994,16 +1037,19 @@ export async function handleRazorpayWebhook(req, res) {
           }
         } catch (fErr) {
           console.error("[Razorpay Webhook] Error executing webhook fulfillment:", fErr?.message || fErr);
-          return res.status(503).json({
-            success: false,
-            status: "retry_required",
+          const alreadyFulfilledAfterError = Boolean(fulfillmentOutcome?.fulfilled);
+          return res.status(alreadyFulfilledAfterError ? 200 : 503).json({
+            success: alreadyFulfilledAfterError,
+            status: alreadyFulfilledAfterError ? "received" : "retry_required",
             event,
-            acknowledged: false,
-            retryable: true,
-            fulfilled: false,
-            alreadyFulfilled: false,
-            code: "WEBHOOK_EXECUTION_ERROR",
-            error: "Unexpected transient error executing webhook fulfillment."
+            acknowledged: alreadyFulfilledAfterError,
+            retryable: !alreadyFulfilledAfterError,
+            fulfilled: alreadyFulfilledAfterError,
+            alreadyFulfilled: Boolean(fulfillmentOutcome?.already_fulfilled),
+            code: alreadyFulfilledAfterError ? "POST_FULFILLMENT_NONFATAL_ERROR" : "WEBHOOK_EXECUTION_ERROR",
+            error: alreadyFulfilledAfterError
+              ? "Payment fulfilled; a non-fatal post-fulfillment step encountered an error."
+              : "Unexpected transient error executing webhook fulfillment."
           });
         }
 
@@ -1013,7 +1059,10 @@ export async function handleRazorpayWebhook(req, res) {
           acknowledged: true,
           fulfilled: Boolean(fulfillmentOutcome.fulfilled),
           alreadyFulfilled: Boolean(fulfillmentOutcome.already_fulfilled),
-          emailDelivered: Boolean(fulfillmentOutcome.emailDelivered)
+          emailDelivered: Boolean(fulfillmentOutcome.emailDelivered),
+          ...(typeof fulfillmentOutcome.draftSynced === "boolean"
+            ? { draftSynced: fulfillmentOutcome.draftSynced }
+            : {})
         });
       }
 

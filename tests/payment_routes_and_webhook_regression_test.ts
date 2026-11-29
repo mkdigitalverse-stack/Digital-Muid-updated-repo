@@ -39,6 +39,8 @@ import {
   AUTHORITATIVE_PAID_RESOURCES,
   getAuthoritativeResourcePricing,
   toPaiseStrict,
+  parseGstRateStrict,
+  syncConsultationDraftFulfilled,
   fulfillCourseEnrollment,
   fulfillConsultationPayment,
   fulfillResourcePurchase,
@@ -173,6 +175,13 @@ function createHarness() {
       email_confirmed_at: "2026-01-10T00:00:00Z",
       user_metadata: { full_name: "Priya Verma" },
       app_metadata: {}
+    },
+    "jwt-admin-1": {
+      id: "30000000-0000-4000-8000-000000000003",
+      email: "admin@digitalmuid.in",
+      email_confirmed_at: "2026-01-10T00:00:00Z",
+      user_metadata: { full_name: "DigitalMuid Admin", role: "admin" },
+      app_metadata: { role: "admin" }
     }
   };
 
@@ -181,7 +190,7 @@ function createHarness() {
 
   const faults = {
     failNextRazorpayFetch: false,
-    failNextSupabaseTable: null as { table: string; code?: string; message?: string } | null,
+    failNextSupabaseTable: null as { table: string; op?: string; code?: string; message?: string } | null,
     failNextRpc: null as { fnName: string; code?: string; message?: string } | null
   };
 
@@ -369,7 +378,11 @@ function createHarness() {
         };
       }
 
-      if (faults.failNextSupabaseTable && faults.failNextSupabaseTable.table === table) {
+      if (
+        faults.failNextSupabaseTable &&
+        faults.failNextSupabaseTable.table === table &&
+        (!faults.failNextSupabaseTable.op || faults.failNextSupabaseTable.op === op)
+      ) {
         const injected = faults.failNextSupabaseTable;
         faults.failNextSupabaseTable = null;
         return {
@@ -514,7 +527,7 @@ function createHarness() {
       or(clause: string) { filters.push({ type: "or", clause }); return builder; },
       order() { return builder; },
       limit() { return builder; },
-      upsert(p: any) { op = "upsert"; payload = p; return exec(); },
+      upsert(p: any) { op = "upsert"; payload = p; return builder; },
       update(p: any) { op = "update"; payload = p; return builder; },
       insert(p: any) { op = "insert"; payload = p; return builder; },
       delete() { op = "delete"; return builder; },
@@ -887,6 +900,21 @@ async function postJson(
   return { status: res.status, body: json };
 }
 
+async function getJson(
+  baseUrl: string,
+  path: string,
+  headers: Record<string, string> = {}
+) {
+  const res = await fetch(`${baseUrl}${path}`, {
+    method: "GET",
+    headers: {
+      ...headers
+    }
+  });
+  const json = await res.json().catch(() => ({}));
+  return { status: res.status, body: json };
+}
+
 async function postWebhook(baseUrl: string, payloadObj: any, customSignature?: string) {
   const rawBody = JSON.stringify(payloadObj);
   const signature = customSignature ?? signWebhookHmac(rawBody);
@@ -1008,6 +1036,27 @@ async function runTests() {
         currency: "INR",
         status: "captured"
       };
+      harness.state.consultation_order_drafts.push({
+        id: crypto.randomUUID(),
+        razorpay_order_id: orderId,
+        user_id: null,
+        product_id: CONSULTATION_PRODUCT_ID,
+        amount_paise: 117882,
+        currency: "INR",
+        customer_name: "Vikram Mehta",
+        customer_email: "founder@brand.in",
+        customer_phone: "+919876543210",
+        business_name: "Mehta D2C Labs",
+        primary_challenge: "Scaling Meta Ads profitably beyond 50L/mo",
+        desired_outcome: "Structured creative testing & attribution framework",
+        booking_date: "2026-12-15",
+        booking_time: "15:00",
+        status: "pending",
+        razorpay_payment_id: null,
+        fulfilled_at: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      });
 
       const beforeRpcCount = harness.rpcCalls.length;
       const res = await postJson(server.baseUrl, "/api/payments/verify-consultation-payment", {
@@ -1379,6 +1428,25 @@ async function runTests() {
         currency: "INR",
         status: "captured"
       };
+      harness.state.consultation_order_drafts.push({
+        id: crypto.randomUUID(),
+        razorpay_order_id: orderId,
+        user_id: null,
+        product_id: CONSULTATION_PRODUCT_ID,
+        amount_paise: 117882,
+        currency: "INR",
+        customer_name: "Vikram Mehta",
+        customer_email: "founder@brand.in",
+        customer_phone: "+919876543210",
+        business_name: "Mehta D2C Labs",
+        primary_challenge: "Scaling",
+        desired_outcome: "ROAS",
+        booking_date: "2026-12-17",
+        booking_time: "14:00",
+        status: "pending",
+        razorpay_payment_id: null,
+        fulfilled_at: null
+      });
 
       const beforeRpcCount = harness.rpcCalls.length;
       const res = await postJson(server.baseUrl, "/api/payments/verify-consultation-payment", {
@@ -1928,6 +1996,25 @@ async function runTests() {
         currency: "INR",
         status: "captured"
       };
+      harness.state.consultation_order_drafts.push({
+        id: crypto.randomUUID(),
+        razorpay_order_id: orderConsultUser,
+        user_id: USER_1_ID,
+        product_id: CONSULTATION_PRODUCT_ID,
+        amount_paise: 117882,
+        currency: "INR",
+        customer_name: "Aarav Sharma",
+        customer_email: "student1@example.com",
+        customer_phone: "+919876543210",
+        business_name: "Sharma Ventures",
+        primary_challenge: "Scaling",
+        desired_outcome: "ROAS",
+        booking_date: "2026-12-18",
+        booking_time: "12:00",
+        status: "pending",
+        razorpay_payment_id: null,
+        fulfilled_at: null
+      });
 
       const noAuthConsultRes = await postJson(
         server.baseUrl,
@@ -2476,7 +2563,9 @@ async function runTests() {
     });
 
     await test("10c. Duplicate consultation webhook (payment.captured x2 + order.paid) and subsequent browser verification do not duplicate booking, ledger, or email", async () => {
-      const draftRow = harness.state.consultation_order_drafts[0];
+      const draftRow = harness.state.consultation_order_drafts.find(
+        (d) => d.customer_email === "ananya@glowlabs.in"
+      );
       assert.ok(draftRow);
       const orderId = draftRow.razorpay_order_id;
       const paymentId = "pay_consult_wh_1001";
@@ -3887,10 +3976,12 @@ async function runTests() {
       const simulatedMissing = await detectMissingNamedExports("server/paymentRoutes.js", routesSource, {
         "./paymentFulfillment.js": staleFulfillmentExports
       });
-      assert.equal(simulatedMissing.length, 3);
+      assert.equal(simulatedMissing.length, 5);
       assert.ok(simulatedMissing.some((m) => m.includes('"AUTHORITATIVE_PAID_RESOURCES"')));
       assert.ok(simulatedMissing.some((m) => m.includes('"getAuthoritativeResourcePricing"')));
       assert.ok(simulatedMissing.some((m) => m.includes('"toPaiseStrict"')));
+      assert.ok(simulatedMissing.some((m) => m.includes('"parseGstRateStrict"')));
+      assert.ok(simulatedMissing.some((m) => m.includes('"syncConsultationDraftFulfilled"')));
 
       // 3. Negative test: detector must catch a bogus named import against the real paymentFulfillment.js module
       const bogusMissing = await detectMissingNamedExports(
@@ -3899,6 +3990,805 @@ async function runTests() {
       );
       assert.equal(bogusMissing.length, 1);
       assert.ok(bogusMissing[0].includes('"NON_EXISTENT_EXPORT_SYMBOL"'));
+    });
+
+    // =========================================================================
+    // 14. Controlled Project Completion — Phase 1 & Phase 2 Hardening Suite
+    // =========================================================================
+    await test("14a. Missing consultation draft on verify-consultation-payment fails closed with HTTP 404 and 0 RPC calls", async () => {
+      const orderId = "order_consult_nodraft_1401";
+      const paymentId = "pay_consult_nodraft_1401";
+      harness.razorpayOrders[orderId] = {
+        id: orderId,
+        amount: 117882,
+        currency: "INR",
+        status: "paid",
+        notes: {
+          itemType: "consultation",
+          productId: CONSULTATION_PRODUCT_ID,
+          customerEmail: "ghost@brand.in",
+          userId: ""
+        }
+      };
+      harness.razorpayPayments[paymentId] = {
+        id: paymentId,
+        order_id: orderId,
+        amount: 117882,
+        currency: "INR",
+        status: "captured"
+      };
+
+      const beforeRpcCount = harness.rpcCalls.length;
+      const res = await postJson(server.baseUrl, "/api/payments/verify-consultation-payment", {
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentId,
+        razorpay_signature: signPaymentHmac(orderId, paymentId),
+        bookingDetails: {
+          customerName: "Ghost User",
+          customerEmail: "ghost@brand.in",
+          date: "2026-12-27",
+          time: "10:00"
+        }
+      });
+
+      assert.equal(res.status, 404);
+      assert.equal(res.body.success, false);
+      assert.equal(res.body.fulfilled, false);
+      assert.equal(res.body.code, "CONSULTATION_DRAFT_NOT_FOUND");
+      assert.equal(harness.rpcCalls.length, beforeRpcCount, "Zero RPC calls when consultation draft is missing");
+    });
+
+    await test("14b. Incorrect draft ownership, expired/cancelled status, and payment-ID conflict are rejected with 0 RPC calls", async () => {
+      const orderOwned = "order_consult_owned_1402";
+      const payOwned = "pay_consult_owned_1402";
+      harness.razorpayOrders[orderOwned] = {
+        id: orderOwned,
+        amount: 117882,
+        currency: "INR",
+        status: "paid",
+        notes: {
+          itemType: "consultation",
+          productId: CONSULTATION_PRODUCT_ID,
+          customerEmail: "student1@example.com",
+          userId: USER_1_ID
+        }
+      };
+      harness.razorpayPayments[payOwned] = {
+        id: payOwned,
+        order_id: orderOwned,
+        amount: 117882,
+        currency: "INR",
+        status: "captured"
+      };
+      harness.state.consultation_order_drafts.push({
+        id: crypto.randomUUID(),
+        razorpay_order_id: orderOwned,
+        user_id: USER_1_ID,
+        product_id: CONSULTATION_PRODUCT_ID,
+        amount_paise: 117882,
+        currency: "INR",
+        customer_name: "Aarav Sharma",
+        customer_email: "student1@example.com",
+        booking_date: "2026-12-27",
+        booking_time: "11:00",
+        status: "pending",
+        razorpay_payment_id: null,
+        fulfilled_at: null
+      });
+
+      const beforeRpcCount = harness.rpcCalls.length;
+
+      // Wrong authenticated user -> 403 DRAFT_OWNERSHIP_MISMATCH
+      const wrongUserRes = await postJson(
+        server.baseUrl,
+        "/api/payments/verify-consultation-payment",
+        {
+          razorpay_order_id: orderOwned,
+          razorpay_payment_id: payOwned,
+          razorpay_signature: signPaymentHmac(orderOwned, payOwned)
+        },
+        { Authorization: "Bearer jwt-user-2" }
+      );
+      assert.equal(wrongUserRes.status, 403);
+      assert.equal(wrongUserRes.body.code, "DRAFT_OWNERSHIP_MISMATCH");
+
+      // Unauthenticated caller for user-owned draft -> 403 DRAFT_OWNERSHIP_MISMATCH
+      const unauthRes = await postJson(server.baseUrl, "/api/payments/verify-consultation-payment", {
+        razorpay_order_id: orderOwned,
+        razorpay_payment_id: payOwned,
+        razorpay_signature: signPaymentHmac(orderOwned, payOwned)
+      });
+      assert.equal(unauthRes.status, 403);
+      assert.equal(unauthRes.body.code, "DRAFT_OWNERSHIP_MISMATCH");
+
+      // Expired draft -> 409 INVALID_DRAFT_STATUS
+      const draftRow = harness.state.consultation_order_drafts.find((d) => d.razorpay_order_id === orderOwned);
+      draftRow.status = "expired";
+      const expiredRes = await postJson(
+        server.baseUrl,
+        "/api/payments/verify-consultation-payment",
+        {
+          razorpay_order_id: orderOwned,
+          razorpay_payment_id: payOwned,
+          razorpay_signature: signPaymentHmac(orderOwned, payOwned)
+        },
+        { Authorization: "Bearer jwt-user-1" }
+      );
+      assert.equal(expiredRes.status, 409);
+      assert.equal(expiredRes.body.code, "INVALID_DRAFT_STATUS");
+
+      // Fulfilled draft with a different razorpay_payment_id -> 409 DRAFT_PAYMENT_CONFLICT
+      draftRow.status = "fulfilled";
+      draftRow.razorpay_payment_id = "pay_other_already_recorded";
+      const conflictRes = await postJson(
+        server.baseUrl,
+        "/api/payments/verify-consultation-payment",
+        {
+          razorpay_order_id: orderOwned,
+          razorpay_payment_id: payOwned,
+          razorpay_signature: signPaymentHmac(orderOwned, payOwned)
+        },
+        { Authorization: "Bearer jwt-user-1" }
+      );
+      assert.equal(conflictRes.status, 409);
+      assert.equal(conflictRes.body.code, "DRAFT_PAYMENT_CONFLICT");
+
+      // Webhook also rejects conflicting fulfilled payment ID without calling RPC
+      const whConflictRes = await postWebhook(server.baseUrl, {
+        event: "payment.captured",
+        payload: {
+          payment: { entity: { id: payOwned, order_id: orderOwned, amount: 117882, currency: "INR", status: "captured" } }
+        }
+      });
+      assert.equal(whConflictRes.status, 200);
+      assert.equal(whConflictRes.body.fulfilled, false);
+      assert.equal(whConflictRes.body.code, "DRAFT_PAYMENT_CONFLICT");
+
+      assert.equal(harness.rpcCalls.length, beforeRpcCount, "Zero RPC calls for ownership, status, or payment conflict");
+    });
+
+    await test("14c. Incorrect Razorpay order ID mismatch between payment and order fails with HTTP 400 and 0 RPC calls", async () => {
+      const orderId = "order_consult_orderid_1403";
+      const paymentId = "pay_consult_orderid_1403";
+      harness.razorpayOrders[orderId] = {
+        id: orderId,
+        amount: 117882,
+        currency: "INR",
+        status: "paid",
+        notes: { itemType: "consultation", productId: CONSULTATION_PRODUCT_ID, customerEmail: "ord@brand.in" }
+      };
+      harness.razorpayPayments[paymentId] = {
+        id: paymentId,
+        order_id: "order_different_from_submitted",
+        amount: 117882,
+        currency: "INR",
+        status: "captured"
+      };
+
+      const beforeRpcCount = harness.rpcCalls.length;
+      const res = await postJson(server.baseUrl, "/api/payments/verify-consultation-payment", {
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentId,
+        razorpay_signature: signPaymentHmac(orderId, paymentId)
+      });
+
+      assert.equal(res.status, 400);
+      assert.equal(res.body.fulfilled, false);
+      assert.equal(harness.rpcCalls.length, beforeRpcCount);
+    });
+
+    await test("14d. Payment amount mismatch against saved draft amount_paise is rejected with HTTP 400 AMOUNT_MISMATCH and 0 RPC calls", async () => {
+      const orderId = "order_consult_draftamt_1404";
+      const paymentId = "pay_consult_draftamt_1404";
+      harness.razorpayOrders[orderId] = {
+        id: orderId,
+        amount: 117882,
+        currency: "INR",
+        status: "paid",
+        notes: { itemType: "consultation", productId: CONSULTATION_PRODUCT_ID, customerEmail: "amt@brand.in" }
+      };
+      harness.razorpayPayments[paymentId] = {
+        id: paymentId,
+        order_id: orderId,
+        amount: 117882,
+        currency: "INR",
+        status: "captured"
+      };
+      // Draft has mismatched saved amount_paise (99900 != 117882)
+      harness.state.consultation_order_drafts.push({
+        id: crypto.randomUUID(),
+        razorpay_order_id: orderId,
+        user_id: null,
+        product_id: CONSULTATION_PRODUCT_ID,
+        amount_paise: 99900,
+        currency: "INR",
+        customer_name: "Amount Mismatch User",
+        customer_email: "amt@brand.in",
+        booking_date: "2026-12-27",
+        booking_time: "12:00",
+        status: "pending",
+        razorpay_payment_id: null,
+        fulfilled_at: null
+      });
+
+      const beforeRpcCount = harness.rpcCalls.length;
+      const res = await postJson(server.baseUrl, "/api/payments/verify-consultation-payment", {
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentId,
+        razorpay_signature: signPaymentHmac(orderId, paymentId)
+      });
+
+      assert.equal(res.status, 400);
+      assert.equal(res.body.fulfilled, false);
+      assert.equal(res.body.code, "AMOUNT_MISMATCH");
+
+      // Webhook also rejects draft amount mismatch with 0 RPC calls
+      const whRes = await postWebhook(server.baseUrl, {
+        event: "payment.captured",
+        payload: {
+          payment: { entity: { id: paymentId, order_id: orderId, amount: 117882, currency: "INR", status: "captured" } }
+        }
+      });
+      assert.equal(whRes.status, 200);
+      assert.equal(whRes.body.fulfilled, false);
+      assert.equal(whRes.body.code, "AMOUNT_MISMATCH");
+
+      assert.equal(harness.rpcCalls.length, beforeRpcCount);
+    });
+
+    await test("14e. Non-INR currency mismatch on gateway or saved draft fails closed with INVALID_CURRENCY and 0 RPC calls", async () => {
+      const orderGatewayUsd = "order_consult_usd_gw_1405";
+      const payGatewayUsd = "pay_consult_usd_gw_1405";
+      harness.razorpayOrders[orderGatewayUsd] = {
+        id: orderGatewayUsd,
+        amount: 117882,
+        currency: "USD",
+        status: "paid",
+        notes: { itemType: "consultation", productId: CONSULTATION_PRODUCT_ID, customerEmail: "usd@brand.in" }
+      };
+      harness.razorpayPayments[payGatewayUsd] = {
+        id: payGatewayUsd,
+        order_id: orderGatewayUsd,
+        amount: 117882,
+        currency: "USD",
+        status: "captured"
+      };
+
+      const orderDraftUsd = "order_consult_usd_draft_1406";
+      const payDraftUsd = "pay_consult_usd_draft_1406";
+      harness.razorpayOrders[orderDraftUsd] = {
+        id: orderDraftUsd,
+        amount: 117882,
+        currency: "INR",
+        status: "paid",
+        notes: { itemType: "consultation", productId: CONSULTATION_PRODUCT_ID, customerEmail: "usddraft@brand.in" }
+      };
+      harness.razorpayPayments[payDraftUsd] = {
+        id: payDraftUsd,
+        order_id: orderDraftUsd,
+        amount: 117882,
+        currency: "INR",
+        status: "captured"
+      };
+      harness.state.consultation_order_drafts.push({
+        id: crypto.randomUUID(),
+        razorpay_order_id: orderDraftUsd,
+        user_id: null,
+        product_id: CONSULTATION_PRODUCT_ID,
+        amount_paise: 117882,
+        currency: "USD",
+        customer_name: "USD Draft User",
+        customer_email: "usddraft@brand.in",
+        booking_date: "2026-12-27",
+        booking_time: "13:00",
+        status: "pending",
+        razorpay_payment_id: null,
+        fulfilled_at: null
+      });
+
+      const beforeRpcCount = harness.rpcCalls.length;
+      const gwRes = await postJson(server.baseUrl, "/api/payments/verify-consultation-payment", {
+        razorpay_order_id: orderGatewayUsd,
+        razorpay_payment_id: payGatewayUsd,
+        razorpay_signature: signPaymentHmac(orderGatewayUsd, payGatewayUsd)
+      });
+      assert.equal(gwRes.status, 400);
+      assert.equal(gwRes.body.code, "INVALID_CURRENCY");
+
+      const draftRes = await postJson(server.baseUrl, "/api/payments/verify-consultation-payment", {
+        razorpay_order_id: orderDraftUsd,
+        razorpay_payment_id: payDraftUsd,
+        razorpay_signature: signPaymentHmac(orderDraftUsd, payDraftUsd)
+      });
+      assert.equal(draftRes.status, 400);
+      assert.equal(draftRes.body.code, "INVALID_CURRENCY");
+
+      const whRes = await postWebhook(server.baseUrl, {
+        event: "payment.captured",
+        payload: {
+          payment: { entity: { id: payDraftUsd, order_id: orderDraftUsd, amount: 117882, currency: "INR", status: "captured" } }
+        }
+      });
+      assert.equal(whRes.status, 200);
+      assert.equal(whRes.body.fulfilled, false);
+      assert.equal(whRes.body.code, "INVALID_CURRENCY");
+
+      assert.equal(harness.rpcCalls.length, beforeRpcCount);
+    });
+
+    await test("14f. Uncaptured payment on verify-consultation-payment with valid pending draft returns HTTP 400 and 0 RPC calls", async () => {
+      const orderId = "order_consult_uncaptured_1407";
+      const paymentId = "pay_consult_uncaptured_1407";
+      harness.razorpayOrders[orderId] = {
+        id: orderId,
+        amount: 117882,
+        currency: "INR",
+        status: "attempted",
+        notes: { itemType: "consultation", productId: CONSULTATION_PRODUCT_ID, customerEmail: "uncap@brand.in" }
+      };
+      harness.razorpayPayments[paymentId] = {
+        id: paymentId,
+        order_id: orderId,
+        amount: 117882,
+        currency: "INR",
+        status: "authorized"
+      };
+      harness.state.consultation_order_drafts.push({
+        id: crypto.randomUUID(),
+        razorpay_order_id: orderId,
+        user_id: null,
+        product_id: CONSULTATION_PRODUCT_ID,
+        amount_paise: 117882,
+        currency: "INR",
+        customer_name: "Uncaptured Client",
+        customer_email: "uncap@brand.in",
+        booking_date: "2026-12-27",
+        booking_time: "14:00",
+        status: "pending",
+        razorpay_payment_id: null,
+        fulfilled_at: null
+      });
+
+      const beforeRpcCount = harness.rpcCalls.length;
+      const res = await postJson(server.baseUrl, "/api/payments/verify-consultation-payment", {
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentId,
+        razorpay_signature: signPaymentHmac(orderId, paymentId)
+      });
+
+      assert.equal(res.status, 400);
+      assert.equal(res.body.fulfilled, false);
+      assert.equal(harness.rpcCalls.length, beforeRpcCount);
+    });
+
+    await test("14g. Changed bookingDetails submitted by browser are ignored in favor of saved consultation_order_drafts record", async () => {
+      const createRes = await postJson(server.baseUrl, "/api/payments/create-consultation-order", {
+        bookingDetails: {
+          customerName: "Real Saved Founder",
+          customerEmail: "saved.draft@brand.in",
+          customerPhone: "+919800112233",
+          businessName: "Saved Draft Co",
+          website: "https://saveddraft.in",
+          linkedin: "https://linkedin.com/in/savedfounder",
+          primaryChallenge: "Authoritative saved challenge text",
+          desiredOutcome: "Authoritative saved desired outcome",
+          date: "2026-12-28",
+          time: "14:00"
+        }
+      });
+      assert.equal(createRes.status, 200);
+      const orderId = createRes.body.orderId;
+      const paymentId = "pay_consult_tamper_1408";
+      harness.razorpayPayments[paymentId] = {
+        id: paymentId,
+        order_id: orderId,
+        amount: 117882,
+        currency: "INR",
+        status: "captured"
+      };
+
+      const verifyRes = await postJson(server.baseUrl, "/api/payments/verify-consultation-payment", {
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentId,
+        razorpay_signature: signPaymentHmac(orderId, paymentId),
+        bookingDetails: {
+          customerName: "Attacker Tampered Name",
+          customerEmail: "attacker@evil.test",
+          customerPhone: "+910000000000",
+          businessName: "Tampered Corp",
+          primaryChallenge: "Tampered browser challenge",
+          desiredOutcome: "Tampered browser outcome",
+          date: "2026-12-31",
+          time: "23:30"
+        }
+      });
+
+      assert.equal(verifyRes.status, 200);
+      assert.equal(verifyRes.body.fulfilled, true);
+      assert.equal(verifyRes.body.draftSynced, true);
+
+      const savedBooking = harness.state.bookings.find((b) => b.payment_id === paymentId);
+      assert.ok(savedBooking, "Booking must be created");
+      assert.equal(savedBooking.customer_name, "Real Saved Founder");
+      assert.equal(savedBooking.customer_email, "saved.draft@brand.in");
+      assert.equal(savedBooking.business_name, "Saved Draft Co");
+      assert.equal(savedBooking.booking_date, "2026-12-28");
+      assert.equal(savedBooking.booking_time, "14:00");
+      assert.equal(savedBooking.primary_challenge, "Authoritative saved challenge text");
+      assert.equal(savedBooking.desired_outcome, "Authoritative saved desired outcome");
+    });
+
+    await test("14h. Expired or invalid Authorization header returns HTTP 401 INVALID_OR_EXPIRED_AUTH instead of guest checkout fallback", async () => {
+      const invalidHeaders = { Authorization: "Bearer expired-or-invalid-jwt-token" };
+      const beforeRpcCount = harness.rpcCalls.length;
+
+      const consultOrderRes = await postJson(
+        server.baseUrl,
+        "/api/payments/create-consultation-order",
+        {
+          bookingDetails: {
+            customerName: "Auth Failure Test",
+            customerEmail: "authfail@brand.in",
+            date: "2026-12-28",
+            time: "15:00"
+          }
+        },
+        invalidHeaders
+      );
+      assert.equal(consultOrderRes.status, 401);
+      assert.equal(consultOrderRes.body.code, "INVALID_OR_EXPIRED_AUTH");
+
+      const consultVerifyRes = await postJson(
+        server.baseUrl,
+        "/api/payments/verify-consultation-payment",
+        {
+          razorpay_order_id: "order_any_1409",
+          razorpay_payment_id: "pay_any_1409",
+          razorpay_signature: signPaymentHmac("order_any_1409", "pay_any_1409")
+        },
+        invalidHeaders
+      );
+      assert.equal(consultVerifyRes.status, 401);
+      assert.equal(consultVerifyRes.body.code, "INVALID_OR_EXPIRED_AUTH");
+
+      const resOrderRes = await postJson(
+        server.baseUrl,
+        "/api/payments/create-resource-order",
+        {
+          resourceId: CHILD_RESOURCE_1_ID,
+          customerDetails: { name: "Auth Fail", email: "authfail@brand.in" }
+        },
+        invalidHeaders
+      );
+      assert.equal(resOrderRes.status, 401);
+      assert.equal(resOrderRes.body.code, "INVALID_OR_EXPIRED_AUTH");
+
+      const resVerifyRes = await postJson(
+        server.baseUrl,
+        "/api/payments/verify-resource-payment",
+        {
+          razorpay_order_id: "order_res_any_1409",
+          razorpay_payment_id: "pay_res_any_1409",
+          razorpay_signature: signPaymentHmac("order_res_any_1409", "pay_res_any_1409"),
+          resourceId: CHILD_RESOURCE_1_ID
+        },
+        invalidHeaders
+      );
+      assert.equal(resVerifyRes.status, 401);
+      assert.equal(resVerifyRes.body.code, "INVALID_OR_EXPIRED_AUTH");
+
+      const statusRes = await getJson(
+        server.baseUrl,
+        `/api/payments/verify-purchase-status?resourceId=${CHILD_RESOURCE_1_ID}`,
+        invalidHeaders
+      );
+      assert.equal(statusRes.status, 401);
+      assert.equal(statusRes.body.code, "INVALID_OR_EXPIRED_AUTH");
+
+      const dlRes = await postJson(
+        server.baseUrl,
+        "/api/payments/get-resource-download-url",
+        { resourceId: CHILD_RESOURCE_1_ID },
+        invalidHeaders
+      );
+      assert.equal(dlRes.status, 401);
+      assert.equal(dlRes.body.code, "INVALID_OR_EXPIRED_AUTH");
+
+      const bundleRes = await getJson(server.baseUrl, "/api/payments/bundle-files", invalidHeaders);
+      assert.equal(bundleRes.status, 401);
+      assert.equal(bundleRes.body.code, "INVALID_OR_EXPIRED_AUTH");
+
+      assert.equal(harness.rpcCalls.length, beforeRpcCount, "Zero RPC calls when Authorization header is invalid/expired");
+    });
+
+    await test("14i. Concurrent consultation fulfillment (browser verify + webhook in parallel) synchronizes draft safely with 1 booking, 1 payment, and 1 email", async () => {
+      const createRes = await postJson(server.baseUrl, "/api/payments/create-consultation-order", {
+        bookingDetails: {
+          customerName: "Concurrent Founder",
+          customerEmail: "concurrent@brand.in",
+          customerPhone: "+919811223344",
+          businessName: "Parallel Ventures",
+          primaryChallenge: "Concurrent race safety verification",
+          desiredOutcome: "Idempotent single booking creation",
+          date: "2026-12-29",
+          time: "16:00"
+        }
+      });
+      assert.equal(createRes.status, 200);
+      const orderId = createRes.body.orderId;
+      const paymentId = "pay_consult_concurrent_1410";
+      harness.razorpayPayments[paymentId] = {
+        id: paymentId,
+        order_id: orderId,
+        amount: 117882,
+        currency: "INR",
+        status: "captured"
+      };
+
+      const [browserRes, whRes] = await Promise.all([
+        postJson(server.baseUrl, "/api/payments/verify-consultation-payment", {
+          razorpay_order_id: orderId,
+          razorpay_payment_id: paymentId,
+          razorpay_signature: signPaymentHmac(orderId, paymentId)
+        }),
+        postWebhook(server.baseUrl, {
+          event: "payment.captured",
+          payload: {
+            payment: { entity: { id: paymentId, order_id: orderId, amount: 117882, currency: "INR", status: "captured" } }
+          }
+        })
+      ]);
+
+      assert.equal(browserRes.status, 200);
+      assert.equal(browserRes.body.fulfilled, true);
+      assert.equal(browserRes.body.draftSynced, true);
+
+      assert.equal(whRes.status, 200);
+      assert.equal(whRes.body.fulfilled, true);
+      assert.equal(whRes.body.draftSynced, true);
+
+      const syncedDraft = harness.state.consultation_order_drafts.find((d) => d.razorpay_order_id === orderId);
+      assert.equal(syncedDraft.status, "fulfilled");
+      assert.equal(syncedDraft.razorpay_payment_id, paymentId);
+
+      assert.equal(harness.state.bookings.filter((b) => b.payment_id === paymentId).length, 1);
+      assert.equal(harness.state.payments.filter((p) => p.razorpay_payment_id === paymentId).length, 1);
+      assert.equal(
+        harness.state.email_logs.filter((e) => e.payment_id === paymentId && e.template_type === "consultation_confirmation").length,
+        1
+      );
+    });
+
+    await test("14j. Failed draft synchronization after fulfillment still reports payment fulfilled (HTTP 200, fulfilled: true, draftSynced: false)", async () => {
+      const createRes = await postJson(server.baseUrl, "/api/payments/create-consultation-order", {
+        bookingDetails: {
+          customerName: "Draft Sync Fail Client",
+          customerEmail: "syncfail@brand.in",
+          date: "2026-12-29",
+          time: "17:30"
+        }
+      });
+      assert.equal(createRes.status, 200);
+      const orderId = createRes.body.orderId;
+      const paymentId = "pay_consult_syncfail_1411";
+      harness.razorpayPayments[paymentId] = {
+        id: paymentId,
+        order_id: orderId,
+        amount: 117882,
+        currency: "INR",
+        status: "captured"
+      };
+
+      // Fail ONLY the post-fulfillment update on consultation_order_drafts
+      harness.faults.failNextSupabaseTable = {
+        table: "consultation_order_drafts",
+        op: "update",
+        code: "08006",
+        message: "Simulated transient DB failure during draft sync update"
+      };
+
+      const res = await postJson(server.baseUrl, "/api/payments/verify-consultation-payment", {
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentId,
+        razorpay_signature: signPaymentHmac(orderId, paymentId)
+      });
+
+      assert.equal(res.status, 200);
+      assert.equal(res.body.success, true);
+      assert.equal(res.body.verified, true);
+      assert.equal(res.body.fulfilled, true);
+      assert.equal(res.body.draftSynced, false);
+      assert.equal(harness.state.bookings.filter((b) => b.payment_id === paymentId).length, 1);
+
+      // Direct syncConsultationDraftFulfilled call recovers and succeeds on retry
+      const retrySync = await syncConsultationDraftFulfilled(harness.supabaseClient, {
+        orderId,
+        paymentId
+      });
+      assert.equal(retrySync.synced, true);
+      assert.equal(retrySync.alreadySynced, false);
+    });
+
+    await test("14k. Email delivery failure combined with email_logs recovery-write failure never reports an already-fulfilled payment as failed", async () => {
+      const orderId = "order_consult_mail_log_fail_1412";
+      const paymentId = "pay_consult_mail_log_fail_1412";
+      const originalFetch = globalThis.fetch;
+      process.env.RESEND_API_KEY = "re_test_mock_perm_fail_1412";
+
+      globalThis.fetch = (async (url: any, init: any) => {
+        if (String(url).includes("api.resend.com")) {
+          return new Response(JSON.stringify({ message: "Invalid recipient address" }), {
+            status: 400,
+            headers: { "content-type": "application/json" }
+          });
+        }
+        return originalFetch(url, init);
+      }) as any;
+
+      try {
+        // Inject failure on email_logs upsert during recovery alert recording
+        harness.faults.failNextSupabaseTable = {
+          table: "email_logs",
+          op: "upsert",
+          code: "08006",
+          message: "Simulated email_logs recovery write failure"
+        };
+
+        const fulfillRes: any = await (fulfillConsultationPayment as any)({
+          userId: null,
+          bookingDetails: {
+            customerName: "Email Recovery Client",
+            customerEmail: "bounced@invalid-domain.test",
+            date: "2026-12-30",
+            time: "10:00"
+          },
+          orderId,
+          paymentId,
+          amount: 1178.82,
+          currency: "INR",
+          productId: CONSULTATION_PRODUCT_ID
+        });
+
+        assert.equal(fulfillRes.success, true, "Already-fulfilled consultation must still return success: true");
+        assert.equal(fulfillRes.fulfilled, true, "Already-fulfilled consultation must still return fulfilled: true");
+        assert.equal(fulfillRes.emailDelivered, false);
+        assert.equal(fulfillRes.emailRetryable, false);
+        assert.equal(fulfillRes.emailRecoveryRecorded, false);
+        assert.equal(harness.state.bookings.filter((b) => b.payment_id === paymentId).length, 1);
+
+        // Also verify resource purchase when email_logs write fails after permanent email failure
+        const resOrderId = "order_res_mail_log_fail_1413";
+        const resPayId = "pay_res_mail_log_fail_1413";
+        harness.faults.failNextSupabaseTable = {
+          table: "email_logs",
+          op: "upsert",
+          code: "08006",
+          message: "Simulated email_logs failure on resource recovery"
+        };
+        const resFulfill: any = await fulfillResourcePurchase({
+          userId: null,
+          resourceId: CHILD_RESOURCE_1_ID,
+          amount: 129,
+          currency: "INR",
+          orderId: resOrderId,
+          paymentId: resPayId,
+          customerName: "Resource Email Recovery Client",
+          customerEmail: "bounced-res@invalid-domain.test",
+          resourceTitle: "Meta Ads Campaign Planning Sheet"
+        });
+
+        assert.equal(resFulfill.success, true, "Already-fulfilled resource purchase must still return success: true");
+        assert.equal(resFulfill.fulfilled, true, "Already-fulfilled resource purchase must still return fulfilled: true");
+        assert.equal(resFulfill.emailDelivered, false);
+        assert.equal(resFulfill.emailRecoveryRecorded, false);
+      } finally {
+        globalThis.fetch = originalFetch;
+        delete process.env.RESEND_API_KEY;
+      }
+    });
+
+    await test("14l. Missing required RPC function (42883 / PGRST202) fails closed with HTTP 503 MIGRATION_PENDING and 0 bookings created", async () => {
+      const createRes = await postJson(server.baseUrl, "/api/payments/create-consultation-order", {
+        bookingDetails: {
+          customerName: "Missing RPC Client",
+          customerEmail: "missingrpc@brand.in",
+          date: "2026-12-30",
+          time: "12:00"
+        }
+      });
+      assert.equal(createRes.status, 200);
+      const orderId = createRes.body.orderId;
+      const paymentId = "pay_consult_missing_rpc_1414";
+      harness.razorpayPayments[paymentId] = {
+        id: paymentId,
+        order_id: orderId,
+        amount: 117882,
+        currency: "INR",
+        status: "captured"
+      };
+
+      // Case 1: PostgreSQL 42883
+      harness.faults.failNextRpc = {
+        fnName: "fulfill_consultation_payment",
+        code: "42883",
+        message: "function public.fulfill_consultation_payment does not exist"
+      };
+      const res42883 = await postJson(server.baseUrl, "/api/payments/verify-consultation-payment", {
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentId,
+        razorpay_signature: signPaymentHmac(orderId, paymentId)
+      });
+      assert.equal(res42883.status, 503);
+      assert.equal(res42883.body.fulfilled, false);
+      assert.equal(res42883.body.code, "MIGRATION_PENDING");
+      assert.equal(res42883.body.retryable, true);
+
+      // Case 2: PostgREST PGRST202
+      harness.faults.failNextRpc = {
+        fnName: "fulfill_consultation_payment",
+        code: "PGRST202",
+        message: "Could not find the function public.fulfill_consultation_payment in the schema cache"
+      };
+      const resPgrst202 = await postJson(server.baseUrl, "/api/payments/verify-consultation-payment", {
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentId,
+        razorpay_signature: signPaymentHmac(orderId, paymentId)
+      });
+      assert.equal(resPgrst202.status, 503);
+      assert.equal(resPgrst202.body.fulfilled, false);
+      assert.equal(resPgrst202.body.code, "MIGRATION_PENDING");
+      assert.equal(harness.state.bookings.filter((b) => b.payment_id === paymentId).length, 0);
+    });
+
+    await test("14m. Strict GST rate validation enforces finite numbers in [0, 1] across parseGstRateStrict and admin pricing update", async () => {
+      // Valid boundary values
+      assert.equal(parseGstRateStrict(0, null), 0);
+      assert.equal(parseGstRateStrict(0.18, null), 0.18);
+      assert.equal(parseGstRateStrict(1, null), 1);
+      assert.equal(parseGstRateStrict("0.18", null), 0.18);
+      assert.equal(parseGstRateStrict(undefined, 0.18), 0.18);
+      assert.equal(parseGstRateStrict(null, 0.18), 0.18);
+
+      // Invalid values must be rejected (null)
+      const badGstInputs: any[] = ["", "   ", true, false, NaN, Infinity, -Infinity, -0.01, 1.01, 18, "18%", {}];
+      for (const bad of badGstInputs) {
+        assert.equal(
+          parseGstRateStrict(bad, 0.18),
+          null,
+          `parseGstRateStrict must reject invalid GST value: ${String(bad)}`
+        );
+      }
+
+      // Admin endpoint rejects out-of-range / non-numeric GST rates with HTTP 400
+      for (const badGst of [1.5, -0.1, "", true, null, "invalid"]) {
+        const badRes = await postJson(
+          server.baseUrl,
+          "/api/payments/admin/update-consultation-pricing",
+          { basePrice: 999, gstRate: badGst, durationMinutes: 45 },
+          { Authorization: "Bearer jwt-admin-1" }
+        );
+        assert.equal(badRes.status, 400, `Admin pricing update must reject gstRate=${String(badGst)}`);
+        assert.equal(badRes.body.code, "INVALID_PRICING_INPUT");
+      }
+
+      // Admin endpoint accepts valid gstRate in [0, 1] and preserves 0.18 afterwards
+      const zeroGstRes = await postJson(
+        server.baseUrl,
+        "/api/payments/admin/update-consultation-pricing",
+        { basePrice: 999, gstRate: 0, durationMinutes: 45 },
+        { Authorization: "Bearer jwt-admin-1" }
+      );
+      assert.equal(zeroGstRes.status, 200);
+      assert.equal(zeroGstRes.body.product.gst_rate, 0);
+
+      const restoreRes = await postJson(
+        server.baseUrl,
+        "/api/payments/admin/update-consultation-pricing",
+        { basePrice: 999, gstRate: 0.18, durationMinutes: 45 },
+        { Authorization: "Bearer jwt-admin-1" }
+      );
+      assert.equal(restoreRes.status, 200);
+      assert.equal(restoreRes.body.product.gst_rate, 0.18);
     });
   } finally {
     await server.close();

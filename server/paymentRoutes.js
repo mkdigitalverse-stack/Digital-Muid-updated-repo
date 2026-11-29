@@ -23,7 +23,9 @@ import {
   fulfillCourseEnrollment,
   fulfillConsultationPayment,
   fulfillResourcePurchase,
-  toPaiseStrict
+  toPaiseStrict,
+  parseGstRateStrict,
+  syncConsultationDraftFulfilled
 } from "./paymentFulfillment.js";
 import {
   generateAuthoritativeInvoicePdf,
@@ -72,6 +74,31 @@ export {
   generateGuestResourceToken,
   verifyGuestResourceToken
 };
+
+/**
+ * Resolves an optional Authorization header without silently converting invalid
+ * or expired bearer tokens into anonymous/guest requests.
+ * - Absent or blank header -> { user: null, authError: null }
+ * - Present header with valid JWT -> { user, authError: null }
+ * - Present header with invalid/expired JWT -> { user: null, authError }
+ */
+async function resolveOptionalAuthHeader(authHeader) {
+  if (authHeader === undefined || authHeader === null) {
+    return { user: null, authError: null };
+  }
+  const normalized = String(authHeader).trim();
+  if (!normalized) {
+    return { user: null, authError: null };
+  }
+  const { user, error } = await verifySupabaseToken(normalized);
+  if (error || !user) {
+    return {
+      user: null,
+      authError: error || "Invalid or expired authentication token."
+    };
+  }
+  return { user, authError: null };
+}
 
 // ==============================================================================
 // RATE LIMITING FOR SENSITIVE BILLING & ASSET DOWNLOAD ENDPOINTS (SEC-05 Compliance)
@@ -839,10 +866,14 @@ router.post("/verify-course-payment", async (req, res) => {
 router.post("/create-consultation-order", async (req, res) => {
   try {
     const authHeader = req.headers.authorization;
-    let authenticatedUser = null;
-    if (authHeader) {
-      const { user } = await verifySupabaseToken(authHeader);
-      authenticatedUser = user;
+    const { user: authenticatedUser, authError: optionalAuthError } =
+      await resolveOptionalAuthHeader(authHeader);
+    if (optionalAuthError) {
+      return res.status(401).json({
+        success: false,
+        code: "INVALID_OR_EXPIRED_AUTH",
+        error: "Invalid or expired authentication session. Please sign in again."
+      });
     }
 
     const { bookingDetails } = req.body || {};
@@ -887,10 +918,10 @@ router.post("/create-consultation-order", async (req, res) => {
 
     // 3. Compute authoritative pricing strictly in integer Paise
     const basePaise = toPaiseStrict(product.base_price);
-    const gstRate = product.gst_rate != null ? Number(product.gst_rate) : 0.18;
+    const gstRate = parseGstRateStrict(product.gst_rate, 0.18);
     const currency = String(product.currency || "INR").trim().toUpperCase();
 
-    if (!basePaise || !Number.isFinite(gstRate) || gstRate < 0 || gstRate > 1 || currency !== "INR") {
+    if (!basePaise || gstRate === null || currency !== "INR") {
       return res.status(400).json({
         success: false,
         error: "Invalid consultation product pricing or currency configuration."
@@ -985,18 +1016,27 @@ router.post("/create-consultation-order", async (req, res) => {
         updated_at: new Date().toISOString()
       };
 
-      const { error: draftErr } = await adminDraftClient
+      const { data: persistedDrafts, error: draftErr } = await adminDraftClient
         .from("consultation_order_drafts")
-        .upsert(draftPayload, { onConflict: "razorpay_order_id" });
+        .upsert(draftPayload, { onConflict: "razorpay_order_id" })
+        .select("razorpay_order_id, status");
 
-      if (draftErr) {
-        const isMissingTable =
-          draftErr.code === "PGRST205" ||
-          draftErr.code === "42P01" ||
-          /consultation_order_drafts/i.test(String(draftErr.message || ""));
+      const persistedCount = Array.isArray(persistedDrafts)
+        ? persistedDrafts.length
+        : persistedDrafts
+        ? 1
+        : 0;
+
+      if (draftErr || persistedCount === 0) {
+        const isMissingTable = Boolean(
+          draftErr &&
+          (draftErr.code === "PGRST205" ||
+            draftErr.code === "42P01" ||
+            /consultation_order_drafts/i.test(String(draftErr.message || "")))
+        );
         console.error(
           "[Create Consultation Order] Mandatory consultation_order_drafts persistence failed:",
-          draftErr.message || draftErr
+          draftErr?.message || draftErr || "0 rows persisted"
         );
         return res.status(503).json({
           success: false,
@@ -1053,17 +1093,22 @@ router.post("/create-consultation-order", async (req, res) => {
 router.post("/verify-consultation-payment", async (req, res) => {
   try {
     const authHeader = req.headers.authorization;
-    let authenticatedUser = null;
-    if (authHeader) {
-      const { user } = await verifySupabaseToken(authHeader);
-      authenticatedUser = user;
+    const { user: authenticatedUser, authError: optionalAuthError } =
+      await resolveOptionalAuthHeader(authHeader);
+    if (optionalAuthError) {
+      return res.status(401).json({
+        success: false,
+        verified: false,
+        fulfilled: false,
+        code: "INVALID_OR_EXPIRED_AUTH",
+        error: "Invalid or expired authentication session. Please sign in again."
+      });
     }
 
     const {
       razorpay_order_id,
       razorpay_payment_id,
-      razorpay_signature,
-      bookingDetails
+      razorpay_signature
     } = req.body || {};
 
     if (
@@ -1172,6 +1217,7 @@ router.post("/verify-consultation-payment", async (req, res) => {
         success: false,
         verified: false,
         fulfilled: false,
+        code: "INVALID_CURRENCY",
         error: "Invalid currency: Consultation transactions must be denominated in INR."
       });
     }
@@ -1198,7 +1244,6 @@ router.post("/verify-consultation-payment", async (req, res) => {
       });
     }
 
-    // Validate product against authoritative catalog pricing in public.consultation_products
     const dbClient = getSupabaseServerClient() || getSupabaseDbClient(authHeader);
     if (!dbClient) {
       return res.status(503).json({
@@ -1209,31 +1254,197 @@ router.post("/verify-consultation-payment", async (req, res) => {
       });
     }
 
-    const { data: product, error: productError } = await dbClient
-      .from("consultation_products")
+    // 3. Retrieve authoritative server-side consultation draft by Razorpay order ID (fail closed if missing)
+    const { data: draftRecord, error: draftErr } = await dbClient
+      .from("consultation_order_drafts")
       .select("*")
-      .eq("id", orderProductId)
-      .eq("active", true)
+      .eq("razorpay_order_id", cleanOrderId)
       .maybeSingle();
 
-    if (productError || !product) {
+    if (draftErr) {
+      const isMissingTable =
+        draftErr.code === "PGRST205" ||
+        draftErr.code === "42P01" ||
+        /consultation_order_drafts/i.test(String(draftErr.message || ""));
+      console.error(
+        `[Consultation Verification] Failed to query consultation_order_drafts for order ${cleanOrderId}:`,
+        draftErr.message || draftErr
+      );
+      return res.status(503).json({
+        success: false,
+        verified: false,
+        fulfilled: false,
+        retryable: true,
+        code: isMissingTable ? "CONSULTATION_DRAFT_MIGRATION_REQUIRED" : "DATABASE_UNAVAILABLE",
+        error: "Consultation order draft storage is temporarily unavailable."
+      });
+    }
+
+    if (!draftRecord) {
+      console.warn(`[Consultation Verification] Missing consultation_order_drafts record for order ${cleanOrderId}.`);
       return res.status(404).json({
         success: false,
         verified: false,
         fulfilled: false,
-        error: `Consultation product (${orderProductId}) is inactive or not found.`
+        code: "CONSULTATION_DRAFT_NOT_FOUND",
+        error: "Original consultation order draft was not found for this Razorpay order."
       });
     }
 
-    const basePaise = toPaiseStrict(product.base_price);
-    const gstRate = product.gst_rate != null ? Number(product.gst_rate) : 0.18;
-    const catalogCurrency = String(product.currency || "INR").trim().toUpperCase();
+    // Validate draft status & payment binding
+    const draftStatus = String(draftRecord.status || "").trim().toLowerCase();
+    const draftPaymentId = draftRecord.razorpay_payment_id
+      ? String(draftRecord.razorpay_payment_id).trim()
+      : "";
+    if (draftStatus === "fulfilled") {
+      if (draftPaymentId && draftPaymentId !== cleanPaymentId) {
+        console.warn(
+          `[Consultation Verification] Draft payment conflict for order ${cleanOrderId}: draft=${draftPaymentId}, incoming=${cleanPaymentId}`
+        );
+        return res.status(409).json({
+          success: false,
+          verified: false,
+          fulfilled: false,
+          code: "DRAFT_PAYMENT_CONFLICT",
+          error: "This consultation order draft is already fulfilled under a different payment ID."
+        });
+      }
+    } else if (draftStatus !== "pending") {
+      console.warn(
+        `[Consultation Verification] Rejected consultation draft for order ${cleanOrderId} with status=${draftStatus || "missing"}`
+      );
+      return res.status(409).json({
+        success: false,
+        verified: false,
+        fulfilled: false,
+        code: "INVALID_DRAFT_STATUS",
+        error: `Consultation order draft is not eligible for fulfillment (status: ${draftStatus || "unknown"}).`
+      });
+    }
 
-    if (!basePaise || !Number.isFinite(gstRate) || gstRate < 0 || gstRate > 1 || catalogCurrency !== "INR") {
+    const draftCurrency = String(draftRecord.currency || "").trim().toUpperCase();
+    if (draftCurrency !== "INR") {
       return res.status(400).json({
         success: false,
         verified: false,
         fulfilled: false,
+        code: "INVALID_CURRENCY",
+        error: "Invalid draft currency: Consultation orders must be denominated in INR."
+      });
+    }
+
+    const draftProductId = String(draftRecord.product_id || "").trim();
+    if (!isValidUUID(draftProductId) || draftProductId !== orderProductId) {
+      console.warn(
+        `[Consultation Verification] Draft product mismatch for order ${cleanOrderId}: draft=${draftProductId}, order=${orderProductId}`
+      );
+      return res.status(400).json({
+        success: false,
+        verified: false,
+        fulfilled: false,
+        code: "PRODUCT_MISMATCH",
+        error: "Consultation draft product does not match the Razorpay order product."
+      });
+    }
+
+    // Verify authoritative draft ownership (never trust browser-submitted identity over server draft)
+    const draftUserId = draftRecord.user_id ? String(draftRecord.user_id).trim() : "";
+    const orderUserId = String(orderNotes.userId || "").trim();
+    if (
+      (draftUserId && !isValidUUID(draftUserId)) ||
+      (orderUserId && !isValidUUID(orderUserId)) ||
+      (draftUserId && orderUserId && draftUserId !== orderUserId)
+    ) {
+      return res.status(403).json({
+        success: false,
+        verified: false,
+        fulfilled: false,
+        code: "DRAFT_OWNERSHIP_MISMATCH",
+        error: "Forbidden: Consultation order ownership metadata is inconsistent."
+      });
+    }
+
+    const ownerUserId = draftUserId || orderUserId;
+    if (ownerUserId) {
+      if (!authenticatedUser || authenticatedUser.id !== ownerUserId) {
+        return res.status(403).json({
+          success: false,
+          verified: false,
+          fulfilled: false,
+          code: "DRAFT_OWNERSHIP_MISMATCH",
+          error: "Forbidden: Consultation order belongs to a different authenticated user."
+        });
+      }
+    }
+
+    const draftEmail = String(draftRecord.customer_email || "").trim().toLowerCase();
+    const draftName = String(draftRecord.customer_name || "").trim();
+    const draftDate = String(draftRecord.booking_date || "").trim();
+    const draftTime = String(draftRecord.booking_time || "").trim();
+    if (!draftEmail || !draftEmail.includes("@") || !draftName || !draftDate || !draftTime) {
+      return res.status(400).json({
+        success: false,
+        verified: false,
+        fulfilled: false,
+        code: "INVALID_DRAFT_INTAKE",
+        error: "Saved consultation draft is missing mandatory booking details."
+      });
+    }
+
+    const noteEmail = String(orderNotes.customerEmail || "").trim().toLowerCase();
+    if (noteEmail && draftEmail.slice(0, 50) !== noteEmail.slice(0, 50)) {
+      return res.status(403).json({
+        success: false,
+        verified: false,
+        fulfilled: false,
+        code: "DRAFT_OWNERSHIP_MISMATCH",
+        error: "Forbidden: Saved consultation draft email does not match Razorpay order metadata."
+      });
+    }
+
+    // 4. Validate product against authoritative catalog pricing in public.consultation_products
+    const { data: product, error: productError } = await dbClient
+      .from("consultation_products")
+      .select("*")
+      .eq("id", draftProductId)
+      .eq("active", true)
+      .maybeSingle();
+
+    if (productError) {
+      console.error(
+        `[Consultation Verification] Database error querying consultation_products (${draftProductId}):`,
+        productError.message || productError
+      );
+      return res.status(503).json({
+        success: false,
+        verified: false,
+        fulfilled: false,
+        retryable: true,
+        code: "DATABASE_UNAVAILABLE",
+        error: "Database temporarily unavailable while validating consultation product."
+      });
+    }
+
+    if (!product) {
+      return res.status(404).json({
+        success: false,
+        verified: false,
+        fulfilled: false,
+        code: "PRODUCT_UNAVAILABLE",
+        error: `Consultation product (${draftProductId}) is inactive or not found.`
+      });
+    }
+
+    const basePaise = toPaiseStrict(product.base_price);
+    const gstRate = parseGstRateStrict(product.gst_rate, 0.18);
+    const catalogCurrency = String(product.currency || "INR").trim().toUpperCase();
+
+    if (!basePaise || gstRate === null || catalogCurrency !== "INR") {
+      return res.status(400).json({
+        success: false,
+        verified: false,
+        fulfilled: false,
+        code: "INVALID_PRODUCT_PRICING",
         error: "Invalid consultation catalog pricing configuration."
       });
     }
@@ -1245,92 +1456,55 @@ router.post("/verify-consultation-payment", async (req, res) => {
         success: false,
         verified: false,
         fulfilled: false,
+        code: "INVALID_PRODUCT_PRICING",
         error: "Consultation pricing calculation overflow."
       });
     }
-    const expectedTotalAmount = expectedAmountInPaise / 100;
 
+    const draftAmountPaise = Number(draftRecord.amount_paise);
     const payAmountPaise = Number(gatewayPayment.amount);
     const ordAmountPaise = Number(gatewayOrder.amount);
     if (
+      !Number.isSafeInteger(draftAmountPaise) ||
+      draftAmountPaise <= 0 ||
       !Number.isSafeInteger(payAmountPaise) ||
       !Number.isSafeInteger(ordAmountPaise) ||
       payAmountPaise <= 0 ||
       payAmountPaise !== ordAmountPaise ||
-      payAmountPaise !== expectedAmountInPaise
+      payAmountPaise !== draftAmountPaise ||
+      draftAmountPaise !== expectedAmountInPaise
     ) {
-      console.warn(`[Consultation Verification] Amount mismatch: paid=${payAmountPaise}, order=${ordAmountPaise}, expected=${expectedAmountInPaise}`);
+      console.warn(
+        `[Consultation Verification] Amount mismatch: paid=${payAmountPaise}, order=${ordAmountPaise}, draft=${draftAmountPaise}, expected=${expectedAmountInPaise}`
+      );
       return res.status(400).json({
         success: false,
         verified: false,
         fulfilled: false,
-        error: `Payment amount (${payAmountPaise} paise) does not match authoritative consultation total (${expectedAmountInPaise} paise).`
+        code: "AMOUNT_MISMATCH",
+        error: `Payment amount (${payAmountPaise} paise) does not match authoritative consultation total (${expectedAmountInPaise} paise) / saved draft (${draftAmountPaise} paise).`
       });
     }
 
-    // Verify authenticated user OR legitimate guest booking identity
-    const orderUserId = String(orderNotes.userId || "").trim();
-    if (orderUserId) {
-      if (!authenticatedUser || authenticatedUser.id !== orderUserId) {
-        return res.status(403).json({
-          success: false,
-          verified: false,
-          fulfilled: false,
-          error: "Forbidden: Consultation order belongs to a different authenticated user."
-        });
-      }
-    } else {
-      const bookingEmail = String(bookingDetails?.customerEmail || "").trim().toLowerCase();
-      const noteEmail = String(orderNotes.customerEmail || "").trim().toLowerCase();
-      const payEmail = String(gatewayPayment.email || "").trim().toLowerCase();
-      if (!bookingEmail) {
-        return res.status(400).json({
-          success: false,
-          verified: false,
-          fulfilled: false,
-          error: "Guest consultation verification requires booking customerEmail."
-        });
-      }
-      if (noteEmail && bookingEmail.slice(0, 50) !== noteEmail.slice(0, 50)) {
-        return res.status(403).json({
-          success: false,
-          verified: false,
-          fulfilled: false,
-          error: "Forbidden: Guest booking email does not match order metadata."
-        });
-      }
-      if (!noteEmail && payEmail && bookingEmail !== payEmail) {
-        return res.status(403).json({
-          success: false,
-          verified: false,
-          fulfilled: false,
-          error: "Forbidden: Guest booking email does not match payment email."
-        });
-      }
-    }
+    const expectedTotalAmount = draftAmountPaise / 100;
 
-    // 3. Atomic fulfillment into public.bookings and public.payments (never copy payment amount into order_total_amount,
-    // and never attribute guest orders verified by an admin to admin.id / admin.email)
-    const isAdminCaller = Boolean(authenticatedUser && checkIsAdmin(authenticatedUser));
-    const orderUserIdResolved = String(orderNotes.userId || "").trim();
-    if (orderUserIdResolved && !authenticatedUser) {
-      return res.status(403).json({
-        success: false,
-        verified: false,
-        fulfilled: false,
-        error: "Forbidden: Authentication required for user-owned consultation order."
-      });
-    }
-    const attributedUserId = orderUserIdResolved
-      ? orderUserIdResolved
-      : isAdminCaller
-      ? null
-      : (authenticatedUser?.id || null);
+    // 5. Atomic fulfillment strictly from saved consultation_order_drafts (never trust browser bookingDetails)
+    const authoritativeBookingDetails = {
+      customerName: draftName,
+      customerEmail: draftEmail,
+      customerPhone: draftRecord.customer_phone || "",
+      businessName: draftRecord.business_name || "",
+      website: draftRecord.website || "",
+      linkedin: draftRecord.linkedin || "",
+      primaryChallenge: draftRecord.primary_challenge || "",
+      desiredOutcome: draftRecord.desired_outcome || "",
+      date: draftDate,
+      time: draftTime
+    };
 
-    const { order_total_amount: _discardSnapshot, ...sanitizedBookingDetails } = bookingDetails || {};
     const fulfillment = await fulfillConsultationPayment({
-      userId: attributedUserId,
-      bookingDetails: sanitizedBookingDetails,
+      userId: ownerUserId || null,
+      bookingDetails: authoritativeBookingDetails,
       orderId: cleanOrderId,
       paymentId: cleanPaymentId,
       amount: expectedTotalAmount,
@@ -1338,7 +1512,7 @@ router.post("/verify-consultation-payment", async (req, res) => {
       productId: product.id
     });
 
-    if (!fulfillment.success) {
+    if (!fulfillment.success || !fulfillment.fulfilled) {
       const isRetryable = Boolean(
         fulfillment.retryable ||
         fulfillment.code === "MIGRATION_PENDING" ||
@@ -1363,26 +1537,18 @@ router.post("/verify-consultation-payment", async (req, res) => {
       });
     }
 
-    // Synchronize consultation_order_drafts status after verified browser fulfillment
+    // 6. Conditional, concurrency-safe synchronization of consultation_order_drafts status
     const draftSyncClient = getSupabaseServerClient() || dbClient;
-    if (draftSyncClient) {
-      try {
-        const nowIso = new Date().toISOString();
-        await draftSyncClient
-          .from("consultation_order_drafts")
-          .update({
-            status: "fulfilled",
-            razorpay_payment_id: cleanPaymentId,
-            fulfilled_at: nowIso,
-            updated_at: nowIso
-          })
-          .eq("razorpay_order_id", cleanOrderId);
-      } catch (draftSyncErr) {
-        console.warn(
-          "[Consultation Verification] Non-fatal notice synchronizing consultation_order_drafts status:",
-          draftSyncErr?.message || draftSyncErr
-        );
-      }
+    const draftSyncResult = await syncConsultationDraftFulfilled(draftSyncClient, {
+      orderId: cleanOrderId,
+      paymentId: cleanPaymentId,
+      existingFulfilledAt: draftRecord.fulfilled_at || null
+    });
+    if (!draftSyncResult.synced) {
+      console.warn(
+        `[Consultation Verification] Non-fatal notice synchronizing consultation_order_drafts status for order ${cleanOrderId} (code=${draftSyncResult.code}):`,
+        draftSyncResult.error || "draft row not updated"
+      );
     }
 
     const invoiceToken = tryGenerateSignedInvoiceToken(cleanPaymentId);
@@ -1393,9 +1559,11 @@ router.post("/verify-consultation-payment", async (req, res) => {
       verified: true,
       fulfilled: true,
       already_fulfilled: Boolean(fulfillment.already_fulfilled),
+      draftSynced: Boolean(draftSyncResult.synced),
+      emailDelivered: Boolean(fulfillment.emailDelivered),
       booking: fulfillment.booking,
       payment: fulfillment.payment,
-      orderId: razorpay_order_id.trim(),
+      orderId: cleanOrderId,
       paymentId: cleanPaymentId,
       ...(invoiceToken ? { invoiceToken, invoiceDownloadUrl } : {})
     });
@@ -1419,10 +1587,14 @@ router.post("/verify-consultation-payment", async (req, res) => {
 router.post("/create-resource-order", async (req, res) => {
   try {
     const authHeader = req.headers.authorization;
-    let authenticatedUser = null;
-    if (authHeader) {
-      const { user } = await verifySupabaseToken(authHeader);
-      authenticatedUser = user;
+    const { user: authenticatedUser, authError: optionalAuthError } =
+      await resolveOptionalAuthHeader(authHeader);
+    if (optionalAuthError) {
+      return res.status(401).json({
+        success: false,
+        code: "INVALID_OR_EXPIRED_AUTH",
+        error: "Invalid or expired authentication session. Please sign in again."
+      });
     }
 
     const { resourceId, customerDetails } = req.body || {};
@@ -1610,10 +1782,16 @@ router.post("/create-resource-order", async (req, res) => {
 router.post("/verify-resource-payment", async (req, res) => {
   try {
     const authHeader = req.headers.authorization;
-    let authenticatedUser = null;
-    if (authHeader) {
-      const { user } = await verifySupabaseToken(authHeader);
-      authenticatedUser = user;
+    const { user: authenticatedUser, authError: optionalAuthError } =
+      await resolveOptionalAuthHeader(authHeader);
+    if (optionalAuthError) {
+      return res.status(401).json({
+        success: false,
+        verified: false,
+        fulfilled: false,
+        code: "INVALID_OR_EXPIRED_AUTH",
+        error: "Invalid or expired authentication session. Please sign in again."
+      });
     }
 
     const {
@@ -2028,10 +2206,16 @@ router.post("/verify-resource-payment", async (req, res) => {
 router.post("/recover-lead", async (req, res) => {
   try {
     const authHeader = req.headers.authorization;
-    let authenticatedUser = null;
-    if (authHeader) {
-      const { user } = await verifySupabaseToken(authHeader);
-      authenticatedUser = user;
+    const { user: authenticatedUser, authError: optionalAuthError } =
+      await resolveOptionalAuthHeader(authHeader);
+    if (optionalAuthError) {
+      return res.status(401).json({
+        success: false,
+        payment_verified: false,
+        lead_status: "failed",
+        code: "INVALID_OR_EXPIRED_AUTH",
+        error: "Invalid or expired authentication session. Please sign in again."
+      });
     }
 
     const {
@@ -2640,10 +2824,15 @@ function resolveGatewayMatchedResourceId(orderResourceId, resourceRecord, expect
 router.get("/verify-purchase-status", async (req, res) => {
   try {
     const authHeader = req.headers.authorization;
-    let authenticatedUser = null;
-    if (authHeader) {
-      const { user } = await verifySupabaseToken(authHeader);
-      authenticatedUser = user;
+    const { user: authenticatedUser, authError: optionalAuthError } =
+      await resolveOptionalAuthHeader(authHeader);
+    if (optionalAuthError) {
+      return res.status(401).json({
+        success: false,
+        verified: false,
+        code: "INVALID_OR_EXPIRED_AUTH",
+        error: "Invalid or expired authentication session. Please sign in again."
+      });
     }
 
     const { resourceId, orderId, paymentId } = req.query || {};
@@ -3028,10 +3217,14 @@ router.get("/verify-purchase-status", async (req, res) => {
 router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) => {
   try {
     const authHeader = req.headers.authorization;
-    let authenticatedUser = null;
-    if (authHeader) {
-      const { user } = await verifySupabaseToken(authHeader);
-      authenticatedUser = user;
+    const { user: authenticatedUser, authError: optionalAuthError } =
+      await resolveOptionalAuthHeader(authHeader);
+    if (optionalAuthError) {
+      return res.status(401).json({
+        success: false,
+        code: "INVALID_OR_EXPIRED_AUTH",
+        error: "Invalid or expired authentication session. Please sign in again."
+      });
     }
 
     const { resourceId, orderId, paymentId } = req.body || {};
@@ -3405,10 +3598,15 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
 async function handleBundleFilesRequest(req, res) {
   try {
     const authHeader = req.headers.authorization;
-    let authenticatedUser = null;
-    if (authHeader) {
-      const { user } = await verifySupabaseToken(authHeader);
-      authenticatedUser = user;
+    const { user: authenticatedUser, authError: optionalAuthError } =
+      await resolveOptionalAuthHeader(authHeader);
+    if (optionalAuthError) {
+      return res.status(401).json({
+        success: false,
+        authorized: false,
+        code: "INVALID_OR_EXPIRED_AUTH",
+        error: "Invalid or expired authentication session. Please sign in again."
+      });
     }
 
     const { bundleId, orderId, paymentId } = req.method === "POST" ? (req.body || {}) : (req.query || {});
@@ -3890,12 +4088,16 @@ router.post("/admin/update-consultation-pricing", async (req, res) => {
     }
 
     const { basePrice, gstRate, durationMinutes } = req.body || {};
-    const parsedBase = Number(basePrice);
-    const parsedGst = Number(gstRate);
+    const basePaise = toPaiseStrict(basePrice);
+    const parsedGst = parseGstRateStrict(gstRate, null);
     const parsedDuration = Number(durationMinutes);
 
-    if (isNaN(parsedBase) || parsedBase < 0 || isNaN(parsedGst) || parsedGst < 0) {
-      return res.status(400).json({ success: false, error: "Valid basePrice and gstRate are required." });
+    if (!basePaise || parsedGst === null) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_PRICING_INPUT",
+        error: "Valid positive basePrice and gstRate between 0 and 1 (inclusive) are required."
+      });
     }
 
     const supabaseServer = getSupabaseServerClient() || getSupabaseDbClient(authHeader);
@@ -3905,9 +4107,9 @@ router.post("/admin/update-consultation-pricing", async (req, res) => {
 
     const targetId = "31bbb9bf-ce10-4da4-a517-dfc673f9b875";
     const updatePayload = {
-      base_price: parsedBase,
+      base_price: basePaise / 100,
       gst_rate: parsedGst,
-      duration_minutes: !isNaN(parsedDuration) && parsedDuration > 0 ? parsedDuration : 30,
+      duration_minutes: Number.isFinite(parsedDuration) && parsedDuration > 0 ? Math.round(parsedDuration) : 30,
       updated_at: new Date().toISOString()
     };
 
@@ -3921,6 +4123,14 @@ router.post("/admin/update-consultation-pricing", async (req, res) => {
     if (error) {
       console.error("[Admin Consultation Pricing] Update error:", error);
       return res.status(500).json({ success: false, error: "Failed to update consultation product." });
+    }
+
+    if (!data) {
+      return res.status(404).json({
+        success: false,
+        code: "CONSULTATION_PRODUCT_NOT_FOUND",
+        error: "Consultation product record was not found; no pricing rows were updated."
+      });
     }
 
     return res.json({ success: true, product: data });

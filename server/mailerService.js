@@ -166,15 +166,23 @@ async function recordEmailLog({
       updated_at: new Date().toISOString()
     };
 
-    // Upsert on unique payment_id + template_type conflict
-    await supabase.from("email_logs").upsert(logPayload, {
+    // Upsert on unique payment_id + template_type conflict and verify DB result
+    const { error: upsertErr } = await supabase.from("email_logs").upsert(logPayload, {
       onConflict: "payment_id,template_type"
     });
+    if (upsertErr) {
+      if (upsertErr.code !== "PGRST205") {
+        console.warn("[Mailer Service] Notice persisting email log:", upsertErr.message || upsertErr);
+      }
+      return { recorded: false, error: upsertErr.message || String(upsertErr) };
+    }
+    return { recorded: true };
   } catch (err) {
-    // Do not crash application if migration is pending
+    // Do not crash application if migration is pending or logging transport fails
     if (err?.code !== "PGRST205") {
       console.warn("[Mailer Service] Notice persisting email log:", err?.message || err);
     }
+    return { recorded: false, error: err?.message || String(err) };
   }
 }
 
@@ -232,6 +240,7 @@ export function classifyEmailDeliveryFailure(err) {
 /**
  * Persists a durable email recovery alert in public.email_logs when an email cannot be
  * dispatched after payment fulfillment (e.g., unresolvable recipient address or permanent rejection).
+ * Never throws so an already-fulfilled payment is never reported as failed due to a logging error.
  */
 export async function recordEmailFailureRecoveryAlert({
   paymentId,
@@ -247,21 +256,30 @@ export async function recordEmailFailureRecoveryAlert({
   console.error(
     `[Mailer Service] ALERT (${failureClass}): Durable email recovery logged for payment=${paymentId}, template=${templateType}, code=${errorCode}: ${errorMessage}`
   );
-  await recordEmailLog({
-    paymentId,
-    orderId,
-    recipientEmail: recipientEmail || "unknown",
-    templateType,
-    status: "failed",
-    errorMessage,
-    metadata: {
-      ...metadata,
-      retryable: Boolean(retryable),
-      failureClass,
-      requiresManualRecovery: !retryable,
-      errorCode
-    }
-  });
+  try {
+    const res = await recordEmailLog({
+      paymentId,
+      orderId,
+      recipientEmail: recipientEmail || "unknown",
+      templateType,
+      status: "failed",
+      errorMessage,
+      metadata: {
+        ...metadata,
+        retryable: Boolean(retryable),
+        failureClass,
+        requiresManualRecovery: !retryable,
+        errorCode
+      }
+    });
+    return {
+      recorded: Boolean(res?.recorded),
+      ...(res?.error ? { error: res.error } : {})
+    };
+  } catch (err) {
+    console.warn("[Mailer Service] Non-fatal error recording email recovery alert:", err?.message || err);
+    return { recorded: false, error: err?.message || String(err) };
+  }
 }
 
 /**
@@ -293,7 +311,7 @@ export async function sendCourseAccessEmail({
 
   if (!recipient || !recipient.includes("@")) {
     console.warn(`[Mailer Service] Skipped course email: Invalid recipient address "${recipient}".`);
-    await recordEmailLog({
+    const logRes = await recordEmailLog({
       paymentId,
       orderId,
       recipientEmail: recipient || "unknown",
@@ -313,7 +331,7 @@ export async function sendCourseAccessEmail({
       success: false,
       retryable: false,
       permanentFailure: true,
-      recoveryRecorded: true,
+      recoveryRecorded: Boolean(logRes?.recorded),
       code: "INVALID_RECIPIENT_EMAIL",
       error: "Invalid recipient email address."
     };
@@ -476,7 +494,7 @@ export async function sendCourseAccessEmail({
     if (error) {
       const classified = classifyEmailDeliveryFailure(error);
       console.error("[Mailer Service] Resend API rejected course email:", error);
-      await recordEmailLog({
+      const logRes = await recordEmailLog({
         paymentId,
         orderId,
         recipientEmail: recipient,
@@ -496,7 +514,7 @@ export async function sendCourseAccessEmail({
         success: false,
         retryable: classified.retryable,
         permanentFailure: !classified.retryable,
-        recoveryRecorded: true,
+        recoveryRecorded: Boolean(logRes?.recorded),
         code: classified.errorCode,
         error: error.message
       };
@@ -517,7 +535,7 @@ export async function sendCourseAccessEmail({
   } catch (err) {
     const classified = classifyEmailDeliveryFailure(err);
     console.error("[Mailer Service] Unexpected exception sending course email:", err);
-    await recordEmailLog({
+    const logRes = await recordEmailLog({
       paymentId,
       orderId,
       recipientEmail: recipient,
@@ -536,7 +554,7 @@ export async function sendCourseAccessEmail({
       success: false,
       retryable: classified.retryable,
       permanentFailure: !classified.retryable,
-      recoveryRecorded: true,
+      recoveryRecorded: Boolean(logRes?.recorded),
       code: classified.errorCode,
       error: err?.message
     };
@@ -714,7 +732,7 @@ export async function sendConsultationConfirmationEmail({
 
   if (!recipient || !recipient.includes("@")) {
     console.warn(`[Mailer Service] Skipped consultation email: Invalid recipient address "${recipient}".`);
-    await recordEmailLog({
+    const logRes = await recordEmailLog({
       paymentId,
       orderId,
       recipientEmail: recipient || "unknown",
@@ -734,7 +752,7 @@ export async function sendConsultationConfirmationEmail({
       success: false,
       retryable: false,
       permanentFailure: true,
-      recoveryRecorded: true,
+      recoveryRecorded: Boolean(logRes?.recorded),
       code: "INVALID_RECIPIENT_EMAIL",
       error: "Invalid recipient email address."
     };
@@ -846,7 +864,7 @@ export async function sendConsultationConfirmationEmail({
     if (error) {
       const classified = classifyEmailDeliveryFailure(error);
       console.error("[Mailer Service] Resend API rejected consultation confirmation:", error);
-      await recordEmailLog({
+      const logRes = await recordEmailLog({
         paymentId,
         orderId,
         recipientEmail: recipient,
@@ -866,7 +884,7 @@ export async function sendConsultationConfirmationEmail({
         success: false,
         retryable: classified.retryable,
         permanentFailure: !classified.retryable,
-        recoveryRecorded: true,
+        recoveryRecorded: Boolean(logRes?.recorded),
         code: classified.errorCode,
         error: error.message
       };
@@ -887,7 +905,7 @@ export async function sendConsultationConfirmationEmail({
   } catch (err) {
     const classified = classifyEmailDeliveryFailure(err);
     console.error("[Mailer Service] Unexpected exception sending consultation confirmation:", err);
-    await recordEmailLog({
+    const logRes = await recordEmailLog({
       paymentId,
       orderId,
       recipientEmail: recipient,
@@ -906,7 +924,7 @@ export async function sendConsultationConfirmationEmail({
       success: false,
       retryable: classified.retryable,
       permanentFailure: !classified.retryable,
-      recoveryRecorded: true,
+      recoveryRecorded: Boolean(logRes?.recorded),
       code: classified.errorCode,
       error: err?.message
     };
@@ -1093,7 +1111,7 @@ export async function sendResourceDeliveryEmail({
 
   if (!recipient || !recipient.includes("@")) {
     console.warn(`[Mailer Service] Skipped resource email: Invalid recipient address "${recipient}".`);
-    await recordEmailLog({
+    const logRes = await recordEmailLog({
       paymentId,
       orderId,
       recipientEmail: recipient || "unknown",
@@ -1113,7 +1131,7 @@ export async function sendResourceDeliveryEmail({
       success: false,
       retryable: false,
       permanentFailure: true,
-      recoveryRecorded: true,
+      recoveryRecorded: Boolean(logRes?.recorded),
       code: "INVALID_RECIPIENT_EMAIL",
       error: "Invalid recipient email address."
     };
@@ -1183,7 +1201,7 @@ export async function sendResourceDeliveryEmail({
   if (shouldMintGuestToken && !generatedGuestToken) {
     const errMsg = "Guest resource access token could not be generated; refusing to send guest email without a signed download link.";
     console.error(`[Mailer Service] ${errMsg}`);
-    await recordEmailLog({
+    const logRes = await recordEmailLog({
       paymentId,
       orderId,
       recipientEmail: recipient,
@@ -1204,7 +1222,7 @@ export async function sendResourceDeliveryEmail({
       success: false,
       retryable: true,
       permanentFailure: false,
-      recoveryRecorded: true,
+      recoveryRecorded: Boolean(logRes?.recorded),
       code: "GUEST_TOKEN_MISSING",
       error: errMsg
     };
@@ -1226,7 +1244,7 @@ export async function sendResourceDeliveryEmail({
   if (shouldMintGuestToken && !emailHtml.includes("resourceAccessToken=")) {
     const errMsg = "Guest resource email HTML is missing signed download token parameter.";
     console.error(`[Mailer Service] ${errMsg}`);
-    await recordEmailLog({
+    const logRes = await recordEmailLog({
       paymentId,
       orderId,
       recipientEmail: recipient,
@@ -1247,7 +1265,7 @@ export async function sendResourceDeliveryEmail({
       success: false,
       retryable: true,
       permanentFailure: false,
-      recoveryRecorded: true,
+      recoveryRecorded: Boolean(logRes?.recorded),
       code: "GUEST_DOWNLOAD_LINK_MISSING",
       error: errMsg
     };
@@ -1297,7 +1315,7 @@ export async function sendResourceDeliveryEmail({
     if (error) {
       const classified = classifyEmailDeliveryFailure(error);
       console.error("[Mailer Service] Resend API rejected resource email:", error);
-      await recordEmailLog({
+      const logRes = await recordEmailLog({
         paymentId,
         orderId,
         recipientEmail: recipient,
@@ -1317,7 +1335,7 @@ export async function sendResourceDeliveryEmail({
         success: false,
         retryable: classified.retryable,
         permanentFailure: !classified.retryable,
-        recoveryRecorded: true,
+        recoveryRecorded: Boolean(logRes?.recorded),
         code: classified.errorCode,
         error: error.message
       };
@@ -1338,7 +1356,7 @@ export async function sendResourceDeliveryEmail({
   } catch (err) {
     const classified = classifyEmailDeliveryFailure(err);
     console.error("[Mailer Service] Unexpected exception sending resource email:", err);
-    await recordEmailLog({
+    const logRes = await recordEmailLog({
       paymentId,
       orderId,
       recipientEmail: recipient,
@@ -1357,7 +1375,7 @@ export async function sendResourceDeliveryEmail({
       success: false,
       retryable: classified.retryable,
       permanentFailure: !classified.retryable,
-      recoveryRecorded: true,
+      recoveryRecorded: Boolean(logRes?.recorded),
       code: classified.errorCode,
       error: err?.message
     };
