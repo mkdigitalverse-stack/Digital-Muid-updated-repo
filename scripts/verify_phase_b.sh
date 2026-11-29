@@ -76,41 +76,67 @@ test_cases = [
     ("(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, ' \\t\\n\\r\\x0c\\x0b'::text) <> ''::text)", True),
     # 3. Exact failing CI log predicate with E-string and redundant ::text casts on both string literals
     ("( credit_note_number IS NOT NULL ) AND ( BTRIM ( credit_note_number , E' \\t\\n\\r\\f\\v'::text ) <> ''::text )", True),
-    # 4. Correct predicate with lowercase 'and' and repeated spaces outside quotes
+    # 4. Positive test: E'...'::text cast removal alone
+    ("(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v'::text) <> '')", True),
+    # 5. Positive test: ''::text cast removal alone
+    ("(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v') <> ''::text)", True),
+    # 6. Positive test: whitespace around ::text (single space: '...' :: text)
+    ("(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v' :: text) <> '' :: text)", True),
+    # 7. Positive test: whitespace around ::text (multiple spaces: '...'  ::  text)
+    ("(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v'  ::  text) <> ''  ::  text)", True),
+    # 8. Positive test: uppercase ::TEXT
+    ("(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v'::TEXT) <> ''::TEXT)", True),
+    # 9. Positive test: lowercase e'...'::text
+    ("(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, e' \\t\\n\\r\\f\\v'::text) <> ''::text)", True),
+    # 10. Predicate with lowercase 'and' and repeated spaces outside quotes
     ("  (credit_note_number   is   not   null)   and   (btrim(credit_note_number, E' \\t\\n\\r\\f\\v') <> '')  ", True),
-    # 5. Equivalent redundant parentheses (double outer parens)
+    # 11. Equivalent redundant parentheses (double outer parens)
     ("(((credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v') <> '')))", True),
-    # 6. != versus <> representation
+    # 12. != versus <> representation
     ("(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v') != '')", True),
-    # 7. Quoted-string preservation (interior whitespace in string preserved exact)
+    # 13. Quoted-string preservation (interior whitespace in string preserved exact)
     ("(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v') <> '')", True),
-    # 8. Negative test: identifier casts with ::text remain preserved and distinguishable
+    # 14. Negative test: unquoted identifier cast with ::text preserved and distinguishable
     ("(credit_note_number::text IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v') <> '')", False),
-    # 9. Negative test: different string literal contents remain different
+    # 15. Negative test: quoted identifier cast with ::text preserved and distinguishable
+    ("(\"credit_note_number\"::text IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v') <> '')", False),
+    # 16. Negative test: function return cast btrim(...)::text preserved and distinguishable
+    ("(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v')::text <> '')", False),
+    # 17. Negative test: arbitrary string literal cast outside Phase B positions preserved
+    ("(credit_note_number IS NOT NULL) AND (credit_note_number = 'arbitrary'::text)", False),
+    # 18. Negative test: empty string literal cast on other column preserved
+    ("(other_col IS NOT NULL) AND (other_col <> ''::text)", False),
+    # 19. Negative test: btrim on other column with ::text casts preserved
+    ("(other_col IS NOT NULL) AND (btrim(other_col, ' \\t\\n\\r\\x0c\\x0b'::text) <> ''::text)", False),
+    # 20. Negative test: different whitespace literal E' \\t'
     ("(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t') <> '')", False),
-    # 10. Test for parentheses inside string literal (negative test against canonical target)
+    # 21. Negative test: different string literal content 'other_string'
+    ("(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, 'other_string') <> '')", False),
+    # 22. Negative test: comparison to nonempty string 'nonempty'
+    ("(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v') <> 'nonempty')", False),
+    # 23. Negative test: parentheses inside string literal
     ("(credit_note_number = '(parentheses inside string)') AND (credit_note_number IS NOT NULL)", False),
-    # 11. Test for doubled quotes (negative test against canonical target)
+    # 24. Negative test: doubled quotes in string literal
     ("(credit_note_number = 'O''Reilly') AND (credit_note_number IS NOT NULL)", False),
-    # 12. Test for E-string escaped quotes (negative test against canonical target)
+    # 25. Negative test: E-string escaped quotes in string literal
     ("(credit_note_number = E'foo\\'bar') AND (credit_note_number IS NOT NULL)", False),
-    # 13. Incorrect: added OR condition
+    # 26. Negative test: added OR condition
     ("(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v') <> '') OR 1=1", False),
 ]
 
 canonical_target = quote_aware_normalize("(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v') <> '')")
 failed = False
 
-for pred, should_pass in test_cases:
+for idx, (pred, should_pass) in enumerate(test_cases, 1):
     norm = quote_aware_normalize(pred)
     passed = (norm == canonical_target)
     if passed != should_pass:
-        print(f"LOCAL UNIT TEST FAILURE: Predicate '{pred}' resulted in pass={passed}, expected={should_pass}")
+        print(f"LOCAL UNIT TEST FAILURE #{idx}: Predicate '{pred}' resulted in pass={passed}, expected={should_pass}")
         print(f"  Normalized: '{norm}'")
         print(f"  Expected:   '{canonical_target}'")
         failed = True
     else:
-        print(f"LOCAL UNIT TEST PASS: '{pred}' -> expected {should_pass}, got {passed}")
+        print(f"LOCAL UNIT TEST PASS #{idx}: expected {should_pass}, got {passed}")
 
 # Dedicated outer-parentheses stripping checks
 paren_checks = [
@@ -118,19 +144,19 @@ paren_checks = [
     ("(((a) AND (b)))", "( a ) AND ( b )"),
     ("((a) AND (b))", "( a ) AND ( b )"),
 ]
-for raw_p, exp_p in paren_checks:
+for idx, (raw_p, exp_p) in enumerate(paren_checks, 1):
     norm_p = quote_aware_normalize(raw_p)
     if norm_p != exp_p:
-        print(f"PARENTHESIS TEST FAILURE for '{raw_p}': got '{norm_p}', expected '{exp_p}'")
+        print(f"PARENTHESIS TEST FAILURE #{idx} for '{raw_p}': got '{norm_p}', expected '{exp_p}'")
         failed = True
     else:
-        print(f"LOCAL UNIT TEST PASS (Paren): '{raw_p}' -> '{norm_p}'")
+        print(f"LOCAL UNIT TEST PASS (Paren #{idx}): '{raw_p}' -> '{norm_p}'")
 
 if failed:
     print("ERROR: Local predicate canonicalizer unit test matrix failed!")
     sys.exit(1)
 
-print("=== LOCAL PREDICATE CANONICALIZER UNIT TESTS PASSED SUCCESSFULLY ===")
+print(f"=== LOCAL PREDICATE CANONICALIZER UNIT TESTS PASSED SUCCESSFULLY ({len(test_cases)} predicate + {len(paren_checks)} paren = {len(test_cases) + len(paren_checks)} total) ===")
 EOF
 
 if [ ! -f "tests/canonicalizer_final_regression.py" ]; then

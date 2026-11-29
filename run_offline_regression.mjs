@@ -82,22 +82,23 @@ async function runRegressionSuite() {
     const result = verifyGuestResourceToken(token, {
       paymentId: testPaymentId,
       orderId: testOrderId,
-      resourceId: testResourceId
+      allowedResourceIds: [testResourceId]
     });
     assert.strictEqual(result.valid, true);
   });
 
   test("Token: Expired token rejection", () => {
+    const pastNowMs = Date.now() - 31 * 24 * 60 * 60 * 1000; // 31 days ago (TTL is 30 days)
     const token = generateGuestResourceToken({
       paymentId: testPaymentId,
       orderId: testOrderId,
       resourceId: testResourceId,
-      expiresInMs: -1000 // already expired
+      nowMs: pastNowMs
     });
     const result = verifyGuestResourceToken(token, {
       paymentId: testPaymentId,
       orderId: testOrderId,
-      resourceId: testResourceId
+      allowedResourceIds: [testResourceId]
     });
     assert.strictEqual(result.valid, false);
     assert.strictEqual(result.code, "EXPIRED_GUEST_TOKEN");
@@ -114,10 +115,10 @@ async function runRegressionSuite() {
     const result = verifyGuestResourceToken(tamperedToken, {
       paymentId: testPaymentId,
       orderId: testOrderId,
-      resourceId: testResourceId
+      allowedResourceIds: [testResourceId]
     });
     assert.strictEqual(result.valid, false);
-    assert.strictEqual(result.code, "INVALID_GUEST_TOKEN_SIGNATURE");
+    assert.strictEqual(result.code, "INVALID_GUEST_TOKEN");
   });
 
   test("Token: Wrong resource ID rejection", () => {
@@ -129,30 +130,30 @@ async function runRegressionSuite() {
     const result = verifyGuestResourceToken(token, {
       paymentId: testPaymentId,
       orderId: testOrderId,
-      resourceId: "res_wrong_resource_999"
+      allowedResourceIds: ["res_wrong_resource_999"]
     });
     assert.strictEqual(result.valid, false);
-    assert.strictEqual(result.code, "GUEST_TOKEN_RESOURCE_MISMATCH");
+    assert.strictEqual(result.code, "RESOURCE_MISMATCH");
   });
 
   test("Token: Missing token rejection", () => {
     const result = verifyGuestResourceToken(null, {
       paymentId: testPaymentId,
       orderId: testOrderId,
-      resourceId: testResourceId
+      allowedResourceIds: [testResourceId]
     });
     assert.strictEqual(result.valid, false);
-    assert.strictEqual(result.code, "MISSING_GUEST_TOKEN");
+    assert.strictEqual(result.code, "INVALID_GUEST_TOKEN");
   });
 
   test("Token: Malformed token rejection", () => {
     const result = verifyGuestResourceToken("malformed.token.format.extra", {
       paymentId: testPaymentId,
       orderId: testOrderId,
-      resourceId: testResourceId
+      allowedResourceIds: [testResourceId]
     });
     assert.strictEqual(result.valid, false);
-    assert.strictEqual(result.code, "MALFORMED_GUEST_TOKEN");
+    assert.strictEqual(result.code, "INVALID_GUEST_TOKEN");
   });
 
   console.log(`\n=== REGRESSION SUITE COMPLETE: ${passed}/${total} TESTS PASSED ===`);

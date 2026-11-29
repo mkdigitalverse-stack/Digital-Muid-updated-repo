@@ -31,18 +31,12 @@ def quote_aware_normalize(expr, diag=False):
     if diag:
         print(f"canonicalizer input repr: {repr(expr)}", file=sys.stderr)
 
-    # 1. Preprocessing: Remove redundant ::text cast immediately following string literals
-    # Odd tokens (1, 3, 5, ...) are literals/quoted-idents.
-    # Even tokens (0, 2, 4, ...) are SQL code fragments.
-    for i in range(2, len(tokens), 2):
-        prev_token = tokens[i-1]
-        # Only remove ::text if preceding token is a SQL string literal ('...' or E'...' or e'...'),
-        # preserving casts on identifiers such as credit_note_number::text and "credit_note_number"::text.
-        if prev_token.startswith(("'", "E'", "e'")):
-            tokens[i] = re.sub(r"^(\s*::\s*text\b)+", "", tokens[i], flags=re.IGNORECASE)
-
-    # 2. Normalize Phase B btrim whitespace argument with strict context checking
-    # Matches only btrim(<indexed_column>, <whitespace_literal>) followed by closing parenthesis
+    # 1. Normalize Phase B btrim call and restrict redundant ::text removal
+    # strictly to the specific SQL string-literal positions of the canonical Phase B partial predicate:
+    #   (a) The whitespace literal argument of btrim(<indexed_column>, <ws_literal>::text)
+    #   (b) The empty string literal in btrim(<indexed_column>, ...) <> ''::text (or != ''::text)
+    # All arbitrary string literal casts (e.g. col = 'arbitrary'::text), identifier casts,
+    # quoted-identifier casts, and function-return casts remain completely preserved.
     for i in range(0, len(tokens) - 2, 2):
         code_frag = tokens[i]
         col_name = None
@@ -56,19 +50,32 @@ def quote_aware_normalize(expr, diag=False):
                     col_name = prev_ident[1:-1].lower()
 
         if col_name and col_name in PHASE_B_INDEXED_COLUMNS:
-            next_code = tokens[i+2]
-            # Must be immediately followed by the closing parenthesis of that btrim call
-            if re.match(r'^\s*\)', next_code):
-                arg_token = tokens[i+1]
-                if arg_token.startswith(("E'", "e'")) and arg_token.endswith("'"):
-                    inner = arg_token[2:-1]
-                elif arg_token.startswith("'") and arg_token.endswith("'"):
-                    inner = arg_token[1:-1]
-                else:
-                    inner = None
+            ws_token_idx = i + 1
+            ws_token = tokens[ws_token_idx]
+            if ws_token.startswith(("E'", "e'")) and ws_token.endswith("'"):
+                inner = ws_token[2:-1]
+            elif ws_token.startswith("'") and ws_token.endswith("'"):
+                inner = ws_token[1:-1]
+            else:
+                inner = None
 
-                if inner is not None and _is_phase_b_ws(inner):
-                    tokens[i+1] = r"E' \t\n\r\f\v'"
+            if inner is not None and _is_phase_b_ws(inner):
+                post_ws_code = tokens[ws_token_idx + 1]
+                # Check if followed by closing paren of btrim, optionally with ::text before ')'
+                if re.match(r'^(\s*::\s*text\b)*\s*\)', post_ws_code, re.IGNORECASE):
+                    # Position A: Remove redundant ::text immediately following the Phase B whitespace literal
+                    tokens[ws_token_idx + 1] = re.sub(r'^(\s*::\s*text\b)+', '', tokens[ws_token_idx + 1], flags=re.IGNORECASE)
+                    tokens[ws_token_idx] = r"E' \t\n\r\f\v'"
+
+                    # Position B: Check if followed by inequality comparison (<> or !=) to an empty string literal
+                    post_btrim_code = tokens[ws_token_idx + 1]
+                    if re.search(r'^\s*\)+\s*(<>|!=)\s*$', post_btrim_code):
+                        if ws_token_idx + 2 < len(tokens):
+                            empty_token = tokens[ws_token_idx + 2]
+                            if empty_token in ("''", "E''", "e''"):
+                                tokens[ws_token_idx + 2] = "''"
+                                if ws_token_idx + 3 < len(tokens):
+                                    tokens[ws_token_idx + 3] = re.sub(r'^(\s*::\s*text\b)+', '', tokens[ws_token_idx + 3], flags=re.IGNORECASE)
 
     # 3. Canonicalize SQL code tokens (outside literals)
     canonical_tokens = []

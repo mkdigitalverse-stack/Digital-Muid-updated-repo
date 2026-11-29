@@ -62,7 +62,45 @@ assert norm_actual_std_escaped == norm_expected_ci, "Standard quotes with escape
 print("PASS 2: Raw control characters and escaped representations all normalize identically.")
 
 # -------------------------------------------------------------------------
-# Test 4: Meaningful identifier casts preserved
+# Test 3: Cast-removing cases (string literals) with whitespace and case variations
+# -------------------------------------------------------------------------
+# Positive: E'...'::text alone
+pred_e_cast_only = "(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v'::text) <> '')"
+assert quote_aware_normalize(pred_e_cast_only) == norm_expected_ci, "E'...'::text alone must normalize to canonical"
+
+# Positive: ''::text alone
+pred_empty_cast_only = "(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v') <> ''::text)"
+assert quote_aware_normalize(pred_empty_cast_only) == norm_expected_ci, "''::text alone must normalize to canonical"
+
+# Positive: whitespace around ::text ('...' :: text, '...'  ::  text, etc.)
+pred_ws_cast_1 = "(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v' :: text) <> '' :: text)"
+assert quote_aware_normalize(pred_ws_cast_1) == norm_expected_ci, "Whitespace around ::text must normalize to canonical"
+
+pred_ws_cast_2 = "(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v'  ::  text) <> ''  ::  text)"
+assert quote_aware_normalize(pred_ws_cast_2) == norm_expected_ci, "Multiple spaces around ::text must normalize to canonical"
+
+pred_ws_cast_3 = "(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v':: text) <> '':: text)"
+assert quote_aware_normalize(pred_ws_cast_3) == norm_expected_ci, "Trailing space after :: must normalize to canonical"
+
+pred_ws_cast_4 = "(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v' ::text) <> '' ::text)"
+assert quote_aware_normalize(pred_ws_cast_4) == norm_expected_ci, "Leading space before :: must normalize to canonical"
+
+# Positive: case insensitivity (::TEXT, ::Text)
+pred_case_cast = "(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v'::TEXT) <> ''::TEXT)"
+assert quote_aware_normalize(pred_case_cast) == norm_expected_ci, "Uppercase ::TEXT must normalize to canonical"
+
+# Positive: lowercase e'...' prefix
+pred_lower_e = "(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, e' \\t\\n\\r\\f\\v'::text) <> ''::text)"
+assert quote_aware_normalize(pred_lower_e) == norm_expected_ci, "Lowercase e'...'::text must normalize to canonical"
+
+# Positive: standard quoted string with ::text
+pred_std_str_cast = "(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, ' \\t\\n\\r\\x0c\\x0b'::text) <> ''::text)"
+assert quote_aware_normalize(pred_std_str_cast) == norm_expected_ci, "Standard string with ::text must normalize to canonical"
+
+print("PASS 3: Positive cast-removing cases (E'...'::text, ''::text, whitespace variations, case variations) all pass.")
+
+# -------------------------------------------------------------------------
+# Test 4: Meaningful identifier and expression casts preserved (Negative tests)
 # -------------------------------------------------------------------------
 id_cast_expr = "(credit_note_number::text IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v') <> '')"
 norm_id_cast = quote_aware_normalize(id_cast_expr)
@@ -78,7 +116,23 @@ fn_cast_expr = "(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, 
 norm_fn_cast = quote_aware_normalize(fn_cast_expr)
 assert "::TEXT" in norm_fn_cast.upper(), f"Function cast btrim(...)::text must remain preserved! Got: {repr(norm_fn_cast)}"
 assert norm_fn_cast != norm_expected_ci, "Function cast must not be stripped to equal uncast canonical!"
-print("PASS 3: Meaningful identifier and expression casts (unquoted, quoted, and function return) remain preserved.")
+
+# Arbitrary string literal cast outside Phase B partial predicate positions must NOT be stripped
+arb_literal_cast = "(col = 'arbitrary'::text) AND (credit_note_number IS NOT NULL)"
+norm_arb_literal = quote_aware_normalize(arb_literal_cast)
+assert "::TEXT" in norm_arb_literal.upper(), f"Arbitrary string literal cast 'arbitrary'::text must remain preserved! Got: {repr(norm_arb_literal)}"
+
+# Empty string literal cast on other column must NOT be stripped
+other_empty_cast = "(other_col <> ''::text)"
+norm_other_empty = quote_aware_normalize(other_empty_cast)
+assert "::TEXT" in norm_other_empty.upper(), f"Empty string cast on other column must remain preserved! Got: {repr(norm_other_empty)}"
+
+# String literal casts in btrim on other column must NOT be stripped
+other_btrim_cast = "(btrim(other_col, ' \\t\\n\\r\\x0c\\x0b'::text) <> ''::text)"
+norm_other_btrim = quote_aware_normalize(other_btrim_cast)
+assert "::TEXT" in norm_other_btrim.upper(), f"Casts on other column btrim must remain preserved! Got: {repr(norm_other_btrim)}"
+
+print("PASS 4: Meaningful identifier, quoted-identifier, function-return, and arbitrary string literal casts remain preserved.")
 
 # -------------------------------------------------------------------------
 # Test 5: String literals outside intended btrim context are not rewritten
@@ -94,7 +148,7 @@ assert "E'" not in norm_other, f"Whitespace literal inside btrim(other_col, ...)
 extra_arg_expr = "(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, ' \t\n\r\x0c\x0b', 123) <> '')"
 norm_extra = quote_aware_normalize(extra_arg_expr)
 assert "E'" not in norm_extra, f"Whitespace literal inside btrim with extra arguments must not be normalized! Got: {repr(norm_extra)}"
-print("PASS 4: String literals outside btrim, in other columns, or with extra arguments are preserved untouched.")
+print("PASS 5: String literals outside btrim, in other columns, or with extra arguments are preserved untouched.")
 
 # -------------------------------------------------------------------------
 # Test 6: Incorrect predicates rejected
@@ -110,7 +164,7 @@ assert quote_aware_normalize(diff_val_expr) != norm_expected_ci, "Comparison to 
 
 added_or_expr = "(credit_note_number IS NOT NULL) AND (btrim(credit_note_number, E' \\t\\n\\r\\f\\v') <> '') OR 1=1"
 assert quote_aware_normalize(added_or_expr) != norm_expected_ci, "Predicate with appended OR 1=1 must not equal canonical predicate!"
-print("PASS 5: Genuinely different predicates correctly fail comparison.")
+print("PASS 6: Genuinely different predicates correctly fail comparison.")
 
 # -------------------------------------------------------------------------
 # Test 7: Outer-parentheses stripping correctness
@@ -151,7 +205,7 @@ assert norm_parens_in_lit == "( credit_note_number = ')' ) AND ( credit_note_num
 case_wrapped_lit_parens = "(((credit_note_number = ')') AND (credit_note_number = '(')))"
 norm_wrapped_lit_parens = quote_aware_normalize(case_wrapped_lit_parens)
 assert norm_wrapped_lit_parens == "( credit_note_number = ')' ) AND ( credit_note_number = '(' )", f"Expected '( credit_note_number = \')\' ) AND ( credit_note_number = \'(\' )', got {repr(norm_wrapped_lit_parens)}"
-print("PASS 6: Outer-parentheses stripping correctly preserves '(a) AND (b)', '(a) OR (b)' and unwraps '(((a) AND (b)))', '(((a AND b)))'.")
+print("PASS 7: Outer-parentheses stripping correctly preserves '(a) AND (b)', '(a) OR (b)' and unwraps '(((a) AND (b)))', '(((a AND b)))'.")
 
 # -------------------------------------------------------------------------
 # Test 8: All Eight Actual Phase B Indexes Verification
@@ -251,6 +305,8 @@ for idx_name, tbl, col, is_unique, is_partial, pg_actual, pg_expected in eight_p
         assert n_act == "" and n_exp == ""
         print(f"PASS Index [{idx_name}]: Non-partial index has empty predicate as expected.")
 
+print("PASS 8: All eight Phase B indexes verified semantically and structurally.")
+
 # -------------------------------------------------------------------------
 # Test 9: Existing literal preservation & operator normalization cases
 # -------------------------------------------------------------------------
@@ -280,6 +336,6 @@ for expr, expected in op_tests:
     res = quote_aware_normalize(expr)
     assert res == expected, f"Operator test failed for {expr}: got {repr(res)}, expected {repr(expected)}"
 
-print("PASS 7: All general literal preservation and operator normalization cases pass.")
+print("PASS 9: All general literal preservation and operator normalization cases pass.")
 
 print("\n=== ALL CANONICALIZER REGRESSION TESTS PASSED SUCCESSFULLY ===")

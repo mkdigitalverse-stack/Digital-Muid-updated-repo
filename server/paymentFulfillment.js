@@ -1,4 +1,205 @@
 import { getSupabaseServerClient, isValidUUID } from "./supabaseServer.js";
+import {
+  sendCourseAccessEmail,
+  sendConsultationConfirmationEmail,
+  sendResourceDeliveryEmail,
+  hasAlreadySent,
+  classifyEmailDeliveryFailure,
+  recordEmailFailureRecoveryAlert
+} from "./mailerService.js";
+import { assertSideEffectAllowed } from "./developmentSafetyGate.js";
+import {
+  tryGenerateGuestResourceToken
+} from "./resourceToken.js";
+import { getRazorpayClient } from "./razorpay.js";
+
+/**
+ * Strictly converts a rupee amount into integer paise.
+ * Rejects null/undefined/boolean/empty strings, non-finite values, zero/negative values,
+ * sub-paise precision (> 2 decimal places), and unsafe integer overflow.
+ *
+ * @param {number|string|null|undefined} amount
+ * @returns {number|null}
+ */
+export function toPaiseStrict(amount) {
+  if (amount === null || amount === undefined || typeof amount === "boolean" || String(amount).trim() === "") {
+    return null;
+  }
+  const num = Number(amount);
+  if (!Number.isFinite(num) || num <= 0) {
+    return null;
+  }
+  const scaled = num * 100;
+  const rounded = Math.round(scaled);
+  if (!Number.isSafeInteger(rounded) || rounded <= 0 || Math.abs(scaled - rounded) > 1e-6) {
+    return null;
+  }
+  return rounded;
+}
+
+/**
+ * Strictly classifies PostgreSQL / PostgREST RPC failures without conflating
+ * missing-function migrations with overload ambiguity, transient unavailability,
+ * or constraint violations.
+ */
+export function classifyRpcExecutionFailure(err, expectedRpcName, migrationHint, wasThrown = false) {
+  const code = String(err?.code || "").trim();
+  const msg = String(err?.message || err?.error?.description || "").trim();
+  const status = Number(err?.status || err?.statusCode || 0);
+
+  if (msg.startsWith(`Unknown RPC: ${expectedRpcName}`)) {
+    return {
+      success: false,
+      fulfilled: false,
+      retryable: true,
+      code: "MIGRATION_PENDING",
+      error: `Fulfillment RPC '${expectedRpcName}' does not exist in database. Migration ${migrationHint} must be applied.`
+    };
+  }
+
+  if (code === "42883") {
+    return {
+      success: false,
+      fulfilled: false,
+      retryable: true,
+      code: "MIGRATION_PENDING",
+      error: `Fulfillment RPC '${expectedRpcName}' is missing (SQLSTATE 42883). Migration ${migrationHint} must be applied.`
+    };
+  }
+
+  if (code === "PGRST202") {
+    if (/candidate|ambiguous|overload/i.test(msg)) {
+      return {
+        success: false,
+        fulfilled: false,
+        retryable: false,
+        code: "RPC_SCHEMA_ERROR",
+        error: msg || `Ambiguous RPC overload schema error calling '${expectedRpcName}'.`
+      };
+    }
+    return {
+      success: false,
+      fulfilled: false,
+      retryable: true,
+      code: "MIGRATION_PENDING",
+      error: `Fulfillment RPC '${expectedRpcName}' is not present in schema cache (PGRST202). Migration ${migrationHint} must be applied.`
+    };
+  }
+
+  const isTransientTransport =
+    wasThrown ||
+    status >= 500 ||
+    /^(08|40001|40P01|53|57014|57P01|57P02|57P03|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN)/i.test(code) ||
+    /fetch failed|network|timeout|timed out|econnrefused|econnreset|etimedout|socket hang up|service unavailable|bad gateway|gateway timeout|remaining connection slots|too many connections|connection failure/i.test(msg);
+
+  if (isTransientTransport) {
+    return {
+      success: false,
+      fulfilled: false,
+      retryable: true,
+      code: "RPC_UNAVAILABLE",
+      error: msg || `Transient database/network unavailability calling '${expectedRpcName}'.`
+    };
+  }
+
+  return {
+    success: false,
+    fulfilled: false,
+    retryable: false,
+    code: code || "RPC_ERROR",
+    error: msg || `Database RPC execution failed for '${expectedRpcName}'.`
+  };
+}
+
+// ==============================================================================
+// AUTHORITATIVE PAID RESOURCES CATALOG & PRICING
+// Guarantees authoritative fail-closed pricing even if DB schema cache lacks columns
+// ==============================================================================
+export const AUTHORITATIVE_PAID_RESOURCES = {
+  // Bundle (All 4 tools)
+  "2d50e5e3-711d-4461-a70d-0ed54dd29f17": { price: 299, accessType: "paid", currency: "INR" },
+  "meta-ads-campaign-planner-bundle": { price: 299, accessType: "paid", currency: "INR" },
+  // Deliverable 1: The Meta Ads Campaign Planner Workbook
+  "27ef2c04-4d4a-4dbe-a702-d4013b2542b9": { price: 129, accessType: "paid", currency: "INR" },
+  "meta-ads-campaign-planner-workbook": { price: 129, accessType: "paid", currency: "INR" },
+  // Deliverable 2: Interactive Ad Budget & Break-Even Calculator
+  "fafe5ffc-3323-4761-9d22-50a2588f6326": { price: 79, accessType: "paid", currency: "INR" },
+  "the-ad-budget-breat-even-calculate": { price: 79, accessType: "paid", currency: "INR" },
+  "the-ad-budget-break-even-calculator": { price: 79, accessType: "paid", currency: "INR" },
+  // Deliverable 3: 10 High-Converting Meta Ads Copy Frameworks
+  "004d374c-d872-4bfe-bf54-8083504e9174": { price: 79, accessType: "paid", currency: "INR" },
+  "10-high-converting-meta-ads-copy-frameworks": { price: 79, accessType: "paid", currency: "INR" },
+  // Deliverable 4: Pre-Launch & Tracking Audit Checklist
+  "6867ecdd-2797-40f0-bdc8-ead20600ac6c": { price: 79, accessType: "paid", currency: "INR" },
+  "pre-launch-tracking-audit-checklist": { price: 79, accessType: "paid", currency: "INR" }
+};
+
+export function getAuthoritativeResourcePricing(idOrSlug, resourceRecord = null) {
+  const clean = String(idOrSlug || "").trim();
+  const known = AUTHORITATIVE_PAID_RESOURCES[clean] ||
+    (resourceRecord?.id && AUTHORITATIVE_PAID_RESOURCES[resourceRecord.id]) ||
+    (resourceRecord?.slug && AUTHORITATIVE_PAID_RESOURCES[resourceRecord.slug]);
+
+  if (!resourceRecord) {
+    return {
+      accessType: "unverified",
+      price: 0,
+      currency: "INR"
+    };
+  }
+
+  const recordStatus = String(resourceRecord.status || "").trim().toLowerCase();
+  if (recordStatus !== "published") {
+    return {
+      accessType: "unavailable",
+      price: 0,
+      currency: "INR"
+    };
+  }
+
+  const dbAccessType = resourceRecord?.access_type ?? resourceRecord?.accessType;
+  const normalizedDbAccessType = dbAccessType != null ? String(dbAccessType).trim().toLowerCase() : null;
+  const rawDbPrice = resourceRecord?.price;
+  const numericDbPrice = rawDbPrice != null ? Number(rawDbPrice) : NaN;
+  const strictDbPaise = normalizedDbAccessType === "paid" ? toPaiseStrict(rawDbPrice) : null;
+
+  if (normalizedDbAccessType === "paid") {
+    if (!strictDbPaise) {
+      return {
+        accessType: "unverified",
+        price: 0,
+        currency: "INR"
+      };
+    }
+    return {
+      accessType: "paid",
+      price: strictDbPaise / 100,
+      currency: String(resourceRecord.currency || "INR").trim().toUpperCase()
+    };
+  }
+
+  if (known) {
+    return {
+      accessType: "paid",
+      price: known.price,
+      currency: known.currency
+    };
+  }
+
+  if (normalizedDbAccessType === "free" || (normalizedDbAccessType == null && numericDbPrice === 0)) {
+    return {
+      accessType: "free",
+      price: 0,
+      currency: String(resourceRecord?.currency || "INR").trim().toUpperCase()
+    };
+  }
+
+  return {
+    accessType: "unverified",
+    price: 0,
+    currency: "INR"
+  };
+}
 
 /**
  * Calculates the authoritative effective course price according to standard business logic:
@@ -55,9 +256,22 @@ export async function fulfillCourseEnrollment({
   amount,
   currency,
   orderId,
-  paymentId
+  paymentId,
+  studentEmail: directStudentEmail = null,
+  studentName: directStudentName = null
 }) {
   try {
+    // 0. Development safety check: prevent database mutations in non-production targeting prod
+    const sideEffectCheck = assertSideEffectAllowed("database_mutation");
+    if (!sideEffectCheck.allowed) {
+      return {
+        success: false,
+        fulfilled: false,
+        code: sideEffectCheck.code,
+        error: `CRITICAL SAFETY VIOLATION: Course fulfillment blocked in development: ${sideEffectCheck.reason}`
+      };
+    }
+
     // 1. Parameter validations
     if (!userId || !isValidUUID(userId)) {
       return {
@@ -91,10 +305,13 @@ export async function fulfillCourseEnrollment({
       };
     }
 
-    if (typeof amount !== "number" || isNaN(amount) || amount <= 0) {
+    const strictAmountPaise = toPaiseStrict(amount);
+    if (!strictAmountPaise) {
       return {
         success: false,
-        error: "A valid positive numeric amount is required for fulfillment.",
+        fulfilled: false,
+        retryable: false,
+        error: "A valid positive numeric INR amount (max 2 decimals) is required for fulfillment.",
         code: "INVALID_AMOUNT"
       };
     }
@@ -102,6 +319,8 @@ export async function fulfillCourseEnrollment({
     if (!currency || typeof currency !== "string") {
       return {
         success: false,
+        fulfilled: false,
+        retryable: false,
         error: "A valid currency code is required for fulfillment.",
         code: "INVALID_CURRENCY"
       };
@@ -116,54 +335,55 @@ export async function fulfillCourseEnrollment({
       return {
         success: false,
         fulfilled: false,
+        retryable: true,
         error: "Server-side Supabase Service Role key is not configured.",
         code: "SERVICE_KEY_MISSING"
       };
     }
 
-    // 3. Invoke atomic PostgreSQL RPC
-    const { data, error } = await supabaseServer.rpc("fulfill_course_enrollment", {
-      p_user_id: userId.trim(),
-      p_course_id: courseId.trim(),
-      p_amount: amount,
-      p_currency: currency.trim().toUpperCase(),
-      p_order_id: orderId.trim(),
-      p_payment_id: paymentId.trim()
-    });
-
-    if (error) {
-      console.error("[Payment Fulfillment] RPC fulfill_course_enrollment error:", error);
-
-      // Detect if RPC function is missing because migration is pending
-      if (
-        error.code === "PGRST202" ||
-        error.message?.includes("function") ||
-        error.message?.includes("does not exist")
-      ) {
-        return {
-          success: false,
-          fulfilled: false,
-          error:
-            "Fulfillment RPC function does not exist in database. Migration 20260921000001_atomic_course_payment_fulfillment.sql must be applied.",
-          code: "MIGRATION_PENDING"
-        };
-      }
-
-      return {
-        success: false,
-        fulfilled: false,
-        error: error.message || "Database RPC execution failed.",
-        code: error.code || "RPC_ERROR"
-      };
+    // 3. Invoke atomic PostgreSQL RPC (fail closed on any RPC failure)
+    let rpcResult;
+    try {
+      rpcResult = await supabaseServer.rpc("fulfill_course_enrollment", {
+        p_user_id: userId.trim(),
+        p_course_id: courseId.trim(),
+        p_amount: strictAmountPaise / 100,
+        p_currency: currency.trim().toUpperCase(),
+        p_order_id: orderId.trim(),
+        p_payment_id: paymentId.trim()
+      });
+    } catch (rpcCallErr) {
+      const classified = classifyRpcExecutionFailure(
+        rpcCallErr,
+        "fulfill_course_enrollment",
+        "20260921000001_atomic_course_payment_fulfillment.sql",
+        true
+      );
+      console.error("[Payment Fulfillment] RPC fulfill_course_enrollment threw:", classified);
+      return classified;
     }
 
-    if (!data || data.success !== true) {
+    const { data, error } = rpcResult || {};
+
+    if (error) {
+      const classified = classifyRpcExecutionFailure(
+        error,
+        "fulfill_course_enrollment",
+        "20260921000001_atomic_course_payment_fulfillment.sql",
+        false
+      );
+      console.error("[Payment Fulfillment] RPC fulfill_course_enrollment error:", classified);
+      return classified;
+    }
+
+    if (!data || typeof data !== "object" || data.success !== true) {
       console.warn("[Payment Fulfillment] RPC returned non-success result:", data);
       return {
         success: false,
         fulfilled: false,
+        retryable: false,
         error: data?.error || "Fulfillment could not be completed.",
-        code: "FULFILLMENT_REJECTED"
+        code: data?.code || "FULFILLMENT_REJECTED"
       };
     }
 
@@ -171,10 +391,113 @@ export async function fulfillCourseEnrollment({
       `[Payment Fulfillment] Success: payment_id=${data.payment_id}, enrollment_id=${data.enrollment_id}, user=${userId}, course=${courseId}, already_fulfilled=${data.already_fulfilled}`
     );
 
+    // Dispatch course access and authoritative PDF invoice email
+    let emailDelivered = false;
+    let emailError = null;
+    let emailRetryable = false;
+    let emailPermanentFailure = false;
+    let emailRecoveryRecorded = false;
+    await (async () => {
+      const cleanPaymentId = paymentId.trim();
+      try {
+        // Check if already sent to prevent duplicate email dispatches
+        if (await hasAlreadySent(cleanPaymentId, "course_access")) {
+          console.log(`[Payment Fulfillment] Course confirmation email already sent for payment ${cleanPaymentId}, skipping.`);
+          emailDelivered = true;
+          return;
+        }
+
+        let studentEmail = directStudentEmail && typeof directStudentEmail === "string" && directStudentEmail.includes("@")
+          ? directStudentEmail.trim().toLowerCase()
+          : null;
+        let studentName = directStudentName && typeof directStudentName === "string" && directStudentName.trim()
+          ? directStudentName.trim()
+          : "Student Member";
+
+        if (!studentEmail && supabaseServer) {
+          const [userRes, profileRes] = await Promise.allSettled([
+            supabaseServer.auth.admin.getUserById(userId),
+            supabaseServer.from("profiles").select("full_name").eq("id", userId).maybeSingle()
+          ]);
+
+          if (userRes.status === "fulfilled" && userRes.value?.data?.user?.email) {
+            studentEmail = userRes.value.data.user.email;
+          }
+          if (studentName === "Student Member") {
+            if (profileRes.status === "fulfilled" && profileRes.value?.data?.full_name) {
+              studentName = profileRes.value.data.full_name;
+            } else if (userRes.status === "fulfilled" && userRes.value?.data?.user?.user_metadata?.full_name) {
+              studentName = userRes.value.data.user.user_metadata.full_name;
+            }
+          }
+        }
+
+        if (studentEmail) {
+          const mailRes = await sendCourseAccessEmail({
+            to: studentEmail,
+            studentName,
+            courseTitle: data.course_title || "Course Masterclass",
+            courseSlug: data.course_slug || "",
+            amount: Number(data.amount) || amount,
+            currency: data.currency || currency,
+            orderId: orderId.trim(),
+            paymentId: cleanPaymentId
+          });
+          emailDelivered = Boolean(mailRes?.success);
+          if (!emailDelivered) {
+            emailError = mailRes?.error || "Course access email delivery failed.";
+            emailRetryable = mailRes?.retryable !== false;
+            emailPermanentFailure = mailRes?.retryable === false;
+            emailRecoveryRecorded = Boolean(mailRes?.recoveryRecorded);
+          }
+        } else {
+          console.warn(`[Payment Fulfillment] Could not resolve student email for user ${userId}; course access email skipped.`);
+          emailDelivered = false;
+          emailError = "Could not resolve student email for course access delivery.";
+          emailRetryable = false;
+          emailPermanentFailure = true;
+          emailRecoveryRecorded = true;
+          await recordEmailFailureRecoveryAlert({
+            paymentId: cleanPaymentId,
+            orderId: orderId.trim(),
+            recipientEmail: "unknown",
+            templateType: "course_access",
+            errorMessage: emailError,
+            retryable: false,
+            errorCode: "MISSING_RECIPIENT_EMAIL",
+            metadata: { userId, courseId, courseTitle: data.course_title || "Course Masterclass", amount: Number(data.amount) || amount }
+          });
+        }
+      } catch (mailErr) {
+        const classified = classifyEmailDeliveryFailure(mailErr);
+        console.warn("[Payment Fulfillment] Notice dispatching course access email:", mailErr?.message || mailErr);
+        emailDelivered = false;
+        emailError = mailErr?.message || "Unexpected error dispatching course access email.";
+        emailRetryable = classified.retryable;
+        emailPermanentFailure = !classified.retryable;
+        emailRecoveryRecorded = true;
+        await recordEmailFailureRecoveryAlert({
+          paymentId: cleanPaymentId,
+          orderId: orderId.trim(),
+          recipientEmail: directStudentEmail || "unknown",
+          templateType: "course_access",
+          errorMessage: emailError,
+          retryable: classified.retryable,
+          errorCode: classified.errorCode,
+          metadata: { userId, courseId }
+        });
+      }
+    })();
+
     return {
       success: true,
       fulfilled: true,
       already_fulfilled: Boolean(data.already_fulfilled),
+      emailDelivered,
+      emailError,
+      emailRetryable,
+      emailPermanentFailure,
+      emailRecoveryRecorded,
       payment_id: data.payment_id,
       enrollment_id: data.enrollment_id,
       course_slug: data.course_slug,
@@ -188,6 +511,7 @@ export async function fulfillCourseEnrollment({
     return {
       success: false,
       fulfilled: false,
+      retryable: true,
       error: err?.message || "An unexpected error occurred during fulfillment.",
       code: "UNEXPECTED_ERROR"
     };
@@ -214,14 +538,29 @@ export async function fulfillConsultationPayment({
   userId,
   bookingDetails,
   orderId,
-  paymentId
+  paymentId,
+  productId,
+  amount,
+  currency
 }) {
   try {
+    // 0. Development safety check: prevent database mutations in non-production targeting prod
+    const sideEffectCheck = assertSideEffectAllowed("database_mutation");
+    if (!sideEffectCheck.allowed) {
+      return {
+        success: false,
+        fulfilled: false,
+        code: sideEffectCheck.code,
+        error: `CRITICAL SAFETY VIOLATION: Consultation fulfillment blocked in development: ${sideEffectCheck.reason}`
+      };
+    }
+
     const supabaseServer = getSupabaseServerClient();
     if (!supabaseServer) {
       return {
         success: false,
         fulfilled: false,
+        retryable: true,
         error: "Server-side Supabase Service Role client is not configured.",
         code: "SERVICE_KEY_MISSING"
       };
@@ -230,63 +569,142 @@ export async function fulfillConsultationPayment({
     const cleanPaymentId = String(paymentId || "").trim();
     const cleanOrderId = String(orderId || "").trim();
 
-    // 1. Idempotency Check: Look for existing payment record with this razorpay_payment_id
-    const { data: existingPayment } = await supabaseServer
-      .from("payments")
-      .select("*")
-      .eq("razorpay_payment_id", cleanPaymentId)
-      .maybeSingle();
-
-    // Look for existing booking record with this payment_id or razorpay_order_id
-    const { data: existingBooking } = await supabaseServer
-      .from("bookings")
-      .select("*")
-      .or(`payment_id.eq.${cleanPaymentId},razorpay_order_id.eq.${cleanOrderId}`)
-      .maybeSingle();
-
-    if (existingPayment || existingBooking) {
-      console.log(`[Consultation Fulfillment] Payment ${cleanPaymentId} already processed. Returning existing record.`);
+    if (!cleanOrderId || !cleanPaymentId) {
       return {
-        success: true,
-        fulfilled: true,
-        already_fulfilled: true,
-        booking: existingBooking || null,
-        payment: existingPayment || null
+        success: false,
+        fulfilled: false,
+        retryable: false,
+        error: "Both orderId and paymentId are required for consultation fulfillment.",
+        code: "MISSING_IDENTIFIERS"
       };
     }
 
-    // 2. Fetch authoritative consultation product to snapshot current price
-    let { data: product } = await supabaseServer
-      .from("consultation_products")
-      .select("*")
-      .eq("active", true)
-      .limit(1)
-      .maybeSingle();
-
-    if (!product) {
-      const { data: canonProduct } = await supabaseServer
-        .from("consultation_products")
-        .select("*")
-        .eq("id", "31bbb9bf-ce10-4da4-a517-dfc673f9b875")
-        .maybeSingle();
-      product = canonProduct;
+    const hasExplicitProductId = productId !== undefined && productId !== null && String(productId).trim() !== "";
+    if (hasExplicitProductId && !isValidUUID(String(productId).trim())) {
+      return {
+        success: false,
+        fulfilled: false,
+        retryable: false,
+        error: "Invalid consultation product ID format.",
+        code: "INVALID_PRODUCT_ID"
+      };
     }
 
-    const baseAmount = Number(product?.base_price) || 499;
-    const gstRate = Number(product?.gst_rate) || 0.18;
-    const gstAmount = Number((baseAmount * gstRate).toFixed(2));
-    const totalAmount = Number((baseAmount + gstAmount).toFixed(2));
-    const currency = (product?.currency || "INR").toUpperCase();
+    const targetProductId = hasExplicitProductId
+      ? String(productId).trim()
+      : "31bbb9bf-ce10-4da4-a517-dfc673f9b875";
+
+    // 1. Resolve authoritative product pricing strictly (fail closed if missing/inactive)
+    const { data: product, error: productError } = await supabaseServer
+      .from("consultation_products")
+      .select("*")
+      .eq("id", targetProductId)
+      .eq("active", true)
+      .maybeSingle();
+
+    if (productError) {
+      return {
+        success: false,
+        fulfilled: false,
+        retryable: true,
+        error: productError.message || "Failed to query authoritative consultation product pricing.",
+        code: "DATABASE_ERROR"
+      };
+    }
+
+    if (!product) {
+      return {
+        success: false,
+        fulfilled: false,
+        retryable: false,
+        error: `Consultation product (${targetProductId}) is inactive or not found. Fulfillment rejected.`,
+        code: "PRODUCT_UNAVAILABLE"
+      };
+    }
+
+    const basePaise = toPaiseStrict(product?.base_price);
+    const gstRate = product?.gst_rate != null ? Number(product.gst_rate) : 0.18;
+    if (!basePaise || !Number.isFinite(gstRate) || gstRate < 0 || gstRate > 1) {
+      return {
+        success: false,
+        fulfilled: false,
+        retryable: false,
+        error: "Invalid consultation product pricing configuration. Fulfillment rejected.",
+        code: "INVALID_PRODUCT_PRICING"
+      };
+    }
+
+    const gstPaise = Math.round(basePaise * gstRate);
+    const totalAmountInPaise = basePaise + gstPaise;
+    if (!Number.isSafeInteger(gstPaise) || !Number.isSafeInteger(totalAmountInPaise) || totalAmountInPaise <= 0) {
+      return {
+        success: false,
+        fulfilled: false,
+        retryable: false,
+        error: "Consultation pricing calculation overflow. Fulfillment rejected.",
+        code: "INVALID_PRODUCT_PRICING"
+      };
+    }
+
+    const baseAmount = basePaise / 100;
+    const gstAmount = gstPaise / 100;
+    const totalAmount = totalAmountInPaise / 100;
+    const providedAmountInPaise = toPaiseStrict(amount);
+    const effectiveCurrency = String(currency || product?.currency || "").trim().toUpperCase();
+
+    if (!effectiveCurrency || effectiveCurrency !== "INR") {
+      return {
+        success: false,
+        fulfilled: false,
+        retryable: false,
+        error: "Invalid or missing currency: Consultation transactions must be denominated in INR.",
+        code: "INVALID_CURRENCY"
+      };
+    }
+
+    if (!providedAmountInPaise || providedAmountInPaise !== totalAmountInPaise) {
+      return {
+        success: false,
+        fulfilled: false,
+        retryable: false,
+        error: `Amount mismatch: payment amount (${amount}) does not equal authoritative consultation total (${totalAmount}).`,
+        code: "AMOUNT_MISMATCH"
+      };
+    }
+
+    const effectiveAmount = totalAmount;
     const durationMinutes = Number(product?.duration_minutes) || 30;
 
-    // 3. Resolve user_id: If authenticated student, use userId; else check profiles by email
+    // 2. Validate mandatory intake brief parameters before RPC execution
+    const normalizedCustomerEmail = String(
+      bookingDetails?.customerEmail || bookingDetails?.customer_email || ""
+    ).trim().toLowerCase();
+    const rawBookingDate = String(
+      bookingDetails?.date || bookingDetails?.bookingDate || bookingDetails?.booking_date || ""
+    ).trim();
+    const normalizedBookingTime = String(
+      bookingDetails?.time || bookingDetails?.bookingTime || bookingDetails?.booking_time || ""
+    ).trim();
+    const isValidBookingDate = Boolean(rawBookingDate) && !Number.isNaN(Date.parse(rawBookingDate));
+
+    if (!normalizedCustomerEmail || !isValidBookingDate || !normalizedBookingTime) {
+      return {
+        success: false,
+        fulfilled: false,
+        retryable: false,
+        error: "Missing or invalid required intake brief data: customerEmail, valid date, and time slot are mandatory.",
+        code: "INVALID_INTAKE"
+      };
+    }
+
+    // 3. Resolve user_id strictly from explicit authenticated user or matching profile
     let resolvedUserId = isValidUUID(userId) ? userId : null;
-    if (!resolvedUserId && bookingDetails?.customerEmail) {
+    if (!resolvedUserId && normalizedCustomerEmail) {
       try {
         const { data: profile } = await supabaseServer
           .from("profiles")
           .select("id")
-          .eq("email", bookingDetails.customerEmail.trim().toLowerCase())
+          .eq("email", normalizedCustomerEmail)
           .maybeSingle();
         if (profile?.id && isValidUUID(profile.id)) {
           resolvedUserId = profile.id;
@@ -294,119 +712,960 @@ export async function fulfillConsultationPayment({
       } catch {}
     }
 
-    // 4. Create confirmed booking in public.bookings
+    // 4. Prepare intake brief payload (NEVER embed order_total_amount client/gateway snapshot)
     const bookingCode = `DM-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
-    const randomMeetHash = `${Math.random().toString(36).substring(2, 6)}-${Math.random().toString(36).substring(2, 6)}-${Math.random().toString(36).substring(2, 6)}`;
-    const meetUrl = `https://meet.google.com/${randomMeetHash}`;
+    const meetUrl = bookingDetails?.meetUrl || "PENDING_CALENDAR_PROVISIONING";
 
-    const bookingPayload = {
-      booking_code: bookingCode,
-      customer_name: String(bookingDetails?.customerName || "").trim(),
-      customer_email: String(bookingDetails?.customerEmail || "").trim(),
-      customer_phone: String(bookingDetails?.customerPhone || "").trim(),
-      business_name: String(bookingDetails?.businessName || "").trim(),
-      primary_challenge: String(bookingDetails?.primaryChallenge || "").trim(),
-      desired_outcome: String(bookingDetails?.desiredOutcome || "").trim(),
+    const intakeDetails = {
+      customerName: String(bookingDetails?.customerName || bookingDetails?.customer_name || "").trim(),
+      customerEmail: normalizedCustomerEmail,
+      customerPhone: String(bookingDetails?.customerPhone || bookingDetails?.customer_phone || "").trim(),
+      businessName: String(bookingDetails?.businessName || bookingDetails?.business_name || "").trim(),
+      primaryChallenge: String(bookingDetails?.primaryChallenge || bookingDetails?.primary_challenge || "").trim(),
+      desiredOutcome: String(bookingDetails?.desiredOutcome || bookingDetails?.desired_outcome || "").trim(),
       website: bookingDetails?.website ? String(bookingDetails.website).trim() : null,
       linkedin: bookingDetails?.linkedin ? String(bookingDetails.linkedin).trim() : null,
-      booking_date: bookingDetails?.date || "",
-      booking_time: bookingDetails?.time || "",
-      duration_minutes: durationMinutes,
-      base_amount: baseAmount,
-      gst_rate: gstRate,
-      gst_amount: gstAmount,
-      total_amount: totalAmount,
-      currency,
-      payment_id: cleanPaymentId,
-      razorpay_order_id: cleanOrderId,
-      payment_status: "paid",
-      calendar_event_id: `cal_evt_${Date.now()}`,
-      meet_url: meetUrl,
-      status: "confirmed",
-      user_id: resolvedUserId,
-      notes: "Booked online with verified Razorpay payment.",
-      created_at: new Date().toISOString()
+      date: rawBookingDate,
+      time: normalizedBookingTime,
+      booking_code: bookingCode,
+      meet_url: meetUrl
     };
 
-    const { data: newBooking, error: bookingError } = await supabaseServer
-      .from("bookings")
-      .insert(bookingPayload)
-      .select()
-      .single();
+    // 5. ATOMIC DATABASE TRANSACTION VIA RPC ONLY — FAIL CLOSED (NO JS DUAL-WRITE FALLBACK)
+    let rpcResult;
+    try {
+      rpcResult = await supabaseServer.rpc("fulfill_consultation_payment", {
+        p_user_id: resolvedUserId,
+        p_order_id: cleanOrderId,
+        p_payment_id: cleanPaymentId,
+        p_amount: effectiveAmount,
+        p_currency: effectiveCurrency,
+        p_booking_details: intakeDetails,
+        p_product_id: product.id
+      });
+    } catch (rpcCallErr) {
+      const classified = classifyRpcExecutionFailure(
+        rpcCallErr,
+        "fulfill_consultation_payment",
+        "20261116000001_harden_consultation_rpc_amount_validation.sql",
+        true
+      );
+      console.error("[Consultation Fulfillment] Atomic RPC threw (failing closed):", classified);
+      return classified;
+    }
 
-    if (bookingError) {
-      console.error("[Consultation Fulfillment] Error inserting booking:", bookingError);
+    const { data: rpcData, error: rpcErr } = rpcResult || {};
+
+    if (rpcErr) {
+      const classified = classifyRpcExecutionFailure(
+        rpcErr,
+        "fulfill_consultation_payment",
+        "20261116000001_harden_consultation_rpc_amount_validation.sql",
+        false
+      );
+      console.error("[Consultation Fulfillment] Atomic RPC failed (failing closed):", classified);
+      return classified;
+    }
+
+    if (!rpcData || typeof rpcData !== "object" || rpcData.success !== true) {
+      console.error("[Consultation Fulfillment] Atomic RPC rejected fulfillment:", rpcData?.error);
       return {
         success: false,
         fulfilled: false,
-        error: bookingError.message || "Failed to record consultation booking."
+        retryable: false,
+        code: rpcData?.code || "FULFILLMENT_REJECTED",
+        error: rpcData?.error || "Payment fulfillment rejected by database transaction guard."
       };
     }
 
-    // 5. Create payment ledger record in public.payments
-    let paymentRecord = null;
-    if (resolvedUserId) {
-      const paymentPayload = {
-        user_id: resolvedUserId,
-        item_type: "consultation",
-        item_id: product?.id || "31bbb9bf-ce10-4da4-a517-dfc673f9b875",
-        item_title: product?.name || "Business Growth & Scaling Consultation",
-        amount: totalAmount,
-        currency,
-        razorpay_order_id: cleanOrderId,
-        razorpay_payment_id: cleanPaymentId,
-        status: "captured",
-        created_at: new Date().toISOString()
-      };
+    // Dispatches confirmation email if not already sent, even if booking was previously recorded
+    let emailDelivered = false;
+    let emailError = null;
+    let emailRetryable = false;
+    let emailPermanentFailure = false;
+    let emailRecoveryRecorded = false;
+    await (async () => {
+      try {
+        if (await hasAlreadySent(cleanPaymentId, "consultation_confirmation")) {
+          console.log(`[Consultation Fulfillment] Consultation confirmation already sent for ${cleanPaymentId}, skipping.`);
+          emailDelivered = true;
+          return;
+        }
 
-      const { data: newPayment, error: paymentError } = await supabaseServer
-        .from("payments")
-        .insert(paymentPayload)
-        .select()
-        .single();
-
-      if (paymentError) {
-        console.warn("[Consultation Fulfillment] Notice inserting payment ledger:", paymentError.message);
-      } else {
-        paymentRecord = newPayment;
+        if (intakeDetails.customerEmail) {
+          const mailRes = await sendConsultationConfirmationEmail({
+            to: intakeDetails.customerEmail,
+            customerName: intakeDetails.customerName || "Valued Client",
+            bookingCode: rpcData.booking?.booking_code || bookingCode,
+            bookingDate: rpcData.booking?.booking_date || intakeDetails.date,
+            bookingTime: rpcData.booking?.booking_time || intakeDetails.time,
+            durationMinutes,
+            meetUrl: rpcData.booking?.meeting_link || rpcData.booking?.meet_url || meetUrl,
+            primaryChallenge: intakeDetails.primaryChallenge || "Business Growth Strategy",
+            amount: totalAmount,
+            currency: effectiveCurrency,
+            baseAmount,
+            gstAmount,
+            orderId: cleanOrderId,
+            paymentId: cleanPaymentId
+          });
+          emailDelivered = Boolean(mailRes?.success);
+          if (!emailDelivered) {
+            emailError = mailRes?.error || "Consultation confirmation email delivery failed.";
+            emailRetryable = mailRes?.retryable !== false;
+            emailPermanentFailure = mailRes?.retryable === false;
+            emailRecoveryRecorded = Boolean(mailRes?.recoveryRecorded);
+          }
+        }
+      } catch (mailErr) {
+        const classified = classifyEmailDeliveryFailure(mailErr);
+        console.warn("[Consultation Fulfillment] Notice dispatching consultation email:", mailErr?.message || mailErr);
+        emailDelivered = false;
+        emailError = mailErr?.message || "Unexpected error dispatching consultation confirmation email.";
+        emailRetryable = classified.retryable;
+        emailPermanentFailure = !classified.retryable;
+        emailRecoveryRecorded = true;
+        await recordEmailFailureRecoveryAlert({
+          paymentId: cleanPaymentId,
+          orderId: cleanOrderId,
+          recipientEmail: intakeDetails.customerEmail || "unknown",
+          templateType: "consultation_confirmation",
+          errorMessage: emailError,
+          retryable: classified.retryable,
+          errorCode: classified.errorCode,
+          metadata: { bookingCode: rpcData.booking?.booking_code || bookingCode, amount: totalAmount }
+        });
       }
-    }
-
-    // 6. Record CRM Lead in public.leads in background
-    try {
-      await supabaseServer.from("leads").insert({
-        name: bookingPayload.customer_name,
-        email: bookingPayload.customer_email,
-        phone: bookingPayload.customer_phone,
-        source: "Consultation Intake (Paid)",
-        interest: "1-on-1 Business Growth Consultation",
-        notes: `Booking Code: ${bookingCode}, Date: ${bookingPayload.booking_date} at ${bookingPayload.booking_time}. Challenge: ${bookingPayload.primary_challenge}`,
-        status: "New",
-        amount: totalAmount,
-        created_at: new Date().toISOString()
-      });
-    } catch (leadErr) {
-      console.warn("[Consultation Fulfillment] CRM lead record notice:", leadErr?.message);
-    }
+    })();
 
     return {
       success: true,
       fulfilled: true,
-      already_fulfilled: false,
-      booking: newBooking,
-      payment: paymentRecord
+      already_fulfilled: Boolean(rpcData.already_fulfilled),
+      emailDelivered,
+      emailError,
+      emailRetryable,
+      emailPermanentFailure,
+      emailRecoveryRecorded,
+      healed_ledger: Boolean(rpcData.healed_ledger),
+      healed_booking: Boolean(rpcData.healed_booking),
+      slot_conflict: Boolean(rpcData.slot_conflict),
+      booking: rpcData.booking,
+      payment: rpcData.payment,
+      orderId: cleanOrderId,
+      paymentId: cleanPaymentId
     };
   } catch (err) {
     console.error("[Consultation Fulfillment] Unexpected error:", err);
     return {
       success: false,
       fulfilled: false,
+      retryable: true,
+      code: "UNEXPECTED_ERROR",
       error: err?.message || "An unexpected error occurred during consultation fulfillment."
     };
   }
 }
 
+/**
+ * Fulfills a verified resource purchase:
+ * 1. Checks if a payment record with this razorpay_payment_id already exists in public.payments (idempotency check).
+ * 2. Checks if a purchase with this razorpay_payment_id already exists in public.resource_purchases.
+ * 3. If already fulfilled, returns the existing purchase and payment records without duplicating.
+ * 4. Inserts a verified purchase record in public.resource_purchases.
+ * 5. Inserts a payment ledger record in public.payments with item_type='resource'.
+ * 6. Inserts a corresponding CRM Lead in public.leads.
+ *
+ * @param {object} params
+ * @param {string|null} params.userId - UUID of authenticated student if signed in
+ * @param {string} params.resourceId - Resource ID/UUID
+ * @param {number} params.amount - Authoritative price in Rupees
+ * @param {string} params.currency - Authoritative currency
+ * @param {string} params.orderId - Razorpay order ID (e.g. 'order_...')
+ * @param {string} params.paymentId - Razorpay payment ID (e.g. 'pay_...')
+ * @param {string} [params.customerName] - Customer full name
+ * @param {string} [params.customerEmail] - Customer email address
+ * @param {string} [params.customerPhone] - Customer phone / WhatsApp
+ * @param {string} [params.resourceTitle] - Resource title snapshot
+ * @returns {Promise<{ success: boolean, fulfilled?: boolean, already_fulfilled?: boolean, purchase?: object, payment?: object, error?: string }>}
+ */
+export async function fulfillResourcePurchase({
+  userId,
+  resourceId,
+  amount,
+  currency,
+  orderId,
+  paymentId,
+  customerName,
+  customerEmail,
+  customerPhone,
+  resourceTitle
+}) {
+  try {
+    // 0. Development safety check: prevent database mutations in non-production targeting prod
+    const sideEffectCheck = assertSideEffectAllowed("database_mutation");
+    if (!sideEffectCheck.allowed) {
+      return {
+        success: false,
+        fulfilled: false,
+        code: sideEffectCheck.code,
+        error: `CRITICAL SAFETY VIOLATION: Resource fulfillment blocked in development: ${sideEffectCheck.reason}`
+      };
+    }
 
-export async function fulfillResourcePurchase(params) {
-  return { success: true, fulfilled: true };
+    const supabaseServer = getSupabaseServerClient();
+    if (!supabaseServer) {
+      return {
+        success: false,
+        fulfilled: false,
+        retryable: true,
+        code: "SERVICE_KEY_MISSING",
+        error: "Server-side Supabase Service Role key is not configured."
+      };
+    }
+
+    const cleanPaymentId = String(paymentId || "").trim();
+    const cleanOrderId = String(orderId || "").trim();
+    const cleanResourceId = String(resourceId || "").trim();
+    const finalCurrency = String(currency || "").trim().toUpperCase();
+
+    if (!cleanOrderId || !cleanPaymentId || !cleanResourceId) {
+      return {
+        success: false,
+        fulfilled: false,
+        retryable: false,
+        code: "INVALID_PARAMETERS",
+        error: "Valid orderId, paymentId, and resourceId are required for resource fulfillment."
+      };
+    }
+
+    if (finalCurrency !== "INR") {
+      return {
+        success: false,
+        fulfilled: false,
+        retryable: false,
+        code: "INVALID_CURRENCY",
+        error: `Unsupported currency '${finalCurrency || "missing"}'. Only INR resource payments are accepted.`
+      };
+    }
+
+    const providedAmountInPaise = toPaiseStrict(amount);
+    if (!providedAmountInPaise) {
+      return {
+        success: false,
+        fulfilled: false,
+        retryable: false,
+        code: "INVALID_AMOUNT",
+        error: "A positive INR payment amount (max 2 decimals) is required for resource fulfillment."
+      };
+    }
+
+    const hasExplicitUserId = userId !== undefined && userId !== null && String(userId).trim() !== "";
+    if (hasExplicitUserId && !isValidUUID(String(userId).trim())) {
+      return {
+        success: false,
+        fulfilled: false,
+        retryable: false,
+        code: "INVALID_USER_ID",
+        error: "Invalid userId UUID format."
+      };
+    }
+    const providedUserId = hasExplicitUserId ? String(userId).trim() : null;
+
+    // 1. Authoritative resource catalog, published status, and pricing verification
+    const resourceQuery = supabaseServer.from("resources").select("*");
+    const { data: resourceRecord, error: resourceError } = isValidUUID(cleanResourceId)
+      ? await resourceQuery.eq("id", cleanResourceId).maybeSingle()
+      : await resourceQuery.eq("slug", cleanResourceId).maybeSingle();
+
+    if (resourceError) {
+      return {
+        success: false,
+        fulfilled: false,
+        retryable: true,
+        code: "DATABASE_ERROR",
+        error: resourceError.message || "Failed to query authoritative resource catalog record."
+      };
+    }
+
+    if (!resourceRecord) {
+      return {
+        success: false,
+        fulfilled: false,
+        code: "RESOURCE_NOT_FOUND",
+        error: "Resource record was not found in authoritative catalog."
+      };
+    }
+
+    if (String(resourceRecord.status || "").trim().toLowerCase() !== "published") {
+      return {
+        success: false,
+        fulfilled: false,
+        code: "RESOURCE_UNAVAILABLE",
+        error: "Resource is not published and cannot be fulfilled."
+      };
+    }
+
+    const canonicalResourceId = String(resourceRecord.id || "").trim();
+    if (!isValidUUID(canonicalResourceId)) {
+      return {
+        success: false,
+        fulfilled: false,
+        code: "INVALID_RESOURCE_ID",
+        error: "Authoritative resource record does not contain a valid UUID."
+      };
+    }
+
+    const pricing = getAuthoritativeResourcePricing(canonicalResourceId, resourceRecord);
+    const authoritativeAmountInPaise = toPaiseStrict(pricing.price);
+    if (
+      pricing.accessType !== "paid" ||
+      !authoritativeAmountInPaise ||
+      String(pricing.currency || "").toUpperCase() !== "INR"
+    ) {
+      return {
+        success: false,
+        fulfilled: false,
+        code: "INVALID_RESOURCE_PRICING",
+        error: "Resource is not configured as an active paid INR product."
+      };
+    }
+
+    const authoritativeAmount = authoritativeAmountInPaise / 100;
+    if (providedAmountInPaise !== authoritativeAmountInPaise) {
+      return {
+        success: false,
+        fulfilled: false,
+        code: "AMOUNT_MISMATCH",
+        error: `Amount mismatch: expected ₹${authoritativeAmount} INR (${authoritativeAmountInPaise} paise), received ${providedAmountInPaise} paise.`
+      };
+    }
+
+    const effectiveResourceTitle = resourceTitle || resourceRecord.title || resourceRecord.name || "Digital Resource Toolkit";
+    const resolvedUserId = providedUserId; // Never mutate guest user_id: null into arbitrary auth users during fulfillment
+
+    const normalizedCustomerEmail = customerEmail ? String(customerEmail).trim().toLowerCase() : null;
+    const cleanedCustomerName = customerName ? String(customerName).trim() : null;
+    const cleanedCustomerPhone = customerPhone ? String(customerPhone).trim() : null;
+
+    // 2. Atomic PostgreSQL RPC execution ONLY — FAIL CLOSED (NO JS DUAL-WRITE FALLBACK)
+    let rpcResult;
+    try {
+      rpcResult = await supabaseServer.rpc("fulfill_resource_purchase", {
+        p_user_id: resolvedUserId,
+        p_resource_id: canonicalResourceId,
+        p_amount: authoritativeAmount,
+        p_currency: "INR",
+        p_order_id: cleanOrderId,
+        p_payment_id: cleanPaymentId,
+        p_customer_name: cleanedCustomerName,
+        p_customer_email: normalizedCustomerEmail,
+        p_customer_phone: cleanedCustomerPhone,
+        p_resource_title: effectiveResourceTitle
+      });
+    } catch (rpcCallErr) {
+      const classified = classifyRpcExecutionFailure(
+        rpcCallErr,
+        "fulfill_resource_purchase",
+        "20261116000003_atomic_resource_payment_fulfillment.sql",
+        true
+      );
+      console.error("[Resource Fulfillment] Atomic RPC threw (failing closed):", classified);
+      return classified;
+    }
+
+    const { data: rpcData, error: rpcErr } = rpcResult || {};
+
+    if (rpcErr) {
+      const classified = classifyRpcExecutionFailure(
+        rpcErr,
+        "fulfill_resource_purchase",
+        "20261116000003_atomic_resource_payment_fulfillment.sql",
+        false
+      );
+      console.error("[Resource Fulfillment] Atomic RPC failed (failing closed):", classified);
+      return classified;
+    }
+
+    if (!rpcData || typeof rpcData !== "object" || rpcData.success !== true) {
+      console.error("[Resource Fulfillment] Atomic RPC rejected fulfillment:", rpcData?.error);
+      return {
+        success: false,
+        fulfilled: false,
+        retryable: false,
+        code: rpcData?.code || "FULFILLMENT_REJECTED",
+        error: rpcData?.error || "Resource purchase fulfillment rejected by database transaction guard."
+      };
+    }
+
+    // 3. Strictly AFTER atomic resource fulfillment RPC succeeds:
+    // Resolve effective buyer attribution and generate signed guest token BEFORE dispatching delivery email.
+    const targetPurchase = rpcData.purchase || null;
+    const targetPayment = rpcData.payment || null;
+    const toEmail =
+      normalizedCustomerEmail ||
+      (targetPurchase?.customer_email ? String(targetPurchase.customer_email).trim().toLowerCase() : null);
+    const toPhone = cleanedCustomerPhone || targetPurchase?.customer_phone || "";
+    const effectiveUserId = resolvedUserId || targetPurchase?.user_id || targetPayment?.user_id || null;
+
+    let guestResourceAccessToken = null;
+    if (!effectiveUserId) {
+      const tokenOutcome = tryGenerateGuestResourceToken({
+        paymentId: cleanPaymentId,
+        orderId: cleanOrderId,
+        resourceId: canonicalResourceId,
+        email: toEmail || "",
+        phone: toPhone || ""
+      });
+      if (tokenOutcome?.ok && tokenOutcome?.token) {
+        guestResourceAccessToken = tokenOutcome.token;
+      } else {
+        console.warn(
+          `[Resource Fulfillment] Guest resource token generation failed after RPC fulfillment for ${cleanPaymentId}: ${tokenOutcome?.error || "unknown"}`
+        );
+      }
+    }
+
+    // 4. Dispatch delivery email with the exact signed guest resourceAccessToken (never send a guest email without a signed link)
+    let emailDelivered = false;
+    let emailError = null;
+    let emailRetryable = false;
+    let emailPermanentFailure = false;
+    let emailRecoveryRecorded = false;
+    try {
+      if (await hasAlreadySent(cleanPaymentId, "resource_delivery")) {
+        console.log(`[Resource Fulfillment] Delivery email already sent for ${cleanPaymentId}, skipping.`);
+        emailDelivered = true;
+      } else if (!effectiveUserId && !guestResourceAccessToken) {
+        emailDelivered = false;
+        emailError = "Guest resource access token could not be generated; refusing to dispatch guest email without signed download link.";
+        emailRetryable = true;
+        emailPermanentFailure = false;
+        emailRecoveryRecorded = true;
+        console.error(`[Resource Fulfillment] ${emailError}`);
+        await recordEmailFailureRecoveryAlert({
+          paymentId: cleanPaymentId,
+          orderId: cleanOrderId,
+          recipientEmail: toEmail || "unknown",
+          templateType: "resource_delivery",
+          errorMessage: emailError,
+          retryable: true,
+          errorCode: "GUEST_TOKEN_MISSING",
+          metadata: { resourceId: canonicalResourceId, resourceTitle: effectiveResourceTitle, amount: authoritativeAmount }
+        });
+      } else if (toEmail) {
+        const mailRes = await sendResourceDeliveryEmail({
+          to: toEmail,
+          customerName: cleanedCustomerName || targetPurchase?.customer_name || "Valued Customer",
+          customerPhone: toPhone,
+          resourceTitle: targetPayment?.item_title || effectiveResourceTitle,
+          resourceId: canonicalResourceId,
+          resourceSlug: resourceRecord?.slug || null,
+          userId: effectiveUserId,
+          isGuest: !effectiveUserId,
+          amount: authoritativeAmount,
+          currency: "INR",
+          orderId: cleanOrderId,
+          paymentId: cleanPaymentId,
+          resourceAccessToken: !effectiveUserId ? guestResourceAccessToken : null
+        });
+        emailDelivered = Boolean(mailRes?.success);
+        if (!emailDelivered) {
+          emailError = mailRes?.error || "Resource delivery email dispatch failed.";
+          emailRetryable = mailRes?.retryable !== false;
+          emailPermanentFailure = mailRes?.retryable === false;
+          emailRecoveryRecorded = Boolean(mailRes?.recoveryRecorded);
+        }
+      } else {
+        emailDelivered = false;
+        emailError = "Customer email is missing; resource delivery email could not be sent.";
+        emailRetryable = false;
+        emailPermanentFailure = true;
+        emailRecoveryRecorded = true;
+        await recordEmailFailureRecoveryAlert({
+          paymentId: cleanPaymentId,
+          orderId: cleanOrderId,
+          recipientEmail: "unknown",
+          templateType: "resource_delivery",
+          errorMessage: emailError,
+          retryable: false,
+          errorCode: "MISSING_RECIPIENT_EMAIL",
+          metadata: { resourceId: canonicalResourceId, resourceTitle: effectiveResourceTitle, amount: authoritativeAmount }
+        });
+      }
+    } catch (mailErr) {
+      const classified = classifyEmailDeliveryFailure(mailErr);
+      console.warn("[Resource Fulfillment] Notice dispatching resource email:", mailErr?.message || mailErr);
+      emailDelivered = false;
+      emailError = mailErr?.message || "Unexpected error dispatching resource delivery email.";
+      emailRetryable = classified.retryable;
+      emailPermanentFailure = !classified.retryable;
+      emailRecoveryRecorded = true;
+      await recordEmailFailureRecoveryAlert({
+        paymentId: cleanPaymentId,
+        orderId: cleanOrderId,
+        recipientEmail: toEmail || "unknown",
+        templateType: "resource_delivery",
+        errorMessage: emailError,
+        retryable: classified.retryable,
+        errorCode: classified.errorCode,
+        metadata: { resourceId: canonicalResourceId, resourceTitle: effectiveResourceTitle }
+      });
+    }
+
+    return {
+      success: true,
+      fulfilled: true,
+      already_fulfilled: Boolean(rpcData.already_fulfilled),
+      emailDelivered,
+      emailError,
+      emailRetryable,
+      emailPermanentFailure,
+      emailRecoveryRecorded,
+      resourceAccessToken: guestResourceAccessToken,
+      healed_ledger: Boolean(rpcData.healed_ledger),
+      healed_purchase: Boolean(rpcData.healed_purchase),
+      purchase: rpcData.purchase || null,
+      payment: rpcData.payment || null,
+      lead_status: rpcData.lead_status || (rpcData.already_fulfilled ? "already_exists" : "saved"),
+      lead_id: rpcData.lead_id || null,
+      resourceId: canonicalResourceId,
+      orderId: cleanOrderId,
+      paymentId: cleanPaymentId,
+      resolvedUserId
+    };
+  } catch (err) {
+    console.error("[Resource Fulfillment] Unexpected error:", err);
+    return {
+      success: false,
+      fulfilled: false,
+      retryable: true,
+      code: "UNEXPECTED_ERROR",
+      error: err?.message || "An unexpected error occurred during resource fulfillment."
+    };
+  }
 }
+
+/**
+ * Authoritative, idempotent reconciliation for a server-side consultation order draft
+ * (`public.consultation_order_drafts`).
+ *
+ * Invariants:
+ * 1. Never marks a draft 'fulfilled' without authoritative evidence:
+ *    - Either BOTH a verified payment row in `public.payments` (status IN ('captured', 'paid'),
+ *      item_type = 'consultation', currency = 'INR', exact paise match) AND a confirmed booking
+ *      row in `public.bookings` (matching order_id, payment_id, and total_amount) already exist, OR
+ *    - An authoritative captured INR payment on Razorpay (`orders.fetch`, `orders.fetchPayments`,
+ *      `payments.fetch`) matching the authoritative product catalog paise price is verified and
+ *      atomically fulfilled via `fulfillConsultationPayment()`.
+ * 2. Never marks a draft 'expired' without authoritative evidence:
+ *    - Requires zero matching payment/booking in the database, AND
+ *    - Authoritative Razorpay `orders.fetch` and `orders.fetchPayments` must both succeed and
+ *      confirm the order is not 'paid' and has ZERO 'captured' or 'authorized' (in-flight) payments, AND
+ *    - Draft age (`nowMs - Date.parse(draft.created_at)`) must be >= `minExpiryAgeMs` (default 24 hours).
+ * 3. Safe and idempotent across repeated invocations.
+ *
+ * @param {{ orderId?: string, minExpiryAgeMs?: number, nowMs?: number }} [params]
+ */
+export async function reconcileConsultationOrderDraft({
+  orderId = "",
+  minExpiryAgeMs = 24 * 60 * 60 * 1000,
+  nowMs = Date.now()
+} = {}) {
+  const cleanOrderId = String(orderId || "").trim();
+  if (!cleanOrderId) {
+    return {
+      success: false,
+      retryable: false,
+      code: "INVALID_ORDER_ID",
+      error: "A valid razorpay_order_id is required for consultation draft reconciliation."
+    };
+  }
+
+  const supabaseServer = getSupabaseServerClient();
+  if (!supabaseServer) {
+    return {
+      success: false,
+      retryable: true,
+      code: "SERVICE_KEY_MISSING",
+      error: "Supabase service-role client is unavailable."
+    };
+  }
+
+  const { data: draftRecord, error: draftErr } = await supabaseServer
+    .from("consultation_order_drafts")
+    .select("*")
+    .eq("razorpay_order_id", cleanOrderId)
+    .maybeSingle();
+
+  if (draftErr) {
+    return {
+      success: false,
+      retryable: true,
+      code: "DATABASE_UNAVAILABLE",
+      error: draftErr.message || "Failed to query consultation_order_drafts."
+    };
+  }
+
+  if (!draftRecord) {
+    return {
+      success: false,
+      retryable: false,
+      code: "CONSULTATION_DRAFT_NOT_FOUND",
+      error: `No consultation_order_drafts row found for ${cleanOrderId}.`
+    };
+  }
+
+  const currentStatus = String(draftRecord.status || "").trim().toLowerCase();
+  if (currentStatus === "expired" || currentStatus === "cancelled") {
+    return {
+      success: true,
+      alreadyReconciled: true,
+      action: "noop_terminal",
+      status: currentStatus,
+      orderId: cleanOrderId
+    };
+  }
+
+  const draftProductId = String(draftRecord.product_id || "").trim();
+  if (!isValidUUID(draftProductId)) {
+    return {
+      success: false,
+      retryable: false,
+      code: "INVALID_PRODUCT_ID",
+      error: "Consultation draft contains an invalid product_id."
+    };
+  }
+
+  const { data: productRecord, error: productErr } = await supabaseServer
+    .from("consultation_products")
+    .select("*")
+    .eq("id", draftProductId)
+    .eq("active", true)
+    .maybeSingle();
+
+  if (productErr) {
+    return {
+      success: false,
+      retryable: true,
+      code: "DATABASE_UNAVAILABLE",
+      error: productErr.message || "Failed to query consultation_products."
+    };
+  }
+
+  if (!productRecord) {
+    return {
+      success: false,
+      retryable: false,
+      code: "PRODUCT_UNAVAILABLE",
+      error: `Consultation product (${draftProductId}) is inactive or not found.`
+    };
+  }
+
+  const basePaise = toPaiseStrict(productRecord.base_price);
+  const gstRate = productRecord.gst_rate != null ? Number(productRecord.gst_rate) : 0.18;
+  const expectedAmountInPaise = basePaise ? basePaise + Math.round(basePaise * gstRate) : null;
+  const draftAmountPaise = Number(draftRecord.amount_paise);
+
+  if (
+    !expectedAmountInPaise ||
+    expectedAmountInPaise <= 0 ||
+    !Number.isSafeInteger(draftAmountPaise) ||
+    draftAmountPaise !== expectedAmountInPaise
+  ) {
+    return {
+      success: false,
+      retryable: false,
+      code: "AMOUNT_MISMATCH",
+      error: "Consultation draft amount_paise does not match authoritative consultation product price."
+    };
+  }
+
+  // 1. Check authoritative database records (public.payments & public.bookings)
+  const [payLookup, bkgLookup] = await Promise.all([
+    supabaseServer
+      .from("payments")
+      .select("*")
+      .eq("razorpay_order_id", cleanOrderId)
+      .maybeSingle(),
+    supabaseServer
+      .from("bookings")
+      .select("*")
+      .eq("razorpay_order_id", cleanOrderId)
+      .maybeSingle()
+  ]);
+
+  if (payLookup.error || bkgLookup.error) {
+    return {
+      success: false,
+      retryable: true,
+      code: "DATABASE_UNAVAILABLE",
+      error: (payLookup.error || bkgLookup.error)?.message || "Failed to inspect payments/bookings during reconciliation."
+    };
+  }
+
+  const existingPayment = payLookup.data || null;
+  const existingBooking = bkgLookup.data || null;
+
+  const hasVerifiedDbPayment = Boolean(
+    existingPayment &&
+      String(existingPayment.razorpay_order_id || "").trim() === cleanOrderId &&
+      String(existingPayment.razorpay_payment_id || "").trim() !== "" &&
+      String(existingPayment.item_type || "").trim().toLowerCase() === "consultation" &&
+      String(existingPayment.currency || "").trim().toUpperCase() === "INR" &&
+      ["captured", "paid"].includes(String(existingPayment.status || "").trim().toLowerCase()) &&
+      toPaiseStrict(existingPayment.amount) === expectedAmountInPaise
+  );
+
+  const hasVerifiedDbBooking = Boolean(
+    existingBooking &&
+      String(existingBooking.razorpay_order_id || "").trim() === cleanOrderId &&
+      String(existingBooking.payment_id || "").trim() !== "" &&
+      ["confirmed", "reschedule_pending", "rescheduled", "completed"].includes(
+        String(existingBooking.status || "").trim().toLowerCase()
+      ) &&
+      toPaiseStrict(existingBooking.total_amount ?? existingBooking.amount) === expectedAmountInPaise
+  );
+
+  if (
+    hasVerifiedDbPayment &&
+    hasVerifiedDbBooking &&
+    String(existingPayment.razorpay_payment_id).trim() === String(existingBooking.payment_id).trim()
+  ) {
+    const verifiedPaymentId = String(existingPayment.razorpay_payment_id).trim();
+    if (
+      currentStatus === "fulfilled" &&
+      String(draftRecord.razorpay_payment_id || "").trim() === verifiedPaymentId
+    ) {
+      return {
+        success: true,
+        alreadyReconciled: true,
+        action: "noop_already_fulfilled",
+        status: "fulfilled",
+        orderId: cleanOrderId,
+        paymentId: verifiedPaymentId
+      };
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    const { error: syncErr } = await supabaseServer
+      .from("consultation_order_drafts")
+      .update({
+        status: "fulfilled",
+        razorpay_payment_id: verifiedPaymentId,
+        fulfilled_at: draftRecord.fulfilled_at || nowIso,
+        updated_at: nowIso
+      })
+      .eq("razorpay_order_id", cleanOrderId);
+
+    if (syncErr) {
+      return {
+        success: false,
+        retryable: true,
+        code: "DATABASE_UNAVAILABLE",
+        error: syncErr.message || "Failed to update consultation_order_drafts status."
+      };
+    }
+
+    return {
+      success: true,
+      alreadyReconciled: false,
+      action: "synchronized_fulfilled_from_db",
+      status: "fulfilled",
+      orderId: cleanOrderId,
+      paymentId: verifiedPaymentId
+    };
+  }
+
+  // 2. Query authoritative Razorpay gateway before fulfilling or expiring
+  const razorpay = getRazorpayClient();
+  if (!razorpay || typeof razorpay.orders?.fetch !== "function" || typeof razorpay.orders?.fetchPayments !== "function") {
+    return {
+      success: false,
+      retryable: true,
+      code: "GATEWAY_UNAVAILABLE",
+      error: "Razorpay client is unavailable for authoritative reconciliation."
+    };
+  }
+
+  let gatewayOrder;
+  let orderPaymentsResp;
+  try {
+    [gatewayOrder, orderPaymentsResp] = await Promise.all([
+      razorpay.orders.fetch(cleanOrderId),
+      razorpay.orders.fetchPayments(cleanOrderId)
+    ]);
+  } catch (gwErr) {
+    return {
+      success: false,
+      retryable: true,
+      code: "GATEWAY_FETCH_FAILED",
+      error: gwErr?.message || "Transient failure fetching order/payments from Razorpay during reconciliation."
+    };
+  }
+
+  if (!gatewayOrder || String(gatewayOrder.id || "").trim() !== cleanOrderId) {
+    return {
+      success: false,
+      retryable: true,
+      code: "GATEWAY_FETCH_FAILED",
+      error: "Authoritative order could not be verified on Razorpay."
+    };
+  }
+
+  const paymentItems = Array.isArray(orderPaymentsResp?.items)
+    ? orderPaymentsResp.items
+    : Array.isArray(orderPaymentsResp)
+    ? orderPaymentsResp
+    : [];
+
+  const capturedCandidate = paymentItems.find(
+    (p) =>
+      p &&
+      typeof p.id === "string" &&
+      p.id.trim() !== "" &&
+      String(p.status || "").trim().toLowerCase() === "captured" &&
+      (!p.order_id || String(p.order_id).trim() === cleanOrderId) &&
+      Number(p.amount) === expectedAmountInPaise
+  );
+
+  if (capturedCandidate) {
+    let authoritativePayment = capturedCandidate;
+    if (typeof razorpay.payments?.fetch === "function") {
+      try {
+        authoritativePayment = await razorpay.payments.fetch(String(capturedCandidate.id).trim());
+      } catch (payFetchErr) {
+        return {
+          success: false,
+          retryable: true,
+          code: "GATEWAY_FETCH_FAILED",
+          error: payFetchErr?.message || "Failed to fetch captured payment entity during reconciliation."
+        };
+      }
+    }
+
+    if (
+      !authoritativePayment ||
+      String(authoritativePayment.status || "").trim().toLowerCase() !== "captured" ||
+      String(authoritativePayment.order_id || "").trim() !== cleanOrderId ||
+      String(authoritativePayment.currency || "").trim().toUpperCase() !== "INR" ||
+      Number(authoritativePayment.amount) !== expectedAmountInPaise ||
+      Number(gatewayOrder.amount) !== expectedAmountInPaise
+    ) {
+      return {
+        success: false,
+        retryable: false,
+        code: "GATEWAY_INVARIANT_MISMATCH",
+        error: "Gateway payment failed authoritative status/order/currency/amount validation."
+      };
+    }
+
+    const cleanPaymentId = String(authoritativePayment.id).trim();
+    const fulfillment = await fulfillConsultationPayment({
+      userId: draftRecord.user_id || null,
+      bookingDetails: {
+        customerName: draftRecord.customer_name,
+        customerEmail: draftRecord.customer_email,
+        customerPhone: draftRecord.customer_phone || "",
+        businessName: draftRecord.business_name || "",
+        website: draftRecord.website || "",
+        linkedin: draftRecord.linkedin || "",
+        primaryChallenge: draftRecord.primary_challenge || "",
+        desiredOutcome: draftRecord.desired_outcome || "",
+        date: draftRecord.booking_date,
+        time: draftRecord.booking_time
+      },
+      orderId: cleanOrderId,
+      paymentId: cleanPaymentId,
+      productId: productRecord.id,
+      amount: expectedAmountInPaise / 100,
+      currency: "INR"
+    });
+
+    if (!fulfillment.fulfilled) {
+      return {
+        success: false,
+        retryable: Boolean(fulfillment.retryable),
+        code: fulfillment.code || "FULFILLMENT_FAILED",
+        error: fulfillment.error || "Consultation fulfillment failed during reconciliation."
+      };
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    await supabaseServer
+      .from("consultation_order_drafts")
+      .update({
+        status: "fulfilled",
+        razorpay_payment_id: cleanPaymentId,
+        fulfilled_at: draftRecord.fulfilled_at || nowIso,
+        updated_at: nowIso
+      })
+      .eq("razorpay_order_id", cleanOrderId);
+
+    return {
+      success: true,
+      alreadyReconciled: Boolean(fulfillment.already_fulfilled),
+      action: "fulfilled_from_gateway",
+      status: "fulfilled",
+      orderId: cleanOrderId,
+      paymentId: cleanPaymentId
+    };
+  }
+
+  // 3. Check if any payment is in-flight ('authorized' / 'created') or order is marked 'paid' on gateway
+  const hasInFlightPayment = paymentItems.some((p) =>
+    ["captured", "authorized"].includes(String(p?.status || "").trim().toLowerCase())
+  );
+  const gatewayOrderStatus = String(gatewayOrder.status || "").trim().toLowerCase();
+
+  if (hasInFlightPayment || gatewayOrderStatus === "paid" || existingPayment || existingBooking) {
+    return {
+      success: true,
+      alreadyReconciled: false,
+      action: "still_pending_in_flight",
+      status: currentStatus || "pending",
+      orderId: cleanOrderId
+    };
+  }
+
+  // 4. Only mark 'expired' if authoritative gateway confirms unpaid/no-in-flight AND draft age >= minExpiryAgeMs
+  const createdAtMs = draftRecord.created_at ? Date.parse(draftRecord.created_at) : NaN;
+  const draftAgeMs = Number.isFinite(createdAtMs) ? nowMs - createdAtMs : 0;
+
+  if (draftAgeMs >= minExpiryAgeMs) {
+    const nowIso = new Date(nowMs).toISOString();
+    const { error: expErr } = await supabaseServer
+      .from("consultation_order_drafts")
+      .update({
+        status: "expired",
+        updated_at: nowIso
+      })
+      .eq("razorpay_order_id", cleanOrderId);
+
+    if (expErr) {
+      return {
+        success: false,
+        retryable: true,
+        code: "DATABASE_UNAVAILABLE",
+        error: expErr.message || "Failed to update expired status on consultation_order_drafts."
+      };
+    }
+
+    return {
+      success: true,
+      alreadyReconciled: false,
+      action: "marked_expired",
+      status: "expired",
+      orderId: cleanOrderId
+    };
+  }
+
+  return {
+    success: true,
+    alreadyReconciled: false,
+    action: "still_pending",
+    status: currentStatus || "pending",
+    orderId: cleanOrderId
+  };
+}
+

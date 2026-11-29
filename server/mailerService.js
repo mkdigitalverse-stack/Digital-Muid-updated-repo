@@ -179,6 +179,92 @@ async function recordEmailLog({
 }
 
 /**
+ * Classifies an email delivery failure as either transient (retryable via webhook/queue)
+ * or permanent (non-retryable via identical webhook payload, requiring manual/out-of-band recovery).
+ *
+ * @param {any} err
+ * @returns {{ retryable: boolean, failureClass: 'transient' | 'permanent', errorCode: string, errorMessage: string }}
+ */
+export function classifyEmailDeliveryFailure(err) {
+  const rawName = String(err?.name || err?.code || "").trim();
+  const normalizedCode = rawName.toLowerCase();
+  const status = Number(err?.statusCode || err?.status || 0);
+  const message = String(err?.message || err || "Email delivery failed.").trim();
+
+  if (
+    normalizedCode === "guest_token_missing" ||
+    normalizedCode === "guest_download_link_missing"
+  ) {
+    return {
+      retryable: true,
+      failureClass: "transient",
+      errorCode: rawName.toUpperCase(),
+      errorMessage: message
+    };
+  }
+
+  const isPermanentStatus = status === 400 || status === 403 || status === 404 || status === 422;
+  const isPermanentCode = /^(validation_error|invalid_parameter|missing_required_field|invalid_to_address|invalid_from_address|domain_not_verified|not_found|invalid_recipient_email|missing_recipient_email)$/i.test(
+    rawName
+  );
+  const isPermanentMessage =
+    /invalid.*(email|recipient|to address)|recipient.*(suppressed|bounced|unsubscribed)|missing or malformed|malformed email|domain.*not verified/i.test(
+      message
+    );
+
+  if (isPermanentStatus || isPermanentCode || isPermanentMessage) {
+    return {
+      retryable: false,
+      failureClass: "permanent",
+      errorCode: rawName ? rawName.toUpperCase() : "EMAIL_PERMANENT_REJECTION",
+      errorMessage: message
+    };
+  }
+
+  return {
+    retryable: true,
+    failureClass: "transient",
+    errorCode: rawName ? rawName.toUpperCase() : "EMAIL_TRANSIENT_FAILURE",
+    errorMessage: message
+  };
+}
+
+/**
+ * Persists a durable email recovery alert in public.email_logs when an email cannot be
+ * dispatched after payment fulfillment (e.g., unresolvable recipient address or permanent rejection).
+ */
+export async function recordEmailFailureRecoveryAlert({
+  paymentId,
+  orderId,
+  recipientEmail,
+  templateType,
+  errorMessage,
+  retryable = false,
+  errorCode = "EMAIL_RECOVERY_REQUIRED",
+  metadata = {}
+}) {
+  const failureClass = retryable ? "transient" : "permanent";
+  console.error(
+    `[Mailer Service] ALERT (${failureClass}): Durable email recovery logged for payment=${paymentId}, template=${templateType}, code=${errorCode}: ${errorMessage}`
+  );
+  await recordEmailLog({
+    paymentId,
+    orderId,
+    recipientEmail: recipientEmail || "unknown",
+    templateType,
+    status: "failed",
+    errorMessage,
+    metadata: {
+      ...metadata,
+      retryable: Boolean(retryable),
+      failureClass,
+      requiresManualRecovery: !retryable,
+      errorCode
+    }
+  });
+}
+
+/**
  * Dispatches a Course Access & Payment Confirmation Email.
  *
  * @param {object} params
@@ -213,9 +299,24 @@ export async function sendCourseAccessEmail({
       recipientEmail: recipient || "unknown",
       templateType,
       status: "failed",
-      errorMessage: "Recipient email is missing or malformed."
+      errorMessage: "Recipient email is missing or malformed.",
+      metadata: {
+        courseTitle,
+        amount,
+        retryable: false,
+        failureClass: "permanent",
+        requiresManualRecovery: true,
+        errorCode: "INVALID_RECIPIENT_EMAIL"
+      }
     });
-    return { success: false, error: "Invalid recipient email address." };
+    return {
+      success: false,
+      retryable: false,
+      permanentFailure: true,
+      recoveryRecorded: true,
+      code: "INVALID_RECIPIENT_EMAIL",
+      error: "Invalid recipient email address."
+    };
   }
 
   // Idempotency Check
@@ -373,6 +474,7 @@ export async function sendCourseAccessEmail({
     });
 
     if (error) {
+      const classified = classifyEmailDeliveryFailure(error);
       console.error("[Mailer Service] Resend API rejected course email:", error);
       await recordEmailLog({
         paymentId,
@@ -381,9 +483,23 @@ export async function sendCourseAccessEmail({
         templateType,
         status: "failed",
         errorMessage: error.message || JSON.stringify(error),
-        metadata: { courseTitle, amount }
+        metadata: {
+          courseTitle,
+          amount,
+          retryable: classified.retryable,
+          failureClass: classified.failureClass,
+          requiresManualRecovery: !classified.retryable,
+          errorCode: classified.errorCode
+        }
       });
-      return { success: false, error: error.message };
+      return {
+        success: false,
+        retryable: classified.retryable,
+        permanentFailure: !classified.retryable,
+        recoveryRecorded: true,
+        code: classified.errorCode,
+        error: error.message
+      };
     }
 
     console.log(`[Mailer Service] Course access email successfully dispatched to ${recipient} (id: ${data?.id})`);
@@ -399,6 +515,7 @@ export async function sendCourseAccessEmail({
 
     return { success: true, messageId: data?.id };
   } catch (err) {
+    const classified = classifyEmailDeliveryFailure(err);
     console.error("[Mailer Service] Unexpected exception sending course email:", err);
     await recordEmailLog({
       paymentId,
@@ -407,9 +524,22 @@ export async function sendCourseAccessEmail({
       templateType,
       status: "failed",
       errorMessage: err?.message || "Unexpected exception during send.",
-      metadata: { courseTitle }
+      metadata: {
+        courseTitle,
+        retryable: classified.retryable,
+        failureClass: classified.failureClass,
+        requiresManualRecovery: !classified.retryable,
+        errorCode: classified.errorCode
+      }
     });
-    return { success: false, error: err?.message };
+    return {
+      success: false,
+      retryable: classified.retryable,
+      permanentFailure: !classified.retryable,
+      recoveryRecorded: true,
+      code: classified.errorCode,
+      error: err?.message
+    };
   }
 }
 
@@ -590,9 +720,24 @@ export async function sendConsultationConfirmationEmail({
       recipientEmail: recipient || "unknown",
       templateType,
       status: "failed",
-      errorMessage: "Recipient email is missing or malformed."
+      errorMessage: "Recipient email is missing or malformed.",
+      metadata: {
+        bookingCode,
+        amount,
+        retryable: false,
+        failureClass: "permanent",
+        requiresManualRecovery: true,
+        errorCode: "INVALID_RECIPIENT_EMAIL"
+      }
     });
-    return { success: false, error: "Invalid recipient email address." };
+    return {
+      success: false,
+      retryable: false,
+      permanentFailure: true,
+      recoveryRecorded: true,
+      code: "INVALID_RECIPIENT_EMAIL",
+      error: "Invalid recipient email address."
+    };
   }
 
   // Idempotency Check
@@ -677,7 +822,14 @@ export async function sendConsultationConfirmationEmail({
       templateType,
       status: "skipped",
       errorMessage: "RESEND_API_KEY is not configured on the server.",
-      metadata: { bookingCode, bookingDate, bookingTime, amount }
+      metadata: {
+        bookingCode,
+        bookingDate,
+        bookingTime,
+        amount,
+        hasIcsAttachment: Boolean(icsBuffer && icsBuffer.length > 0),
+        hasInvoicePdfAttachment: Boolean(invoiceBuffer && invoiceBuffer.length > 0)
+      }
     });
     return { success: true, skipped: true, reason: "PROVIDER_NOT_CONFIGURED" };
   }
@@ -692,6 +844,7 @@ export async function sendConsultationConfirmationEmail({
     });
 
     if (error) {
+      const classified = classifyEmailDeliveryFailure(error);
       console.error("[Mailer Service] Resend API rejected consultation confirmation:", error);
       await recordEmailLog({
         paymentId,
@@ -700,9 +853,23 @@ export async function sendConsultationConfirmationEmail({
         templateType,
         status: "failed",
         errorMessage: error.message || JSON.stringify(error),
-        metadata: { bookingCode, amount }
+        metadata: {
+          bookingCode,
+          amount,
+          retryable: classified.retryable,
+          failureClass: classified.failureClass,
+          requiresManualRecovery: !classified.retryable,
+          errorCode: classified.errorCode
+        }
       });
-      return { success: false, error: error.message };
+      return {
+        success: false,
+        retryable: classified.retryable,
+        permanentFailure: !classified.retryable,
+        recoveryRecorded: true,
+        code: classified.errorCode,
+        error: error.message
+      };
     }
 
     console.log(`[Mailer Service] Consultation confirmation successfully dispatched to ${recipient} (id: ${data?.id})`);
@@ -718,6 +885,7 @@ export async function sendConsultationConfirmationEmail({
 
     return { success: true, messageId: data?.id };
   } catch (err) {
+    const classified = classifyEmailDeliveryFailure(err);
     console.error("[Mailer Service] Unexpected exception sending consultation confirmation:", err);
     await recordEmailLog({
       paymentId,
@@ -726,9 +894,22 @@ export async function sendConsultationConfirmationEmail({
       templateType,
       status: "failed",
       errorMessage: err?.message || "Unexpected exception during send.",
-      metadata: { bookingCode }
+      metadata: {
+        bookingCode,
+        retryable: classified.retryable,
+        failureClass: classified.failureClass,
+        requiresManualRecovery: !classified.retryable,
+        errorCode: classified.errorCode
+      }
     });
-    return { success: false, error: err?.message };
+    return {
+      success: false,
+      retryable: classified.retryable,
+      permanentFailure: !classified.retryable,
+      recoveryRecorded: true,
+      code: classified.errorCode,
+      error: err?.message
+    };
   }
 }
 
@@ -904,7 +1085,8 @@ export async function sendResourceDeliveryEmail({
   currency = "INR",
   orderId,
   paymentId,
-  invoiceToken = null
+  invoiceToken = null,
+  resourceAccessToken = null
 }) {
   const templateType = "resource_delivery";
   const recipient = (to || "").trim();
@@ -917,9 +1099,24 @@ export async function sendResourceDeliveryEmail({
       recipientEmail: recipient || "unknown",
       templateType,
       status: "failed",
-      errorMessage: "Recipient email is missing or malformed."
+      errorMessage: "Recipient email is missing or malformed.",
+      metadata: {
+        resourceTitle,
+        amount,
+        retryable: false,
+        failureClass: "permanent",
+        requiresManualRecovery: true,
+        errorCode: "INVALID_RECIPIENT_EMAIL"
+      }
     });
-    return { success: false, error: "Invalid recipient email address." };
+    return {
+      success: false,
+      retryable: false,
+      permanentFailure: true,
+      recoveryRecorded: true,
+      code: "INVALID_RECIPIENT_EMAIL",
+      error: "Invalid recipient email address."
+    };
   }
 
   // Idempotency Check
@@ -962,8 +1159,12 @@ export async function sendResourceDeliveryEmail({
     cleanResSlug === RESOURCE_BUNDLE_SLUG;
   const canonicalTokenResourceId = isBundleTarget ? RESOURCE_BUNDLE_ID : cleanResId;
 
-  let generatedGuestToken = null;
-  if (shouldMintGuestToken && canonicalTokenResourceId && orderId && paymentId) {
+  let generatedGuestToken =
+    typeof resourceAccessToken === "string" && resourceAccessToken.trim()
+      ? resourceAccessToken.trim()
+      : null;
+
+  if (shouldMintGuestToken && !generatedGuestToken && canonicalTokenResourceId && orderId && paymentId) {
     const tokenResult = tryGenerateGuestResourceToken({
       paymentId,
       orderId,
@@ -974,8 +1175,39 @@ export async function sendResourceDeliveryEmail({
     if (tokenResult.ok && tokenResult.token) {
       generatedGuestToken = tokenResult.token;
     } else if (tokenResult.error) {
-      console.warn("[Mailer Service] Guest resource token generation skipped:", tokenResult.error);
+      console.warn("[Mailer Service] Guest resource token generation failed:", tokenResult.error);
     }
+  }
+
+  // Never dispatch a guest resource delivery email without a usable signed download link
+  if (shouldMintGuestToken && !generatedGuestToken) {
+    const errMsg = "Guest resource access token could not be generated; refusing to send guest email without a signed download link.";
+    console.error(`[Mailer Service] ${errMsg}`);
+    await recordEmailLog({
+      paymentId,
+      orderId,
+      recipientEmail: recipient,
+      templateType,
+      status: "failed",
+      errorMessage: errMsg,
+      metadata: {
+        resourceTitle,
+        resourceId: canonicalTokenResourceId,
+        amount,
+        retryable: true,
+        failureClass: "transient",
+        requiresManualRecovery: false,
+        errorCode: "GUEST_TOKEN_MISSING"
+      }
+    });
+    return {
+      success: false,
+      retryable: true,
+      permanentFailure: false,
+      recoveryRecorded: true,
+      code: "GUEST_TOKEN_MISSING",
+      error: errMsg
+    };
   }
 
   const emailHtml = buildResourceDeliveryEmailHtml({
@@ -988,8 +1220,38 @@ export async function sendResourceDeliveryEmail({
     orderId,
     paymentId,
     invoiceToken,
-    resourceAccessToken: generatedGuestToken
+    resourceAccessToken: shouldMintGuestToken ? generatedGuestToken : null
   });
+
+  if (shouldMintGuestToken && !emailHtml.includes("resourceAccessToken=")) {
+    const errMsg = "Guest resource email HTML is missing signed download token parameter.";
+    console.error(`[Mailer Service] ${errMsg}`);
+    await recordEmailLog({
+      paymentId,
+      orderId,
+      recipientEmail: recipient,
+      templateType,
+      status: "failed",
+      errorMessage: errMsg,
+      metadata: {
+        resourceTitle,
+        resourceId: canonicalTokenResourceId,
+        amount,
+        retryable: true,
+        failureClass: "transient",
+        requiresManualRecovery: false,
+        errorCode: "GUEST_DOWNLOAD_LINK_MISSING"
+      }
+    });
+    return {
+      success: false,
+      retryable: true,
+      permanentFailure: false,
+      recoveryRecorded: true,
+      code: "GUEST_DOWNLOAD_LINK_MISSING",
+      error: errMsg
+    };
+  }
 
   const attachments = [];
   if (invoiceBuffer) {
@@ -1011,7 +1273,14 @@ export async function sendResourceDeliveryEmail({
       templateType,
       status: "skipped",
       errorMessage: "RESEND_API_KEY is not configured on the server.",
-      metadata: { resourceTitle, amount }
+      metadata: {
+        resourceTitle,
+        resourceId: canonicalTokenResourceId,
+        amount,
+        hasSignedGuestDownloadLink: Boolean(
+          generatedGuestToken && emailHtml.includes("resourceAccessToken=")
+        )
+      }
     });
     return { success: true, skipped: true, reason: "PROVIDER_NOT_CONFIGURED" };
   }
@@ -1026,6 +1295,7 @@ export async function sendResourceDeliveryEmail({
     });
 
     if (error) {
+      const classified = classifyEmailDeliveryFailure(error);
       console.error("[Mailer Service] Resend API rejected resource email:", error);
       await recordEmailLog({
         paymentId,
@@ -1034,9 +1304,23 @@ export async function sendResourceDeliveryEmail({
         templateType,
         status: "failed",
         errorMessage: error.message || JSON.stringify(error),
-        metadata: { resourceTitle, amount }
+        metadata: {
+          resourceTitle,
+          amount,
+          retryable: classified.retryable,
+          failureClass: classified.failureClass,
+          requiresManualRecovery: !classified.retryable,
+          errorCode: classified.errorCode
+        }
       });
-      return { success: false, error: error.message };
+      return {
+        success: false,
+        retryable: classified.retryable,
+        permanentFailure: !classified.retryable,
+        recoveryRecorded: true,
+        code: classified.errorCode,
+        error: error.message
+      };
     }
 
     console.log(`[Mailer Service] Resource delivery email successfully dispatched to ${recipient} (id: ${data?.id})`);
@@ -1052,6 +1336,7 @@ export async function sendResourceDeliveryEmail({
 
     return { success: true, messageId: data?.id };
   } catch (err) {
+    const classified = classifyEmailDeliveryFailure(err);
     console.error("[Mailer Service] Unexpected exception sending resource email:", err);
     await recordEmailLog({
       paymentId,
@@ -1060,9 +1345,22 @@ export async function sendResourceDeliveryEmail({
       templateType,
       status: "failed",
       errorMessage: err?.message || "Unexpected exception during send.",
-      metadata: { resourceTitle }
+      metadata: {
+        resourceTitle,
+        retryable: classified.retryable,
+        failureClass: classified.failureClass,
+        requiresManualRecovery: !classified.retryable,
+        errorCode: classified.errorCode
+      }
     });
-    return { success: false, error: err?.message };
+    return {
+      success: false,
+      retryable: classified.retryable,
+      permanentFailure: !classified.retryable,
+      recoveryRecorded: true,
+      code: classified.errorCode,
+      error: err?.message
+    };
   }
 }
 
