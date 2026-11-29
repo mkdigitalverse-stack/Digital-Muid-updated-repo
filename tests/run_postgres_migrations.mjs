@@ -1,7 +1,8 @@
 /**
  * DIGITALMUID V4.3 — STANDALONE POSTGRESQL MIGRATION RUNNER (SAFETY HARDENED)
  * Dynamically discovers, validates, and applies all timestamped migration files
- * in strict chronological order with strict fail-closed database isolation guards.
+ * in strict chronological order with strict fail-closed database isolation guards
+ * and mandatory pre-connection test fixture validation.
  */
 
 import fs from "fs";
@@ -83,6 +84,12 @@ export async function runMigrations() {
   const safety = validateSafetyGuards(process.env);
   const migrationFiles = discoverAndValidateMigrations();
 
+  // Mandatory pre-connection fixture check (fails closed before creating or connecting client)
+  const fixturePath = path.resolve(process.cwd(), "tests/postgres_fixture.sql");
+  if (!fs.existsSync(fixturePath)) {
+    throw new Error(`SAFETY REJECTED: Mandatory test fixture not found at ${fixturePath}. Aborting before database connection.`);
+  }
+
   const client = new Client({ connectionString: safety.connectionString });
   
   try {
@@ -98,16 +105,11 @@ export async function runMigrations() {
     console.log("=== SAFETY GUARDS PASSED: DISPOSABLE TEST DATABASE VERIFIED ===");
     console.log(`Applying ${migrationFiles.length} migrations to isolated database...`);
 
-    await client.query(`SET LOCAL digitalmuid.expected_test_db = '${safety.expectedDbName}';`);
-
     // 1. Apply fixture
-    const fixturePath = path.resolve(process.cwd(), "tests/postgres_fixture.sql");
-    if (fs.existsSync(fixturePath)) {
-      console.log("Applying standalone test fixture...");
-      const fixtureSql = fs.readFileSync(fixturePath, "utf8");
-      await client.query(fixtureSql);
-      console.log("✅ Fixture applied successfully.");
-    }
+    console.log("Applying standalone test fixture...");
+    const fixtureSql = fs.readFileSync(fixturePath, "utf8");
+    await client.query(fixtureSql);
+    console.log("✅ Fixture applied successfully.");
 
     // 2. Apply migrations in chronological order
     const migrationsDir = path.resolve(process.cwd(), "supabase/migrations");

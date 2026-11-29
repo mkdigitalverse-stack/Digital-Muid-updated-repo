@@ -1,6 +1,7 @@
 -- ==============================================================================
 -- DIGITALMUID V4.3 — STANDALONE POSTGRESQL TEST FIXTURE (POSTGRES 15+)
--- Creates minimal Supabase-compatible auth schema, extensions, roles, and base tables.
+-- Creates minimal Supabase-compatible auth schema, extensions, roles, base tables,
+-- and Supabase Auth helper functions (auth.uid(), auth.jwt(), auth.role()).
 -- ==============================================================================
 
 SET client_min_messages TO WARNING;
@@ -49,3 +50,20 @@ VALUES
     ('10000000-0000-4000-8000-000000000001', 'student1@example.com', '{"full_name": "Aarav Sharma"}'::jsonb, '{}'::jsonb),
     ('20000000-0000-4000-8000-000000000002', 'student2@example.com', '{"full_name": "Priya Verma"}'::jsonb, '{}'::jsonb)
 ON CONFLICT (id) DO NOTHING;
+
+-- 5. Supabase Auth Helper Functions for Isolated Testing (Dual convention support for jwt claims)
+CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid AS $$
+  SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+$$ LANGUAGE sql STABLE;
+
+CREATE OR REPLACE FUNCTION auth.jwt() RETURNS jsonb AS $$
+  SELECT COALESCE(
+    NULLIF(current_setting('request.jwt.claims', true), ''),
+    NULLIF(current_setting('request.jwt.claim', true), ''),
+    '{}'
+  )::jsonb;
+$$ LANGUAGE sql STABLE;
+
+CREATE OR REPLACE FUNCTION auth.role() RETURNS text AS $$
+  SELECT COALESCE(NULLIF(current_setting('request.jwt.claim.role', true), ''), 'anon');
+$$ LANGUAGE sql STABLE;

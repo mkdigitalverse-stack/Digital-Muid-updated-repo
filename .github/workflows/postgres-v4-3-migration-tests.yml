@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - 'supabase/**'
+      - 'tests/**'
       - '.github/workflows/postgres-v4-3-migration-tests.yml'
       - 'package.json'
       - 'package-lock.json'
@@ -32,14 +33,14 @@ jobs:
           --health-timeout=5s
           --health-retries=10
 
-    # Workflow-enforced locality: runner connects ONLY to loopback 127.0.0.1:5432 (Docker service port mapping).
-    # Inside the container, SQL bootstrap additionally permits private Docker bridge IPs (RFC1918/ULA)
-    # alongside loopback/Unix socket, while the Node runner requires loopback PGHOST explicitly.
     env:
       PGHOST: 127.0.0.1
       PGPORT: 5432
       PGUSER: postgres
       PGPASSWORD: ci_ephemeral_disposable_pg17_password
+      DIGITALMUID_TEST_DATABASE_APPROVED: "true"
+      DIGITALMUID_TEST_DATABASE_NAME: "digitalmuid_v43_isolated_test"
+      POSTGRES_URL: "postgres://postgres:ci_ephemeral_disposable_pg17_password@127.0.0.1:5432/digitalmuid_v43_isolated_test"
 
     steps:
       - name: Mask ephemeral CI database password
@@ -54,6 +55,11 @@ jobs:
           node-version: '20'
           cache: 'npm'
 
+      - name: Install existing npm dependencies
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+
       - name: Install PostgreSQL 17 client tools
         run: |
           set -euo pipefail
@@ -63,62 +69,38 @@ jobs:
           sudo apt-get install -y postgresql-client-17
           psql --version
 
-      - name: Verify and discover chronological migration files
+      - name: Run JavaScript-only safety checks before migration execution
         run: |
           set -euo pipefail
-          echo "Discovered chronological migrations:"
-          MIGRATION_LIST=$(find supabase/migrations -maxdepth 1 -type f -name '*.sql' | LC_ALL=C sort)
-          if [ -z "$MIGRATION_LIST" ]; then
-            echo "::error::No migration files found under supabase/migrations."
-            exit 1
-          fi
-          echo "$MIGRATION_LIST"
-          COUNT=$(echo "$MIGRATION_LIST" | wc -l)
-          echo "Total discovered migrations: $COUNT"
+          npx tsx tests/postgres_safety_guard_test.mjs
 
-      - name: Initialize disposable DB and replay all discovered migrations chronologically
+      - name: Create isolated disposable test database
         run: |
           set -euo pipefail
-          CI_DB="digitalmuid_ci_chronological_replay"
-          export PGDATABASE="$CI_DB"
-          dropdb --if-exists "$CI_DB"
-          createdb "$CI_DB"
+          dropdb --if-exists digitalmuid_v43_isolated_test
+          createdb digitalmuid_v43_isolated_test
 
-          echo "=== Step 1: Applying minimal CI prerequisites bootstrap ==="
-          bootstrap_rc=0
-          psql --echo-errors -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -d "$CI_DB" -f supabase/tests/ci_bootstrap_prerequisites.sql || bootstrap_rc=$?
-          if [ "$bootstrap_rc" -ne 0 ]; then
-            echo "::error file=supabase/tests/ci_bootstrap_prerequisites.sql::Bootstrap step failed for supabase/tests/ci_bootstrap_prerequisites.sql (psql exit status: ${bootstrap_rc})"
-            exit "$bootstrap_rc"
-          fi
-
-          echo "=== Step 2: Replaying chronological migrations (no global -1 wrapper) ==="
-          find supabase/migrations -maxdepth 1 -type f -name '*.sql' | LC_ALL=C sort | while IFS= read -r migration_file; do
-            [ -n "$migration_file" ] || continue
-            echo "Applying migration: $migration_file"
-            # Execute without --single-transaction so CONCURRENTLY statements run cleanly
-            migration_rc=0
-            psql --echo-errors -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -d "$CI_DB" -f "$migration_file" < /dev/null || migration_rc=$?
-            if [ "$migration_rc" -ne 0 ]; then
-              echo "::error file=${migration_file}::Migration replay failed for ${migration_file} (psql exit status: ${migration_rc})"
-              exit "$migration_rc"
-            fi
-          done
+      - name: Run Authoritative Node Migration Runner (applies fixture and all migrations chronologically)
+        run: |
+          set -euo pipefail
+          node tests/run_postgres_migrations.mjs
 
       - name: Run actual PostgreSQL RPC, privilege, precision & lifecycle integration tests
         run: |
           set -euo pipefail
-          CI_DB="digitalmuid_ci_chronological_replay"
-          psql -v ON_ERROR_STOP=1 -d "$CI_DB" -f supabase/tests/v4_3_postgres_integration_test.sql
+          psql -v ON_ERROR_STOP=1 -d digitalmuid_v43_isolated_test -f supabase/tests/v4_3_postgres_integration_test.sql
 
-      - name: Install npm devDependencies and run separate-connection concurrency tests
+      - name: Run separate-connection concurrency tests
         run: |
           set -euo pipefail
-          export PGDATABASE="digitalmuid_ci_chronological_replay"
-          npm ci --ignore-scripts
           node supabase/tests/v4_3_postgres_concurrency_test.mjs
 
-      - name: Run isolated static & mocked JS regression suites (kept separate from actual PG results)
+      - name: Run Transactional Runtime Tests (testing auth.uid(), auth.jwt(), auth.role(), and RLS)
+        run: |
+          set -euo pipefail
+          node tests/postgres_runtime_tests.mjs
+
+      - name: Run isolated static & mocked JS regression suites
         run: |
           set -euo pipefail
           node tests/ci_harness_regression_test.js
@@ -126,8 +108,8 @@ jobs:
           node tests/v4_3_remediation_regression_test.js
           node tests/v4_3_unified_migration_audit_test.js
 
-      - name: Always drop disposable test database
+      - name: Always destroy disposable test database
         if: always()
         run: |
           set -euo pipefail
-          dropdb --if-exists "digitalmuid_ci_chronological_replay"
+          dropdb --if-exists digitalmuid_v43_isolated_test
