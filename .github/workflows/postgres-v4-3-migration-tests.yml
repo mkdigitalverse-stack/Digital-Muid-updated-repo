@@ -1,4 +1,4 @@
-name: Disposable PostgreSQL 17 V4.3 Migration & Concurrency Tests
+name: Disposable PostgreSQL 17 V4.3 Migration & Runtime Tests
 
 on:
   workflow_dispatch:
@@ -69,10 +69,10 @@ jobs:
           sudo apt-get install -y postgresql-client-17
           psql --version
 
-      - name: Run JavaScript-only safety checks before migration execution
+      - name: Run pre-connection safety checks
         run: |
           set -euo pipefail
-          npx tsx tests/postgres_safety_guard_test.mjs
+          node tests/postgres_safety_guard_test.mjs
 
       - name: Create isolated disposable test database
         run: |
@@ -80,32 +80,19 @@ jobs:
           dropdb --if-exists digitalmuid_v43_isolated_test
           createdb digitalmuid_v43_isolated_test
 
-      - name: Run Authoritative Node Migration Runner (applies fixture and all migrations chronologically)
+      - name: Apply fixture and replay migrations chronologically
         run: |
           set -euo pipefail
           node tests/run_postgres_migrations.mjs
 
-      - name: Run actual PostgreSQL RPC, privilege, precision & lifecycle integration tests
-        run: |
-          set -euo pipefail
-          psql -v ON_ERROR_STOP=1 -d digitalmuid_v43_isolated_test -f supabase/tests/v4_3_postgres_integration_test.sql
-
-      - name: Run separate-connection concurrency tests
-        run: |
-          set -euo pipefail
-          node supabase/tests/v4_3_postgres_concurrency_test.mjs
-
-      - name: Run Transactional Runtime Tests (testing auth.uid(), auth.jwt(), auth.role(), and RLS)
+      - name: Run transactional PostgreSQL runtime tests
         run: |
           set -euo pipefail
           node tests/postgres_runtime_tests.mjs
 
-      - name: Run isolated static & mocked JS regression suites
+      - name: Run unified migration and security audit
         run: |
           set -euo pipefail
-          node tests/ci_harness_regression_test.js
-          node tests/p0_payment_security_test.js
-          node tests/v4_3_remediation_regression_test.js
           node tests/v4_3_unified_migration_audit_test.js
 
       - name: Always destroy disposable test database

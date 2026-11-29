@@ -121,8 +121,10 @@ async function runRuntimeTests() {
     assert.equal(res.rows[0].cu, "authenticated");
     assert.equal(res.rows[0].bypass, false);
     
-    res = await client.query("SELECT has_table_privilege('authenticated', 'public.student_bookmarks', 'SELECT, INSERT, DELETE') AS priv;");
-    assert.equal(res.rows[0].priv, true, "Authenticated must have SELECT, INSERT, DELETE table privileges");
+    for (const priv of ["SELECT", "INSERT", "DELETE"]) {
+      res = await client.query(`SELECT has_table_privilege('authenticated', 'public.student_bookmarks', '${priv}') AS priv;`);
+      assert.equal(res.rows[0].priv, true, `Authenticated must have ${priv} table privilege`);
+    }
     await client.query("RESET ROLE;");
 
     // Test service_role effective role and BYPASSRLS
@@ -131,8 +133,10 @@ async function runRuntimeTests() {
     assert.equal(res.rows[0].cu, "service_role");
     assert.equal(res.rows[0].bypass, true);
 
-    res = await client.query("SELECT has_table_privilege('service_role', 'public.student_bookmarks', 'SELECT, INSERT, DELETE') AS priv;");
-    assert.equal(res.rows[0].priv, true, "service_role must have table privileges");
+    for (const priv of ["SELECT", "INSERT", "DELETE"]) {
+      res = await client.query(`SELECT has_table_privilege('service_role', 'public.student_bookmarks', '${priv}') AS priv;`);
+      assert.equal(res.rows[0].priv, true, `service_role must have ${priv} table privilege`);
+    }
     await client.query("RESET ROLE;");
     console.log("✅ Test 1.4 Passed.");
 
@@ -270,32 +274,38 @@ async function runRuntimeTests() {
     assert.equal(parseInt(res.rows[0].count, 10), 0, "User B must execute SELECT successfully and receive zero records for User A");
     console.log("✅ Test 2.2 Passed.");
 
-    // Test 2.3: Anon behavior under absence of table privileges (expecting SQLSTATE 42501)
-    console.log("Running Test 2.3: Anon table privilege restriction...");
+    // Test 2.3: Genuine Anon RLS filtering under temporary table privilege
+    console.log("Running Test 2.3: Anon RLS policy filtering with temporary SELECT privilege...");
+    // 1. Temporarily grant SELECT on public.student_bookmarks to anon within the existing transaction
+    await client.query("GRANT SELECT ON public.student_bookmarks TO anon;");
+
+    // 2. SET LOCAL ROLE anon
     await client.query("SET LOCAL ROLE anon;");
-    let anonPermissionDenied = false;
-    await client.query("SAVEPOINT sp_anon_select;");
-    try {
-      await client.query("SELECT * FROM public.student_bookmarks;");
-    } catch (err) {
-      if (err.code === "42501") {
-        anonPermissionDenied = true;
-      } else {
-        throw err;
-      }
-    } finally {
-      await client.query("ROLLBACK TO sp_anon_select;");
-    }
-    assert.ok(anonPermissionDenied, "Anon role must be denied access with SQLSTATE 42501 due to absence of table privileges");
-    
-    // Execute RESET ROLE before proceeding to service_role test as required
+
+    // 3. Ensure JWT subject and claims are missing or empty
+    await client.query("RESET request.jwt.claim;");
+    await client.query("RESET request.jwt.claims;");
+    await client.query("RESET request.jwt.claim.sub;");
+    await client.query("RESET request.jwt.claim.role;");
+
+    // 4. Execute SELECT COUNT(*) FROM public.student_bookmarks
+    res = await client.query("SELECT COUNT(*) AS count FROM public.student_bookmarks;");
+
+    // 5. Assert that zero rows are visible because of the existing RLS policy
+    // 6. Do not interpret SQLSTATE 42501 as an RLS filtering result
+    assert.equal(parseInt(res.rows[0].count, 10), 0, "Anon role with SELECT privilege must see 0 rows due to RLS filtering");
+
+    // 7. Reset the role and restore claim settings appropriately
     await client.query("RESET ROLE;");
+    await client.query("REVOKE SELECT ON public.student_bookmarks FROM anon;");
     console.log("✅ Test 2.3 Passed.");
 
     // Test 2.4: service_role cross-user visibility while JWT subject remains User B (proving actual RLS bypass)
     console.log("Running Test 2.4: service_role RLS bypass cross-user visibility...");
     await client.query("SET LOCAL ROLE service_role;");
+    await client.query(`SET LOCAL request.jwt.claims = '${userBJwt}';`);
     await client.query(`SET LOCAL request.jwt.claim.sub = '${user2Id}';`); // Subject remains User B
+    await client.query("SET LOCAL request.jwt.claim.role = 'authenticated';");
     res = await client.query("SELECT COUNT(*) AS count FROM public.student_bookmarks WHERE user_id = $1;", [user1Id]);
     assert.equal(parseInt(res.rows[0].count, 10), 1, "service_role must bypass RLS and view User A's record even when JWT subject is User B");
     console.log("✅ Test 2.4 Passed.");
