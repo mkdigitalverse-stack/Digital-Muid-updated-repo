@@ -1891,3 +1891,139 @@ export async function reconcileConsultationOrderDraft({
   };
 }
 
+/**
+ * Calculates authoritative product price based on pricing model (fixed, discounted, pwyw).
+ */
+export function calculateAuthoritativeProductPrice(product, customPrice = null) {
+  if (!product) return { price: 0, model: "fixed" };
+  const model = String(product.pricing_model || "fixed").trim().toLowerCase();
+  const basePrice = Number(product.price) || 0;
+  const offerPrice = product.offer_price != null ? Number(product.offer_price) : null;
+  const offerExpiresAt = product.offer_expires_at ? new Date(product.offer_expires_at).getTime() : null;
+  const isOfferActive = offerPrice != null && offerPrice >= 0 && (!offerExpiresAt || Date.now() <= offerExpiresAt);
+
+  if (model === "pwyw") {
+    const minPrice = Number(product.min_price) || 1;
+    const suggestedPrice = Number(product.suggested_price) || basePrice || minPrice;
+    const cleanCustom = customPrice != null ? Number(customPrice) : null;
+    const effective = cleanCustom != null && Number.isFinite(cleanCustom) && cleanCustom >= minPrice ? cleanCustom : suggestedPrice;
+    return {
+      price: effective,
+      model: "pwyw",
+      minPrice,
+      suggestedPrice
+    };
+  }
+
+  if (model === "discounted" && isOfferActive) {
+    return {
+      price: offerPrice,
+      model: "discounted",
+      originalPrice: basePrice,
+      discountPercentage: basePrice > 0 ? Math.round(((basePrice - offerPrice) / basePrice) * 100) : 0
+    };
+  }
+
+  return {
+    price: basePrice,
+    model: "fixed"
+  };
+}
+
+/**
+ * Validates and calculates discount for a coupon code.
+ */
+export async function validateAndApplyCoupon({
+  dbClient,
+  couponCode,
+  subtotal,
+  productId,
+  userId
+}) {
+  const cleanCode = String(couponCode || "").trim().toUpperCase();
+  if (!cleanCode || !dbClient) {
+    return { valid: false, discount: 0, error: "Invalid coupon code." };
+  }
+
+  try {
+    const { data: coupon, error } = await dbClient
+      .from("coupons")
+      .select("*")
+      .eq("code", cleanCode)
+      .eq("status", "active")
+      .maybeSingle();
+
+    if (error || !coupon) {
+      return { valid: false, discount: 0, error: "Coupon code not found or inactive." };
+    }
+
+    // Check expiry
+    if (coupon.expiry_date && Date.now() > new Date(coupon.expiry_date).getTime()) {
+      return { valid: false, discount: 0, error: "Coupon has expired." };
+    }
+    if (coupon.start_date && Date.now() < new Date(coupon.start_date).getTime()) {
+      return { valid: false, discount: 0, error: "Coupon is not yet active." };
+    }
+
+    // Check min order amount
+    const minOrder = Number(coupon.min_order_amount) || 0;
+    if (subtotal < minOrder) {
+      return { valid: false, discount: 0, error: `Minimum order amount of ₹${minOrder} required for this coupon.` };
+    }
+
+    // Check applicable products
+    const applicable = Array.isArray(coupon.applicable_products) ? coupon.applicable_products : [];
+    if (applicable.length > 0 && productId && !applicable.includes(String(productId))) {
+      return { valid: false, discount: 0, error: "This coupon is not valid for the selected product." };
+    }
+
+    // Check total redemption limit
+    if (coupon.total_redemption_limit != null && (Number(coupon.redemption_count) || 0) >= coupon.total_redemption_limit) {
+      return { valid: false, discount: 0, error: "Coupon redemption limit has been reached." };
+    }
+
+    // Check per-customer limit
+    if (userId && coupon.per_customer_limit != null) {
+      const { count } = await dbClient
+        .from("coupon_redemptions")
+        .select("id", { count: "exact", head: true })
+        .eq("coupon_id", coupon.id)
+        .eq("user_id", userId);
+
+      if ((count || 0) >= coupon.per_customer_limit) {
+        return { valid: false, discount: 0, error: "You have already reached the redemption limit for this coupon." };
+      }
+    }
+
+    // Calculate discount amount
+    let discount = 0;
+    const discountValue = Number(coupon.discount_value) || 0;
+    if (coupon.discount_type === "percentage") {
+      discount = (subtotal * discountValue) / 100;
+    } else {
+      discount = discountValue;
+    }
+
+    if (coupon.max_discount != null && discount > Number(coupon.max_discount)) {
+      discount = Number(coupon.max_discount);
+    }
+
+    if (discount > subtotal) {
+      discount = subtotal;
+    }
+
+    return {
+      valid: true,
+      couponId: coupon.id,
+      code: coupon.code,
+      discountType: coupon.discount_type,
+      discountValue: coupon.discount_value,
+      discountAmount: Math.round(discount * 100) / 100
+    };
+  } catch (err) {
+    console.error("[Coupon Validation] Error:", err);
+    return { valid: false, discount: 0, error: "Failed to validate coupon." };
+  }
+}
+
+
