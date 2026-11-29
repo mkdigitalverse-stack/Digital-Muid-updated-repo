@@ -1,0 +1,115 @@
+name: Disposable PostgreSQL 17 V4.3 Migration & Concurrency Tests
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'supabase/**'
+      - 'tests/**'
+      - '.github/workflows/postgres_tests.yml'
+      - 'package.json'
+      - 'package-lock.json'
+
+permissions:
+  contents: read
+
+jobs:
+  chronological-replay-postgres-17:
+    name: Chronological Migration Replay & Behavioral Tests (PG 17)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_ephemeral_disposable_pg17_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: 5432
+      PGUSER: postgres
+      PGPASSWORD: ci_ephemeral_disposable_pg17_password
+      DIGITALMUID_TEST_DATABASE_APPROVED: "true"
+      DIGITALMUID_TEST_DATABASE_NAME: "digitalmuid_v43_isolated_test"
+      POSTGRES_URL: "postgres://postgres:ci_ephemeral_disposable_pg17_password@127.0.0.1:5432/digitalmuid_v43_isolated_test"
+
+    steps:
+      - name: Mask ephemeral CI database password
+        run: echo "::add-mask::${PGPASSWORD}"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install existing npm dependencies
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+
+      - name: Install PostgreSQL 17 client tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-17
+          psql --version
+
+      - name: Run JavaScript-only safety checks before migration execution
+        run: |
+          set -euo pipefail
+          npx tsx tests/postgres_safety_guard_test.mjs
+
+      - name: Create isolated disposable test database
+        run: |
+          set -euo pipefail
+          dropdb --if-exists digitalmuid_v43_isolated_test
+          createdb digitalmuid_v43_isolated_test
+
+      - name: Run Authoritative Node Migration Runner (applies fixture and all migrations chronologically)
+        run: |
+          set -euo pipefail
+          node tests/run_postgres_migrations.mjs
+
+      - name: Run actual PostgreSQL RPC, privilege, precision & lifecycle integration tests
+        run: |
+          set -euo pipefail
+          psql -v ON_ERROR_STOP=1 -d digitalmuid_v43_isolated_test -f supabase/tests/v4_3_postgres_integration_test.sql
+
+      - name: Run separate-connection concurrency tests
+        run: |
+          set -euo pipefail
+          node supabase/tests/v4_3_postgres_concurrency_test.mjs
+
+      - name: Run Transactional Runtime Tests (testing auth.uid(), auth.jwt(), auth.role(), and RLS)
+        run: |
+          set -euo pipefail
+          node tests/postgres_runtime_tests.mjs
+
+      - name: Run isolated static & mocked JS regression suites
+        run: |
+          set -euo pipefail
+          node tests/ci_harness_regression_test.js
+          node tests/p0_payment_security_test.js
+          node tests/v4_3_remediation_regression_test.js
+          node tests/v4_3_unified_migration_audit_test.js
+
+      - name: Always destroy disposable test database
+        if: always()
+        run: |
+          set -euo pipefail
+          dropdb --if-exists digitalmuid_v43_isolated_test
