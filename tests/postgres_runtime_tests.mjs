@@ -2,7 +2,7 @@
  * DIGITALMUID V4.3 — POSTGRESQL TRANSACTIONAL RUNTIME TEST SCRIPT (SAFETY HARDENED)
  * Tests auth helper functions (auth.uid(), auth.jwt(), auth.role()) against missing/empty claims,
  * valid/invalid UUIDs, roles (anon, authenticated, service_role), effective database roles,
- * RLS multi-user isolation on public.student_bookmarks with explicit non-admin identities,
+ * RLS multi-user isolation on public.student_bookmarks with explicit non-admin identities (public.is_admin() === false),
  * strict UUID validation regex, robust rollback/client closure tracking, and top-level await.
  */
 
@@ -213,7 +213,7 @@ async function runRuntimeTests() {
     const user2Id = "20000000-0000-4000-8000-000000000002";
     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-    // Test 2.1: Authenticated User A INSERT & SELECT success with explicit non-admin identity and strict UUID validation
+    // Test 2.1: Authenticated User A INSERT & SELECT success with explicit non-admin identity & public.is_admin() === false assertion
     console.log("Running Test 2.1: Authenticated User A INSERT and SELECT...");
     await client.query("SET LOCAL ROLE authenticated;");
     await client.query("RESET request.jwt.claim;");
@@ -229,6 +229,10 @@ async function runRuntimeTests() {
     await client.query(`SET LOCAL request.jwt.claim.sub = '${user1Id}';`);
     await client.query("SET LOCAL request.jwt.claim.role = 'authenticated';");
     
+    // Explicitly assert public.is_admin() is false for User A
+    res = await client.query("SELECT public.is_admin() AS is_admin;");
+    assert.equal(res.rows[0].is_admin, false, "User A must not be recognized as admin");
+
     res = await client.query(`
       INSERT INTO public.student_bookmarks (user_id, content_type, content_id)
       VALUES ('${user1Id}', 'resource', 'res_a1')
@@ -243,7 +247,7 @@ async function runRuntimeTests() {
     assert.equal(res.rows[0].user_id, user1Id);
     console.log("✅ Test 2.1 Passed.");
 
-    // Test 2.2: Authenticated User B SELECT execution and RLS privacy isolation (zero rows for User A's record)
+    // Test 2.2: Authenticated User B SELECT execution and RLS privacy isolation (zero rows for User A's record) + public.is_admin() === false
     console.log("Running Test 2.2: Authenticated User B RLS isolation...");
     await client.query("RESET request.jwt.claim;");
     await client.query("RESET request.jwt.claims;");
@@ -258,6 +262,10 @@ async function runRuntimeTests() {
     await client.query(`SET LOCAL request.jwt.claim.sub = '${user2Id}';`);
     await client.query("SET LOCAL request.jwt.claim.role = 'authenticated';");
     
+    // Explicitly assert public.is_admin() is false for User B
+    res = await client.query("SELECT public.is_admin() AS is_admin;");
+    assert.equal(res.rows[0].is_admin, false, "User B must not be recognized as admin");
+
     res = await client.query("SELECT COUNT(*) AS count FROM public.student_bookmarks WHERE user_id = $1;", [user1Id]);
     assert.equal(parseInt(res.rows[0].count, 10), 0, "User B must execute SELECT successfully and receive zero records for User A");
     console.log("✅ Test 2.2 Passed.");
@@ -279,6 +287,9 @@ async function runRuntimeTests() {
       await client.query("ROLLBACK TO sp_anon_select;");
     }
     assert.ok(anonPermissionDenied, "Anon role must be denied access with SQLSTATE 42501 due to absence of table privileges");
+    
+    // Execute RESET ROLE before proceeding to service_role test as required
+    await client.query("RESET ROLE;");
     console.log("✅ Test 2.3 Passed.");
 
     // Test 2.4: service_role cross-user visibility while JWT subject remains User B (proving actual RLS bypass)
