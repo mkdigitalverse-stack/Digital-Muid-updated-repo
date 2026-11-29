@@ -541,26 +541,9 @@ export async function startServer() {
   return server;
 }
 
-const isDirectEntrypoint = (() => {
-  // CommonJS bundle execution (e.g. `node dist/server.cjs`)
-  if (typeof require === "function" && typeof module !== "undefined" && require.main === module) {
-    return true;
-  }
-  // ESM execution (e.g. `tsx server.ts`)
-  try {
-    const entryArg = process.argv[1];
-    if (entryArg) {
-      const base = path.basename(path.resolve(entryArg));
-      if (base === "server.ts" || base === "server.cjs" || base === "server.js") {
-        return true;
-      }
-    }
-  } catch {
-    // Ignore argv resolution errors
-  }
-  return false;
-})();
-
-if (isDirectEntrypoint) {
-  startServer();
+if (process.env.SKIP_SERVER_AUTOSTART !== "1") {
+  startServer().catch((error) => {
+    console.error("[Startup Error]", error);
+    process.exit(1);
+  });
 }

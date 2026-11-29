@@ -26,12 +26,13 @@ process.env.VITE_SUPABASE_ANON_KEY = "";
 process.env.RAZORPAY_KEY_ID = "";
 process.env.RAZORPAY_KEY_SECRET = "";
 process.env.RESEND_API_KEY = "";
+process.env.SKIP_SERVER_AUTOSTART = "1";
 
-import {
+const {
   createApp,
   evaluateProtectedAssetRequest,
   PROTECTED_ASSET_IDENTIFIERS,
-} from "../server.ts";
+} = await import("../server.ts");
 
 let passed = 0;
 let failed = 0;
@@ -400,10 +401,11 @@ async function main() {
   const cjsPort = (probeServer.address() as any).port;
   await new Promise<void>((resolve) => probeServer.close(() => resolve()));
 
+  const { SKIP_SERVER_AUTOSTART: _omitSkipAutostart, ...childBaseEnv } = process.env;
   const child = spawn(process.execPath, [distServerCjs], {
     cwd: process.cwd(),
     env: {
-      ...process.env,
+      ...childBaseEnv,
       NODE_ENV: "production",
       TEST_PORT: String(cjsPort),
       PORT: String(cjsPort),
