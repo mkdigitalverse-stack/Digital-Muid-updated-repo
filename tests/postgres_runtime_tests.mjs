@@ -45,9 +45,6 @@ async function runRuntimeTests() {
     await client.query("BEGIN;");
     transactionStarted = true;
 
-    // Grant test-only privileges to authenticated and service_role (anon intentionally excluded)
-    await client.query("GRANT SELECT, INSERT, DELETE ON public.student_bookmarks TO authenticated, service_role;");
-
     // ---------------------------------------------------------------------------
     // TEST SUITE 1: Auth Helper Functions (auth.uid(), auth.role(), auth.jwt())
     // ---------------------------------------------------------------------------
@@ -90,15 +87,20 @@ async function runRuntimeTests() {
     assert.ok(invalidUuidCaught, "Invalid UUID must trigger a type cast exception");
     console.log("✅ Test 1.3 Passed.");
 
-    // Test 1.4: Effective PostgreSQL roles and rolbypassrls verification
-    console.log("Running Test 1.4: Effective PostgreSQL roles and bypassrls...");
+    // Test 1.4: Effective PostgreSQL roles, rolbypassrls, and baseline migration privileges verification
+    console.log("Running Test 1.4: Effective PostgreSQL roles, bypassrls, and baseline migration privileges...");
     
-    // Test anon effective role
+    // Test anon effective role and baseline table privileges (no grants in migrations)
     await client.query("SET LOCAL ROLE anon;");
     res = await client.query("SELECT current_user AS cu, (SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user) AS bypass;");
     assert.equal(res.rows[0].cu, "anon");
     assert.equal(res.rows[0].bypass, false);
     
+    for (const priv of ["SELECT", "INSERT", "DELETE"]) {
+      res = await client.query(`SELECT has_table_privilege('anon', 'public.student_bookmarks', '${priv}') AS priv;`);
+      assert.equal(res.rows[0].priv, false, `Anon must not have baseline ${priv} privilege on student_bookmarks`);
+    }
+
     let anonHasSelect = true;
     await client.query("SAVEPOINT sp_anon_priv;");
     try {
@@ -115,7 +117,7 @@ async function runRuntimeTests() {
     assert.equal(anonHasSelect, false, "Anon must not have SELECT privilege on student_bookmarks");
     await client.query("RESET ROLE;");
 
-    // Test authenticated effective role
+    // Test authenticated effective role and baseline table privileges (no grants in migrations)
     await client.query("SET LOCAL ROLE authenticated;");
     res = await client.query("SELECT current_user AS cu, (SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user) AS bypass;");
     assert.equal(res.rows[0].cu, "authenticated");
@@ -123,11 +125,26 @@ async function runRuntimeTests() {
     
     for (const priv of ["SELECT", "INSERT", "DELETE"]) {
       res = await client.query(`SELECT has_table_privilege('authenticated', 'public.student_bookmarks', '${priv}') AS priv;`);
-      assert.equal(res.rows[0].priv, true, `Authenticated must have ${priv} table privilege`);
+      assert.equal(res.rows[0].priv, false, `Authenticated must not have baseline ${priv} table privilege before explicit grant`);
     }
+
+    let authHasSelect = true;
+    await client.query("SAVEPOINT sp_auth_priv;");
+    try {
+      await client.query("SELECT * FROM public.student_bookmarks LIMIT 1;");
+    } catch (err) {
+      if (err.code === "42501") {
+        authHasSelect = false;
+      } else {
+        throw err;
+      }
+    } finally {
+      await client.query("ROLLBACK TO sp_auth_priv;");
+    }
+    assert.equal(authHasSelect, false, "Authenticated must be denied SELECT at baseline (SQLSTATE 42501)");
     await client.query("RESET ROLE;");
 
-    // Test service_role effective role and BYPASSRLS
+    // Test service_role effective role, BYPASSRLS, and baseline table privileges (no grants in migrations)
     await client.query("SET LOCAL ROLE service_role;");
     res = await client.query("SELECT current_user AS cu, (SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user) AS bypass;");
     assert.equal(res.rows[0].cu, "service_role");
@@ -135,7 +152,7 @@ async function runRuntimeTests() {
 
     for (const priv of ["SELECT", "INSERT", "DELETE"]) {
       res = await client.query(`SELECT has_table_privilege('service_role', 'public.student_bookmarks', '${priv}') AS priv;`);
-      assert.equal(res.rows[0].priv, true, `service_role must have ${priv} table privilege`);
+      assert.equal(res.rows[0].priv, false, `service_role must not have baseline ${priv} table privilege before explicit grant`);
     }
     await client.query("RESET ROLE;");
     console.log("✅ Test 1.4 Passed.");
@@ -212,6 +229,9 @@ async function runRuntimeTests() {
     // ---------------------------------------------------------------------------
     // TEST SUITE 2: Row Level Security (RLS) & Multi-User Isolation
     // ---------------------------------------------------------------------------
+    // Baseline assertions verified that migrations did not grant discretionary table privileges.
+    // Apply minimum temporary test-only grants within the transaction to exercise RLS policy logic.
+    await client.query("GRANT SELECT, INSERT, DELETE ON public.student_bookmarks TO authenticated, service_role;");
 
     const user1Id = "10000000-0000-4000-8000-000000000001";
     const user2Id = "20000000-0000-4000-8000-000000000002";
