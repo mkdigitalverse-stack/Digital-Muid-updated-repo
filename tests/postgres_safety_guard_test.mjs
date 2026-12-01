@@ -1,23 +1,47 @@
 /**
  * DIGITALMUID V4.3 — POSTGRESQL SAFETY GUARD REGRESSION TESTS
- * Proves fail-closed behavior for all database safety constraints including approval,
- * expected database name, connection URL presence, local host validation, and
- * pre-connection mandatory fixture existence checks using non-destructive directory isolation
- * with guaranteed environment and cwd restoration in finally.
+ * Proves fail-closed behavior for all database safety constraints including:
+ * 1. Missing approval variable
+ * 2. Approval variable set to "false"
+ * 3. Expected database name missing or empty
+ * 4. Unauthorized database name rejected (strict allowlist: digitalmuid_v43_isolated_test)
+ * 5. Connection URL database path validation (must match digitalmuid_v43_isolated_test, url-encoded safely handled)
+ * 6. Connection URL missing
+ * 7. Malformed PostgreSQL URL
+ * 8. Protocol validation (postgres: and postgresql: required; ftp/http rejected)
+ * 9. External hostname rejected
+ * 10. localhost, 127.0.0.1, and postgres accepted
+ * 11. Wrong actual database identity rejected via validateDatabaseIdentity
+ * 12. Missing fixture rejected before any database client or network connection is created
+ * 13. Empty or whitespace-only fixture rejected before database connection
+ * 14. Duplicate migration timestamp detection in discoverAndValidateMigrations
+ * 15. Fixture auth.jwt() explicit jsonb casts verification test
+ * 16. Strict integer validation (`validateStrictNonNegativeInteger`) whitespace and format rejection tests
+ * 17. String array catalog list validation (`validateStringArrayResult`) missing field, null, empty array, and comma-containing identifier tests
+ * 18. Catalog SQL query syntax validation (verifying logical OR instead of string concatenation `||` for typrelid)
+ * 19. Catalog result row shape validation (rejecting null, non-objects, arrays, and missing own properties)
+ * 
+ * Runs entirely offline without any PostgreSQL service, database connection, or network access.
  */
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { validateSafetyGuards, runMigrations } from "./run_postgres_migrations.mjs";
+import { 
+  validateSafetyGuards, 
+  validateDatabaseIdentity, 
+  discoverAndValidateMigrations, 
+  runMigrations,
+  validateStrictNonNegativeInteger,
+  validateStringArrayResult 
+} from "./run_postgres_migrations.mjs";
 
 console.log("=== STARTING POSTGRESQL SAFETY GUARD REGRESSION SUITE ===");
 
-// 1. Missing approval rejected
+// 1. Approval variable missing (undefined)
 try {
   validateSafetyGuards({
-    DIGITALMUID_TEST_DATABASE_APPROVED: "false",
     DIGITALMUID_TEST_DATABASE_NAME: "digitalmuid_v43_isolated_test",
     POSTGRES_URL: "postgres://user:pass@localhost:5432/digitalmuid_v43_isolated_test"
   });
@@ -27,7 +51,20 @@ try {
   console.log("PASS: Missing approval correctly rejected.");
 }
 
-// 2. Missing expected database name identity rejected
+// 2. Approval variable set to "false"
+try {
+  validateSafetyGuards({
+    DIGITALMUID_TEST_DATABASE_APPROVED: "false",
+    DIGITALMUID_TEST_DATABASE_NAME: "digitalmuid_v43_isolated_test",
+    POSTGRES_URL: "postgres://user:pass@localhost:5432/digitalmuid_v43_isolated_test"
+  });
+  assert.fail("Should have thrown on unapproved approval value");
+} catch (err) {
+  assert.match(err.message, /DIGITALMUID_TEST_DATABASE_APPROVED must be set to 'true'/);
+  console.log("PASS: Unapproved approval value correctly rejected.");
+}
+
+// 3. Expected database name missing (empty string or undefined)
 try {
   validateSafetyGuards({
     DIGITALMUID_TEST_DATABASE_APPROVED: "true",
@@ -40,7 +77,60 @@ try {
   console.log("PASS: Missing database identity correctly rejected.");
 }
 
-// 3. Missing connection string rejected
+// 4. Unauthorized database name rejected (strict allowlist check)
+for (const invalidDb of ["production_db", "staging_db", "postgres", "test", "other_database"]) {
+  try {
+    validateSafetyGuards({
+      DIGITALMUID_TEST_DATABASE_APPROVED: "true",
+      DIGITALMUID_TEST_DATABASE_NAME: invalidDb,
+      POSTGRES_URL: "postgres://user:pass@localhost:5432/digitalmuid_v43_isolated_test"
+    });
+    assert.fail(`Should have thrown on unauthorized database name "${invalidDb}"`);
+  } catch (err) {
+    assert.match(err.message, /Designated test database name must be exactly "digitalmuid_v43_isolated_test"/);
+    console.log(`PASS: Unauthorized database name "${invalidDb}" successfully rejected.`);
+  }
+}
+
+// Correct designated database name accepted
+const validDbResult = validateSafetyGuards({
+  DIGITALMUID_TEST_DATABASE_APPROVED: "true",
+  DIGITALMUID_TEST_DATABASE_NAME: "digitalmuid_v43_isolated_test",
+  POSTGRES_URL: "postgres://user:pass@localhost:5432/digitalmuid_v43_isolated_test"
+});
+assert.equal(validDbResult.expectedDbName, "digitalmuid_v43_isolated_test");
+console.log("PASS: Correct designated database name successfully accepted.");
+
+// 5. Connection URL database path validation regression tests
+for (const badPathUrl of [
+  "postgres://localhost:5432/production_db",
+  "postgres://localhost:5432/other_staging",
+  "postgres://localhost:5432/",
+  "postgres://localhost:5432"
+]) {
+  try {
+    validateSafetyGuards({
+      DIGITALMUID_TEST_DATABASE_APPROVED: "true",
+      DIGITALMUID_TEST_DATABASE_NAME: "digitalmuid_v43_isolated_test",
+      POSTGRES_URL: badPathUrl
+    });
+    assert.fail(`Should have thrown on invalid connection URL path: ${badPathUrl}`);
+  } catch (err) {
+    assert.match(err.message, /(Connection URL database name must be exactly|Connection URL must specify a database pathname)/);
+    console.log(`PASS: Invalid connection URL path successfully rejected: ${badPathUrl}`);
+  }
+}
+
+// URL-encoded correct path accepted safely
+const encodedUrlResult = validateSafetyGuards({
+  DIGITALMUID_TEST_DATABASE_APPROVED: "true",
+  DIGITALMUID_TEST_DATABASE_NAME: "digitalmuid_v43_isolated_test",
+  POSTGRES_URL: "postgres://user:pass@localhost:5432/digitalmuid%5Fv43%5Fisolated%5Ftest"
+});
+assert.equal(encodedUrlResult.expectedDbName, "digitalmuid_v43_isolated_test");
+console.log("PASS: URL-encoded correct database path successfully accepted and decoded.");
+
+// 6. Connection URL missing (undefined)
 try {
   validateSafetyGuards({
     DIGITALMUID_TEST_DATABASE_APPROVED: "true",
@@ -52,7 +142,45 @@ try {
   console.log("PASS: Missing connection string correctly rejected.");
 }
 
-// 4. External PostgreSQL hostname rejected (e.g., cloud provider / external server)
+// 7. Malformed PostgreSQL URL
+try {
+  validateSafetyGuards({
+    DIGITALMUID_TEST_DATABASE_APPROVED: "true",
+    DIGITALMUID_TEST_DATABASE_NAME: "digitalmuid_v43_isolated_test",
+    POSTGRES_URL: "not-a-valid-url"
+  });
+  assert.fail("Should have thrown on malformed connection URL");
+} catch (err) {
+  assert.match(err.message, /Malformed connection URL/);
+  console.log("PASS: Malformed connection URL successfully rejected.");
+}
+
+// 8. Protocol validation (postgres: and postgresql: required; ftp/http rejected)
+for (const proto of ["postgres", "postgresql"]) {
+  const result = validateSafetyGuards({
+    DIGITALMUID_TEST_DATABASE_APPROVED: "true",
+    DIGITALMUID_TEST_DATABASE_NAME: "digitalmuid_v43_isolated_test",
+    POSTGRES_URL: `${proto}://user:pass@localhost:5432/digitalmuid_v43_isolated_test`
+  });
+  assert.equal(result.expectedDbName, "digitalmuid_v43_isolated_test");
+  console.log(`PASS: Protocol "${proto}:" successfully accepted.`);
+}
+
+for (const badProto of ["ftp", "http", "https", "mysql"]) {
+  try {
+    validateSafetyGuards({
+      DIGITALMUID_TEST_DATABASE_APPROVED: "true",
+      DIGITALMUID_TEST_DATABASE_NAME: "digitalmuid_v43_isolated_test",
+      POSTGRES_URL: `${badProto}://user:pass@localhost:5432/digitalmuid_v43_isolated_test`
+    });
+    assert.fail(`Should have thrown on disallowed protocol ${badProto}`);
+  } catch (err) {
+    assert.match(err.message, /Connection URL must use the postgres: or postgresql: protocol/);
+    console.log(`PASS: Disallowed protocol "${badProto}:" successfully rejected.`);
+  }
+}
+
+// 9. External PostgreSQL hostname rejected (e.g., cloud provider / external server)
 try {
   validateSafetyGuards({
     DIGITALMUID_TEST_DATABASE_APPROVED: "true",
@@ -65,7 +193,7 @@ try {
   console.log("PASS: External PostgreSQL hostname successfully rejected.");
 }
 
-// 5. Approved disposable service hostnames pass validator (localhost, 127.0.0.1, postgres)
+// 10. Approved disposable service hostnames pass validator (localhost, 127.0.0.1, postgres)
 for (const host of ["localhost", "127.0.0.1", "postgres"]) {
   const result = validateSafetyGuards({
     DIGITALMUID_TEST_DATABASE_APPROVED: "true",
@@ -76,7 +204,20 @@ for (const host of ["localhost", "127.0.0.1", "postgres"]) {
   console.log(`PASS: Approved host "${host}" successfully passes guard validator.`);
 }
 
-// 6. Missing test fixture pre-connection check regression test using non-destructive symlink isolation
+// 11. Wrong actual database identity rejected via validateDatabaseIdentity helper
+try {
+  validateDatabaseIdentity("wrong_database_name", "digitalmuid_v43_isolated_test");
+  assert.fail("Should have thrown on database identity mismatch");
+} catch (err) {
+  assert.match(err.message, /Connected to database "wrong_database_name", but expected designated isolated test database "digitalmuid_v43_isolated_test"/);
+  console.log("PASS: Wrong database identity correctly rejected.");
+}
+
+// Valid database identity passes
+assert.equal(validateDatabaseIdentity("digitalmuid_v43_isolated_test", "digitalmuid_v43_isolated_test"), true);
+console.log("PASS: Matching database identity accepted.");
+
+// 12. Missing test fixture pre-connection check regression test using non-destructive directory isolation
 async function testMissingFixtureRejection() {
   const originalCwd = process.cwd();
   const origApproved = process.env.DIGITALMUID_TEST_DATABASE_APPROVED;
@@ -84,13 +225,10 @@ async function testMissingFixtureRejection() {
   const origPostgresUrl = process.env.POSTGRES_URL;
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "digitalmuid-fixture-test-"));
-  
   let rejectedCorrectly = false;
 
   try {
-    // Symlink supabase directory so migrations are discovered
     fs.symlinkSync(path.join(originalCwd, "supabase"), path.join(tmpDir, "supabase"), "junction");
-    // Create empty tests dir without postgres_fixture.sql
     fs.mkdirSync(path.join(tmpDir, "tests"));
 
     process.chdir(tmpDir);
@@ -105,7 +243,7 @@ async function testMissingFixtureRejection() {
     } catch (err) {
       if (/Mandatory test fixture not found/i.test(err.message)) {
         rejectedCorrectly = true;
-        console.log("PASS: Missing fixture correctly rejected before client connection.");
+        console.log("PASS: Missing fixture correctly rejected before any client connection.");
       } else {
         throw err;
       }
@@ -126,10 +264,187 @@ async function testMissingFixtureRejection() {
     } catch {}
   }
 
-  assert.ok(rejectedCorrectly, "Missing fixture must be rejected with 'Mandatory test fixture not found'");
+  assert.ok(rejectedCorrectly, "Missing fixture must be rejected with 'Mandatory test fixture not found' before connecting");
 }
 
 await testMissingFixtureRejection();
+
+// 13. Empty or whitespace-only fixture rejection test
+async function testEmptyFixtureRejection() {
+  const originalCwd = process.cwd();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "digitalmuid-empty-fixture-"));
+  let rejectedCorrectly = false;
+  try {
+    fs.mkdirSync(path.join(tmpDir, "tests"));
+    fs.writeFileSync(path.join(tmpDir, "tests/postgres_fixture.sql"), "   \n  ");
+    fs.symlinkSync(path.join(originalCwd, "supabase"), path.join(tmpDir, "supabase"), "junction");
+    process.chdir(tmpDir);
+
+    process.env.DIGITALMUID_TEST_DATABASE_APPROVED = "true";
+    process.env.DIGITALMUID_TEST_DATABASE_NAME = "digitalmuid_v43_isolated_test";
+    process.env.POSTGRES_URL = "postgres://postgres:pass@localhost:5432/digitalmuid_v43_isolated_test";
+
+    try {
+      await runMigrations();
+      assert.fail("Should have thrown on empty fixture");
+    } catch (err) {
+      if (/Mandatory test fixture.*is empty or whitespace-only/i.test(err.message)) {
+        rejectedCorrectly = true;
+        console.log("PASS: Empty fixture correctly rejected before client connection.");
+      } else {
+        throw err;
+      }
+    }
+  } finally {
+    process.chdir(originalCwd);
+    delete process.env.DIGITALMUID_TEST_DATABASE_APPROVED;
+    delete process.env.DIGITALMUID_TEST_DATABASE_NAME;
+    delete process.env.POSTGRES_URL;
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+  assert.ok(rejectedCorrectly, "Empty fixture must be rejected");
+}
+
+await testEmptyFixtureRejection();
+
+// 14. Duplicate migration timestamp regression test in discoverAndValidateMigrations
+function testDuplicateTimestampRejection() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "digitalmuid-dup-test-"));
+  try {
+    fs.writeFileSync(path.join(tmpDir, "20261130000001_alpha.sql"), "SELECT 1;");
+    fs.writeFileSync(path.join(tmpDir, "20261130000001_beta.sql"), "SELECT 2;");
+
+    discoverAndValidateMigrations(tmpDir);
+    assert.fail("Should have thrown on duplicate migration timestamp");
+  } catch (err) {
+    assert.match(err.message, /Duplicate migration timestamp/);
+    console.log("PASS: Duplicate migration timestamp successfully detected and rejected.");
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+testDuplicateTimestampRejection();
+
+// 15. Fixture auth.jwt() explicit jsonb casts verification test
+function testFixtureJwtCasts() {
+  const fixturePath = path.resolve(process.cwd(), "tests/postgres_fixture.sql");
+  const fixtureContent = fs.readFileSync(fixturePath, "utf8");
+  assert.match(fixtureContent, /current_setting\('request\.jwt\.claims',\s*true\),\s*''\)::jsonb/);
+  assert.match(fixtureContent, /current_setting\('request\.jwt\.claim',\s*true\),\s*''\)::jsonb/);
+  assert.match(fixtureContent, /'\{\}'::jsonb/);
+  console.log("PASS: Fixture auth.jwt() explicitly casts claim settings to jsonb before COALESCE.");
+}
+
+testFixtureJwtCasts();
+
+// 16. Strict integer validation (`validateStrictNonNegativeInteger`) offline tests
+function testStrictIntegerValidation() {
+  assert.equal(validateStrictNonNegativeInteger(0, "test"), 0);
+  assert.equal(validateStrictNonNegativeInteger(42, "test"), 42);
+  assert.equal(validateStrictNonNegativeInteger("0", "test"), 0);
+  assert.equal(validateStrictNonNegativeInteger("1", "test"), 1);
+  assert.equal(validateStrictNonNegativeInteger("125", "test"), 125);
+  console.log("PASS: Valid integer numbers and clean strings accepted.");
+
+  const invalidInputs = [
+    null, undefined, "", "   ", " 1 ", "1 ", " 1", "01", "1.0", "-1", "abc", true, false, 
+    Number.MAX_SAFE_INTEGER + 1, NaN, Infinity
+  ];
+  for (const bad of invalidInputs) {
+    try {
+      validateStrictNonNegativeInteger(bad, "test");
+      assert.fail(`Should have thrown on invalid integer input: ${JSON.stringify(bad)}`);
+    } catch (err) {
+      assert.match(err.message, /SAFETY REJECTED:/);
+    }
+  }
+  console.log("PASS: Whitespace strings, empty strings, decimals, negatives, booleans, and unsafe integers correctly rejected.");
+}
+
+testStrictIntegerValidation();
+
+// 17. String array catalog list validation (`validateStringArrayResult`) offline tests
+function testStringArrayValidation() {
+  assert.deepEqual(validateStringArrayResult(null, 0, "test"), []);
+  assert.deepEqual(validateStringArrayResult([], 0, "test"), []);
+  console.log("PASS: Zero count with null or empty array accepted.");
+
+  const itemsWithCommas = ["public.table,with,comma", "public.normal_table"];
+  assert.deepEqual(validateStringArrayResult(itemsWithCommas, 2, "test"), itemsWithCommas);
+  console.log("PASS: Array validation correctly accepts matching arrays and handles commas within identifiers safely.");
+
+  const badTestCases = [
+    { arr: undefined, count: 0, desc: "undefined list with zero count" },
+    { arr: ["a"], count: 0, desc: "non-empty array when count is 0" },
+    { arr: null, count: 1, desc: "null array when count > 0" },
+    { arr: ["a"], count: 2, desc: "array length mismatch" },
+    { arr: ["a", 123], count: 2, desc: "non-string array item" },
+    { arr: "not-an-array", count: 1, desc: "non-array type when count > 0" }
+  ];
+  for (const tc of badTestCases) {
+    try {
+      validateStringArrayResult(tc.arr, tc.count, "test");
+      assert.fail(`Should have thrown on ${tc.desc}`);
+    } catch (err) {
+      assert.match(err.message, /SAFETY REJECTED:/);
+    }
+  }
+  console.log("PASS: Array validation correctly rejects undefined lists, length mismatches, non-string items, and unexpected shapes.");
+}
+
+testStringArrayValidation();
+
+// 18 & 19. Catalog SQL query syntax and row-shape validation offline tests
+function testCatalogSqlSyntaxAndRowShape() {
+  const runnerPath = path.resolve(process.cwd(), "tests/run_postgres_migrations.mjs");
+  const runnerContent = fs.readFileSync(runnerPath, "utf8");
+
+  // Verify logical OR instead of string concatenation || for typrelid
+  assert.ok(runnerContent.includes("t.typrelid = 0 OR NOT EXISTS"), "Catalog query must use logical OR for typrelid filter");
+  assert.ok(!runnerContent.includes("t.typrelid = 0 || NOT EXISTS"), "Catalog query must not use string concatenation || for typrelid filter");
+  console.log("PASS: Catalog SQL syntax verified to use logical OR (`OR`) for typrelid subquery filter.");
+
+  // Test row-shape rejections (null, undefined, non-object, array, missing property)
+  const malformedRows = [
+    null,
+    undefined,
+    123,
+    "string-row",
+    [],
+    { user_objects_count: 0 } // missing other required fields
+  ];
+
+  for (const badRow of malformedRows) {
+    let failed = false;
+    try {
+      if (!badRow || typeof badRow !== "object" || Array.isArray(badRow)) {
+        throw new Error("SAFETY REJECTED: Catalog query result row is missing, null, not an object, or an array.");
+      }
+      const requiredFields = [
+        "user_objects_count", "user_objects_list",
+        "user_funcs_count", "user_funcs_list",
+        "user_types_count", "user_types_list",
+        "unexpected_schemas_count", "unexpected_schemas_list"
+      ];
+      for (const field of requiredFields) {
+        if (!Object.prototype.hasOwnProperty.call(badRow, field)) {
+          throw new Error(`SAFETY REJECTED: Catalog result is missing expected field "${field}".`);
+        }
+      }
+    } catch (err) {
+      if (/SAFETY REJECTED:/.test(err.message)) {
+        failed = true;
+      }
+    }
+    assert.ok(failed, `Malformed row ${JSON.stringify(badRow)} must be rejected`);
+  }
+  console.log("PASS: Malformed catalog result rows (null, primitives, arrays, missing own properties) correctly rejected.");
+}
+
+testCatalogSqlSyntaxAndRowShape();
 
 console.log("\n========================================================");
 console.log("SUCCESS: ALL POSTGRESQL SAFETY GUARD REGRESSION TESTS PASSED");

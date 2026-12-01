@@ -1,14 +1,13 @@
 name: Disposable PostgreSQL 17 V4.3 Migration & Runtime Tests
 
 on:
-  workflow_dispatch:
+  push:
+    branches:
+      - fix/hostinger-startup
   pull_request:
-    paths:
-      - 'supabase/**'
-      - 'tests/**'
-      - '.github/workflows/postgres-v4-3-migration-tests.yml'
-      - 'package.json'
-      - 'package-lock.json'
+    branches:
+      - main
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -69,7 +68,7 @@ jobs:
           sudo apt-get install -y postgresql-client-17
           psql --version
 
-      - name: Run pre-connection safety checks
+      - name: Run pre-connection safety regression tests
         run: |
           set -euo pipefail
           node tests/postgres_safety_guard_test.mjs
@@ -77,8 +76,15 @@ jobs:
       - name: Create isolated disposable test database
         run: |
           set -euo pipefail
-          dropdb --if-exists digitalmuid_v43_isolated_test
-          createdb digitalmuid_v43_isolated_test
+          pg_isready -h 127.0.0.1 -p 5432 -U postgres -d postgres
+          DB_EXISTS=$(psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = 'digitalmuid_v43_isolated_test'")
+          if [ "$DB_EXISTS" = "1" ]; then
+            echo "::error::Isolated test database 'digitalmuid_v43_isolated_test' already exists. Failing closed."
+            exit 1
+          fi
+          createdb -h 127.0.0.1 -p 5432 -U postgres digitalmuid_v43_isolated_test
+          touch .db_created_by_ci
+          echo "Created fresh isolated test database: digitalmuid_v43_isolated_test"
 
       - name: Apply fixture and replay migrations chronologically
         run: |
@@ -90,13 +96,24 @@ jobs:
           set -euo pipefail
           node tests/postgres_runtime_tests.mjs
 
+      - name: Run payment fulfillment & concurrency tests
+        run: |
+          set -euo pipefail
+          node tests/postgres_payment_fulfillment_test.mjs
+
       - name: Run unified migration and security audit
         run: |
           set -euo pipefail
           node tests/v4_3_unified_migration_audit_test.js
 
-      - name: Always destroy disposable test database
+      - name: Destroy disposable test database if created by workflow
         if: always()
         run: |
           set -euo pipefail
-          dropdb --if-exists digitalmuid_v43_isolated_test
+          if [ -f .db_created_by_ci ]; then
+            dropdb -h 127.0.0.1 -p 5432 -U postgres --if-exists digitalmuid_v43_isolated_test
+            rm -f .db_created_by_ci
+            echo "Destroyed workflow-created isolated test database: digitalmuid_v43_isolated_test"
+          else
+            echo "Sentinel file .db_created_by_ci not found. Database was never created by this workflow run. Skipping dropdb."
+          fi

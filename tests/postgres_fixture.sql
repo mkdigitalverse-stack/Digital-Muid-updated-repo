@@ -25,17 +25,23 @@ CREATE TABLE IF NOT EXISTS auth.users (
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- 3. Core Roles for RLS and Privilege Testing
+-- 3. Core Roles for RLS and Privilege Testing (Fail-closed check for existing service_role)
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'anon') THEN
         CREATE ROLE anon NOLOGIN;
     END IF;
+    
     IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'authenticated') THEN
         CREATE ROLE authenticated NOLOGIN;
     END IF;
+    
     IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'service_role') THEN
         CREATE ROLE service_role BYPASSRLS NOLOGIN;
+    ELSE
+        IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'service_role' AND rolbypassrls = true) THEN
+            RAISE EXCEPTION 'SAFETY REJECTED: Role "service_role" already exists but lacks BYPASSRLS privilege. Refusing to silently alter existing cluster roles.';
+        END IF;
     END IF;
 END
 $$;
@@ -51,17 +57,17 @@ VALUES
     ('20000000-0000-4000-8000-000000000002', 'student2@example.com', '{"full_name": "Priya Verma"}'::jsonb, '{}'::jsonb)
 ON CONFLICT (id) DO NOTHING;
 
--- 5. Supabase Auth Helper Functions for Isolated Testing (Dual convention support for jwt claims)
+-- 5. Supabase Auth Helper Functions for Isolated Testing (Explicit jsonb casts for auth.jwt)
 CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid AS $$
   SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
 $$ LANGUAGE sql STABLE;
 
 CREATE OR REPLACE FUNCTION auth.jwt() RETURNS jsonb AS $$
   SELECT COALESCE(
-    NULLIF(current_setting('request.jwt.claims', true), ''),
-    NULLIF(current_setting('request.jwt.claim', true), ''),
-    '{}'
-  )::jsonb;
+    NULLIF(current_setting('request.jwt.claims', true), '')::jsonb,
+    NULLIF(current_setting('request.jwt.claim', true), '')::jsonb,
+    '{}'::jsonb
+  );
 $$ LANGUAGE sql STABLE;
 
 CREATE OR REPLACE FUNCTION auth.role() RETURNS text AS $$
