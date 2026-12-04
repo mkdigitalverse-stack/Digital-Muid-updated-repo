@@ -4,9 +4,7 @@ on:
   push:
     branches:
       - fix/hostinger-startup
-  pull_request:
-    branches:
-      - main
+      - audit/postgres-v4-3-ci-verification
   workflow_dispatch:
 
 permissions:
@@ -40,6 +38,7 @@ jobs:
       DIGITALMUID_TEST_DATABASE_APPROVED: "true"
       DIGITALMUID_TEST_DATABASE_NAME: "digitalmuid_v43_isolated_test"
       POSTGRES_URL: "postgres://postgres:ci_ephemeral_disposable_pg17_password@127.0.0.1:5432/digitalmuid_v43_isolated_test"
+      DATABASE_URL: "postgres://postgres:ci_ephemeral_disposable_pg17_password@127.0.0.1:5432/digitalmuid_v43_isolated_test"
 
     steps:
       - name: Mask ephemeral CI database password
@@ -74,6 +73,7 @@ jobs:
           node tests/postgres_safety_guard_test.mjs
 
       - name: Create isolated disposable test database
+        id: create-db
         run: |
           set -euo pipefail
           pg_isready -h 127.0.0.1 -p 5432 -U postgres -d postgres
@@ -83,20 +83,25 @@ jobs:
             exit 1
           fi
           createdb -h 127.0.0.1 -p 5432 -U postgres digitalmuid_v43_isolated_test
-          touch .db_created_by_ci
+          echo "created=true" >> "$GITHUB_OUTPUT"
           echo "Created fresh isolated test database: digitalmuid_v43_isolated_test"
 
-      - name: Apply fixture and replay migrations chronologically
+      - name: Orchestrate fixture, staged chronological migrations, and pre_a / post_a / post_b verifications
         run: |
           set -euo pipefail
           node tests/run_postgres_migrations.mjs
+
+      - name: Run Phase A 12-scenario PostgreSQL 17 verification test suite
+        run: |
+          set -euo pipefail
+          node tests/postgres_phase_a_verification_test.mjs
 
       - name: Run transactional PostgreSQL runtime tests
         run: |
           set -euo pipefail
           node tests/postgres_runtime_tests.mjs
 
-      - name: Run payment fulfillment & concurrency tests
+      - name: Run payment fulfillment, concurrency, credit note, and refund tests
         run: |
           set -euo pipefail
           node tests/postgres_payment_fulfillment_test.mjs
@@ -106,14 +111,9 @@ jobs:
           set -euo pipefail
           node tests/v4_3_unified_migration_audit_test.js
 
-      - name: Destroy disposable test database if created by workflow
-        if: always()
+      - name: Destroy disposable test database if created by this workflow run
+        if: always() && steps.create-db.outputs.created == 'true'
         run: |
           set -euo pipefail
-          if [ -f .db_created_by_ci ]; then
-            dropdb -h 127.0.0.1 -p 5432 -U postgres --if-exists digitalmuid_v43_isolated_test
-            rm -f .db_created_by_ci
-            echo "Destroyed workflow-created isolated test database: digitalmuid_v43_isolated_test"
-          else
-            echo "Sentinel file .db_created_by_ci not found. Database was never created by this workflow run. Skipping dropdb."
-          fi
+          dropdb -h 127.0.0.1 -p 5432 -U postgres --if-exists digitalmuid_v43_isolated_test
+          echo "Destroyed workflow-created isolated test database: digitalmuid_v43_isolated_test"

@@ -123,8 +123,8 @@ BEGIN
   END IF;
 
   -- 0B. Require explicit disposable test database name (rejects Supabase default 'postgres' DB)
-  IF v_db_name NOT IN ('digitalmuid_v43_fresh_test', 'digitalmuid_v43_legacy_test') THEN
-    RAISE EXCEPTION 'SAFETY HALT: Refusing execution on database "%". Allowed isolated test databases: digitalmuid_v43_fresh_test, digitalmuid_v43_legacy_test.', v_db_name;
+  IF v_db_name NOT IN ('digitalmuid_v43_isolated_test', 'digitalmuid_v43_fresh_test', 'digitalmuid_v43_legacy_test') THEN
+    RAISE EXCEPTION 'SAFETY HALT: Refusing execution on database "%". Allowed isolated test databases: digitalmuid_v43_isolated_test, digitalmuid_v43_fresh_test, digitalmuid_v43_legacy_test.', v_db_name;
   END IF;
 
   -- 0C. Reject known hosted Supabase namespaces, roles, or project identifiers
@@ -1320,7 +1320,7 @@ BEGIN
   v_threw := FALSE; v_sqlstate := NULL; v_errm := NULL;
   BEGIN
     INSERT INTO public.payments (user_id, item_type, item_id, item_title, amount, currency, razorpay_order_id, razorpay_payment_id, status)
-    VALUES (v_stu1, 'course', 'c_attack', 'Forged Payment', 1.00, 'INR', 'ord_atk_1', 'pay_atk_1', 'captured');
+    VALUES (v_stu1, 'course', '11000000-0000-4000-8000-000000000011'::uuid, 'Forged Payment', 1.00, 'INR', 'ord_atk_1', 'pay_atk_1', 'captured');
   EXCEPTION WHEN OTHERS THEN
     v_threw := TRUE; v_sqlstate := SQLSTATE; v_errm := SQLERRM;
   END;
@@ -1430,7 +1430,7 @@ BEGIN
   v_threw := FALSE; v_sqlstate := NULL; v_errm := NULL;
   BEGIN
     INSERT INTO public.payments (user_id, item_type, item_id, item_title, amount, currency, razorpay_order_id, razorpay_payment_id, status)
-    VALUES (v_stu1, 'course', 'c_trg', 'Trigger Status Block', 100.00, 'INR', 'ord_trg_cap', 'pay_trg_cap', 'captured');
+    VALUES (v_stu1, 'course', '11000000-0000-4000-8000-000000000011'::uuid, 'Trigger Status Block', 100.00, 'INR', 'ord_trg_cap', 'pay_trg_cap', 'captured');
   EXCEPTION WHEN OTHERS THEN
     v_threw := TRUE; v_sqlstate := SQLSTATE; v_errm := SQLERRM;
   END;
@@ -1467,7 +1467,7 @@ BEGIN
   v_threw := FALSE; v_sqlstate := NULL; v_errm := NULL;
   BEGIN
     INSERT INTO public.payments (user_id, item_type, item_id, item_title, amount, currency, razorpay_order_id, razorpay_payment_id, status, invoice_number)
-    VALUES (v_stu1, 'course', 'c_trg', 'Forged Inv Pending', 100.00, 'INR', 'ord_trg_inv', 'pay_trg_inv', 'pending', 'DM/26-27/FORGED');
+    VALUES (v_stu1, 'course', '11000000-0000-4000-8000-000000000011'::uuid, 'Forged Inv Pending', 100.00, 'INR', 'ord_trg_inv', 'pay_trg_inv', 'pending', 'DM/26-27/FORGED');
   EXCEPTION WHEN OTHERS THEN
     v_threw := TRUE; v_sqlstate := SQLSTATE; v_errm := SQLERRM;
   END;

@@ -296,7 +296,8 @@ async function runRuntimeTests() {
 
     // Test 2.3: Genuine Anon RLS filtering under temporary table privilege
     console.log("Running Test 2.3: Anon RLS policy filtering with temporary SELECT privilege...");
-    // 1. Temporarily grant SELECT on public.student_bookmarks to anon within the existing transaction
+    // 1. Reset role to owner before temporarily granting SELECT on public.student_bookmarks to anon within the transaction
+    await client.query("RESET ROLE;");
     await client.query("GRANT SELECT ON public.student_bookmarks TO anon;");
 
     // 2. SET LOCAL ROLE anon

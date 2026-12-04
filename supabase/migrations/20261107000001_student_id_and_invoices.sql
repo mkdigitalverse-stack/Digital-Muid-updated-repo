@@ -1321,19 +1321,50 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
+DECLARE
+  v_role TEXT := COALESCE(
+    NULLIF(pg_catalog.btrim(COALESCE(pg_catalog.current_setting('request.jwt.claim.role', true), ''), E' \t\n\r\f\v'), ''),
+    NULLIF(pg_catalog.btrim(COALESCE(auth.jwt() ->> 'role', ''), E' \t\n\r\f\v'), '')
+  );
+  v_session_user TEXT := pg_catalog.session_user();
+  v_is_direct_admin BOOLEAN := (pg_catalog.current_setting('request.jwt.claim.role', true) IS NULL AND v_session_user IN ('postgres', 'supabase_admin'));
+  v_is_admin BOOLEAN := false;
 BEGIN
-  IF NEW.student_id IS NULL OR pg_catalog.btrim(NEW.student_id, E' \t\n\r\f\v') = '' THEN
-    NEW.student_id := public.generate_student_id();
-  ELSE
-    NEW.student_id := pg_catalog.btrim(NEW.student_id, E' \t\n\r\f\v');
+  BEGIN
+    v_is_admin := public.is_admin();
+  EXCEPTION WHEN OTHERS THEN
+    v_is_admin := false;
+  END;
+
+  -- Authorized admin/service role or direct DB admin session (excluding supabase_auth_admin)
+  IF v_is_direct_admin OR v_role IN ('service_role', 'supabase_admin', 'admin') OR v_is_admin THEN
+    IF TG_OP = 'INSERT' AND (NEW.student_id IS NULL OR pg_catalog.btrim(NEW.student_id, E' \t\n\r\f\v') = '') THEN
+      NEW.student_id := public.generate_student_id();
+    ELSIF NEW.student_id IS NOT NULL THEN
+      NEW.student_id := pg_catalog.btrim(NEW.student_id, E' \t\n\r\f\v');
+    END IF;
+    RETURN NEW;
   END IF;
+
+  -- Unprivileged client roles (authenticated, anon, or missing claims without direct DB admin)
+  IF TG_OP = 'INSERT' THEN
+    NEW.student_id := public.generate_student_id();
+    RETURN NEW;
+  ELSIF TG_OP = 'UPDATE' THEN
+    IF OLD.student_id IS DISTINCT FROM NEW.student_id THEN
+      RAISE EXCEPTION 'Unauthorized: Student ID cannot be modified by client roles.'
+        USING ERRCODE = 'P0001';
+    END IF;
+    RETURN NEW;
+  END IF;
+
   RETURN NEW;
 END;
 $$;
 
 DROP TRIGGER IF EXISTS set_profile_student_id ON public.profiles;
 CREATE TRIGGER set_profile_student_id
-  BEFORE INSERT ON public.profiles
+  BEFORE INSERT OR UPDATE ON public.profiles
   FOR EACH ROW
   EXECUTE FUNCTION public.trigger_set_student_id();
 
@@ -1343,29 +1374,52 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
+DECLARE
+  v_role TEXT := COALESCE(
+    NULLIF(pg_catalog.btrim(COALESCE(pg_catalog.current_setting('request.jwt.claim.role', true), ''), E' \t\n\r\f\v'), ''),
+    NULLIF(pg_catalog.btrim(COALESCE(auth.jwt() ->> 'role', ''), E' \t\n\r\f\v'), '')
+  );
+  v_session_user TEXT := pg_catalog.session_user();
+  v_is_direct_admin BOOLEAN := (pg_catalog.current_setting('request.jwt.claim.role', true) IS NULL AND v_session_user IN ('postgres', 'supabase_admin'));
+  v_is_admin BOOLEAN := false;
 BEGIN
-  IF NEW.enrollment_id IS NULL OR pg_catalog.btrim(NEW.enrollment_id, E' \t\n\r\f\v') = '' THEN
-    NEW.enrollment_id := public.generate_enrollment_id();
-  ELSE
-    NEW.enrollment_id := pg_catalog.btrim(NEW.enrollment_id, E' \t\n\r\f\v');
+  BEGIN
+    v_is_admin := public.is_admin();
+  EXCEPTION WHEN OTHERS THEN
+    v_is_admin := false;
+  END;
+
+  IF v_is_direct_admin OR v_role IN ('service_role', 'supabase_admin', 'admin') OR v_is_admin THEN
+    IF TG_OP = 'INSERT' AND (NEW.enrollment_id IS NULL OR pg_catalog.btrim(NEW.enrollment_id, E' \t\n\r\f\v') = '') THEN
+      NEW.enrollment_id := public.generate_enrollment_id();
+    ELSIF NEW.enrollment_id IS NOT NULL THEN
+      NEW.enrollment_id := pg_catalog.btrim(NEW.enrollment_id, E' \t\n\r\f\v');
+    END IF;
+    RETURN NEW;
   END IF;
+
+  IF TG_OP = 'INSERT' THEN
+    NEW.enrollment_id := public.generate_enrollment_id();
+    RETURN NEW;
+  ELSIF TG_OP = 'UPDATE' THEN
+    IF OLD.enrollment_id IS DISTINCT FROM NEW.enrollment_id THEN
+      RAISE EXCEPTION 'Unauthorized: Enrolment ID cannot be modified by client roles.'
+        USING ERRCODE = 'P0001';
+    END IF;
+    RETURN NEW;
+  END IF;
+
   RETURN NEW;
 END;
 $$;
 
 DROP TRIGGER IF EXISTS set_enrollment_id ON public.course_enrollments;
 CREATE TRIGGER set_enrollment_id
-  BEFORE INSERT ON public.course_enrollments
+  BEFORE INSERT OR UPDATE ON public.course_enrollments
   FOR EACH ROW
   EXECUTE FUNCTION public.trigger_set_enrollment_id();
 
 -- Invoice lifecycle enforcement across ALL payment statuses on INSERT and UPDATE:
--- 1. Preserves legitimate historical OLD.invoice_number (blocks client clearing/replacement;
---    restores OLD.invoice_number against accidental backend overwrite).
--- 2. Blocks unprivileged client roles from supplying invoice_number on INSERT.
--- 3. Normalizes NEW.status; rejects unknown statuses; clears forged invoice_number to NULL
---    on non-captured/unpaid/refunded statuses when no prior invoice was issued.
--- 4. NOTE: Does NOT verify Razorpay capture; only server/paymentRoutes & webhook do so.
 CREATE OR REPLACE FUNCTION public.trigger_set_payment_invoice()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -1380,26 +1434,29 @@ DECLARE
     AND pg_catalog.btrim(OLD.invoice_number, E' \t\n\r\f\v') != ''
   );
   v_clean_new_inv TEXT := NULLIF(pg_catalog.btrim(NEW.invoice_number, E' \t\n\r\f\v'), '');
-  v_role TEXT := NULLIF(pg_catalog.btrim(COALESCE(auth.role(), ''), E' \t\n\r\f\v'), '');
+  v_role TEXT := COALESCE(
+    NULLIF(pg_catalog.btrim(COALESCE(pg_catalog.current_setting('request.jwt.claim.role', true), ''), E' \t\n\r\f\v'), ''),
+    NULLIF(pg_catalog.btrim(COALESCE(auth.jwt() ->> 'role', ''), E' \t\n\r\f\v'), '')
+  );
+  v_session_user TEXT := pg_catalog.session_user();
+  v_is_direct_admin BOOLEAN := (pg_catalog.current_setting('request.jwt.claim.role', true) IS NULL AND v_session_user IN ('postgres', 'supabase_admin'));
+  v_is_unprivileged BOOLEAN := (NOT v_is_direct_admin) AND (v_role IS NULL OR v_role IN ('authenticated', 'anon') OR v_role NOT IN ('service_role', 'supabase_admin'));
 BEGIN
-  -- Canonicalize status on every INSERT/UPDATE so case/whitespace never bypasses checks
   IF v_norm_status NOT IN ('pending', 'created', 'authorized', 'captured', 'paid', 'completed', 'failed', 'cancelled', 'refunded') THEN
     RAISE EXCEPTION 'Invalid payment status %: Outside supported payment lifecycle enum.', NEW.status;
   END IF;
   NEW.status := v_norm_status;
 
-  -- Block unprivileged roles from altering or clearing an issued invoice or spoofing on INSERT
-  IF v_role IN ('authenticated', 'anon')
-     OR (v_role IS NOT NULL AND v_role NOT IN ('service_role', 'supabase_admin')) THEN
+  -- Block unprivileged roles or missing claims from altering/clearing issued invoices or spoofing on INSERT
+  IF v_is_unprivileged THEN
     IF v_has_old_inv AND (v_clean_new_inv IS DISTINCT FROM pg_catalog.btrim(OLD.invoice_number, E' \t\n\r\f\v')) THEN
-      RAISE EXCEPTION 'Unauthorized: Issued invoice_number cannot be cleared or replaced by role %.', v_role;
+      RAISE EXCEPTION 'Unauthorized: Issued invoice_number cannot be cleared or replaced by role %.', COALESCE(v_role, 'NULL');
     END IF;
     IF TG_OP = 'INSERT' AND v_clean_new_inv IS NOT NULL THEN
-      RAISE EXCEPTION 'Unauthorized: invoice_number cannot be supplied directly on INSERT by role %.', v_role;
+      RAISE EXCEPTION 'Unauthorized: invoice_number cannot be supplied directly on INSERT by role %.', COALESCE(v_role, 'NULL');
     END IF;
   END IF;
 
-  -- Preserve legitimate historical invoice_number immutably on UPDATE
   IF v_has_old_inv THEN
     IF NEW.invoice_number IS DISTINCT FROM OLD.invoice_number THEN
       NEW.invoice_number := OLD.invoice_number;
@@ -1408,7 +1465,6 @@ BEGIN
     NEW.invoice_number := v_clean_new_inv;
   END IF;
 
-  -- Never mint or retain forged invoice numbers on non-captured/unpaid/refunded statuses
   IF NEW.status IN ('refunded', 'failed', 'cancelled', 'pending') THEN
     IF NOT v_has_old_inv THEN
       NEW.invoice_number := NULL;
@@ -1423,7 +1479,6 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  -- Captured / paid / completed: mint if no invoice exists yet
   IF (v_norm_status IN ('captured', 'paid', 'completed'))
      AND (NEW.invoice_number IS NULL OR pg_catalog.btrim(NEW.invoice_number, E' \t\n\r\f\v') = '') THEN
     NEW.invoice_number := public.get_next_invoice_number(COALESCE(NEW.created_at, pg_catalog.now()));
@@ -1439,7 +1494,7 @@ CREATE TRIGGER set_payment_invoice_number
   FOR EACH ROW
   EXECUTE FUNCTION public.trigger_set_payment_invoice();
 
--- Role-based status tampering guard ONLY (does NOT verify Razorpay capture or HMAC signatures)
+-- Role-based status tampering guard
 CREATE OR REPLACE FUNCTION public.protect_payment_status_transitions()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -1449,15 +1504,18 @@ AS $$
 DECLARE
   v_new_status TEXT := LOWER(pg_catalog.btrim(COALESCE(NEW.status, ''), E' \t\n\r\f\v'));
   v_old_status TEXT := LOWER(pg_catalog.btrim(COALESCE(OLD.status, ''), E' \t\n\r\f\v'));
-  v_role TEXT := NULLIF(pg_catalog.btrim(COALESCE(auth.role(), ''), E' \t\n\r\f\v'), '');
+  v_role TEXT := COALESCE(
+    NULLIF(pg_catalog.btrim(COALESCE(pg_catalog.current_setting('request.jwt.claim.role', true), ''), E' \t\n\r\f\v'), ''),
+    NULLIF(pg_catalog.btrim(COALESCE(auth.jwt() ->> 'role', ''), E' \t\n\r\f\v'), '')
+  );
+  v_session_user TEXT := pg_catalog.session_user();
+  v_is_direct_admin BOOLEAN := (pg_catalog.current_setting('request.jwt.claim.role', true) IS NULL AND v_session_user IN ('postgres', 'supabase_admin'));
+  v_is_unprivileged BOOLEAN := (NOT v_is_direct_admin) AND (v_role IS NULL OR v_role IN ('authenticated', 'anon') OR v_role NOT IN ('service_role', 'supabase_admin'));
 BEGIN
   IF v_new_status IN ('captured', 'paid', 'completed', 'refunded') THEN
     IF (TG_OP = 'INSERT') OR (TG_OP = 'UPDATE' AND v_old_status IS DISTINCT FROM v_new_status) THEN
-      IF auth.role() IN ('authenticated', 'anon') THEN
-        RAISE EXCEPTION 'Unauthorized: Status % cannot be set directly by client roles. Server-side payment/webhook handler required.', NEW.status;
-      END IF;
-      IF v_role IS NOT NULL AND v_role NOT IN ('service_role', 'supabase_admin') THEN
-        RAISE EXCEPTION 'Unauthorized: Status % cannot be set by unprivileged JWT role %.', NEW.status, v_role;
+      IF v_is_unprivileged THEN
+        RAISE EXCEPTION 'Unauthorized: Status % cannot be set directly by unprivileged role %.', NEW.status, COALESCE(v_role, 'NULL');
       END IF;
     END IF;
   END IF;

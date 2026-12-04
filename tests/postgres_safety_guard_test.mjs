@@ -1,6 +1,8 @@
 /**
  * DIGITALMUID V4.3 — POSTGRESQL SAFETY GUARD REGRESSION TESTS
- * Proves fail-closed behavior for all database safety constraints including:
+ * File: tests/postgres_safety_guard_test.mjs
+ *
+ * Proves fail-closed behavior for all database safety constraints and orchestration logic:
  * 1. Missing approval variable
  * 2. Approval variable set to "false"
  * 3. Expected database name missing or empty
@@ -15,12 +17,13 @@
  * 12. Missing fixture rejected before any database client or network connection is created
  * 13. Empty or whitespace-only fixture rejected before database connection
  * 14. Duplicate migration timestamp detection in discoverAndValidateMigrations
- * 15. Fixture auth.jwt() explicit jsonb casts verification test
+ * 15. Fixture auth.jwt() explicit jsonb casts & fail-closed role attribute checks verification
  * 16. Strict integer validation (`validateStrictNonNegativeInteger`) whitespace and format rejection tests
  * 17. String array catalog list validation (`validateStringArrayResult`) missing field, null, empty array, and comma-containing identifier tests
  * 18. Catalog SQL query syntax validation (verifying logical OR instead of string concatenation `||` for typrelid)
- * 19. Catalog result row shape validation (rejecting null, non-objects, arrays, and missing own properties)
- * 
+ * 19. Catalog result row shape validation (`validateCatalogRowShape` rejecting null, non-objects, arrays, and missing own properties)
+ * 20. Chronological stage partitioning (`partitionChronologicalMigrationStages`) & Phase B non-transactional statement splitting (`splitPhaseBStatements`)
+ *
  * Runs entirely offline without any PostgreSQL service, database connection, or network access.
  */
 
@@ -28,13 +31,19 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { 
-  validateSafetyGuards, 
-  validateDatabaseIdentity, 
-  discoverAndValidateMigrations, 
+import {
+  validateSafetyGuards,
+  validateDatabaseIdentity,
+  discoverAndValidateMigrations,
+  partitionChronologicalMigrationStages,
+  splitPhaseBStatements,
+  PHASE_A_MIGRATION,
+  PHASE_B_MIGRATION,
+  EXPECTED_PHASE_B_INDEXES,
   runMigrations,
   validateStrictNonNegativeInteger,
-  validateStringArrayResult 
+  validateStringArrayResult,
+  validateCatalogRowShape
 } from "./run_postgres_migrations.mjs";
 
 console.log("=== STARTING POSTGRESQL SAFETY GUARD REGRESSION SUITE ===");
@@ -328,17 +337,24 @@ function testDuplicateTimestampRejection() {
 
 testDuplicateTimestampRejection();
 
-// 15. Fixture auth.jwt() explicit jsonb casts verification test
-function testFixtureJwtCasts() {
+// 15. Fixture auth.jwt() explicit jsonb casts & complete role safety checks verification test
+function testFixtureJwtCastsAndRoleChecks() {
   const fixturePath = path.resolve(process.cwd(), "tests/postgres_fixture.sql");
   const fixtureContent = fs.readFileSync(fixturePath, "utf8");
   assert.match(fixtureContent, /current_setting\('request\.jwt\.claims',\s*true\),\s*''\)::jsonb/);
   assert.match(fixtureContent, /current_setting\('request\.jwt\.claim',\s*true\),\s*''\)::jsonb/);
   assert.match(fixtureContent, /'\{\}'::jsonb/);
-  console.log("PASS: Fixture auth.jwt() explicitly casts claim settings to jsonb before COALESCE.");
+  assert.match(fixtureContent, /r\.rolcanlogin/);
+  assert.match(fixtureContent, /r\.rolsuper/);
+  assert.match(fixtureContent, /r\.rolcreatedb/);
+  assert.match(fixtureContent, /r\.rolcreaterole/);
+  assert.match(fixtureContent, /r\.rolreplication/);
+  assert.match(fixtureContent, /r\.rolbypassrls/);
+  assert.equal(/ALTER\s+ROLE/i.test(fixtureContent), false, "Fixture must never alter existing cluster roles");
+  console.log("PASS: Fixture auth.jwt() explicit jsonb casts and fail-closed role attribute validations verified.");
 }
 
-testFixtureJwtCasts();
+testFixtureJwtCastsAndRoleChecks();
 
 // 16. Strict integer validation (`validateStrictNonNegativeInteger`) offline tests
 function testStrictIntegerValidation() {
@@ -350,7 +366,7 @@ function testStrictIntegerValidation() {
   console.log("PASS: Valid integer numbers and clean strings accepted.");
 
   const invalidInputs = [
-    null, undefined, "", "   ", " 1 ", "1 ", " 1", "01", "1.0", "-1", "abc", true, false, 
+    null, undefined, "", "   ", " 1 ", "1 ", " 1", "01", "1.0", "-1", "abc", true, false,
     Number.MAX_SAFE_INTEGER + 1, NaN, Infinity
   ];
   for (const bad of invalidInputs) {
@@ -407,7 +423,6 @@ function testCatalogSqlSyntaxAndRowShape() {
   assert.ok(!runnerContent.includes("t.typrelid = 0 || NOT EXISTS"), "Catalog query must not use string concatenation || for typrelid filter");
   console.log("PASS: Catalog SQL syntax verified to use logical OR (`OR`) for typrelid subquery filter.");
 
-  // Test row-shape rejections (null, undefined, non-object, array, missing property)
   const malformedRows = [
     null,
     undefined,
@@ -418,33 +433,61 @@ function testCatalogSqlSyntaxAndRowShape() {
   ];
 
   for (const badRow of malformedRows) {
-    let failed = false;
-    try {
-      if (!badRow || typeof badRow !== "object" || Array.isArray(badRow)) {
-        throw new Error("SAFETY REJECTED: Catalog query result row is missing, null, not an object, or an array.");
-      }
-      const requiredFields = [
-        "user_objects_count", "user_objects_list",
-        "user_funcs_count", "user_funcs_list",
-        "user_types_count", "user_types_list",
-        "unexpected_schemas_count", "unexpected_schemas_list"
-      ];
-      for (const field of requiredFields) {
-        if (!Object.prototype.hasOwnProperty.call(badRow, field)) {
-          throw new Error(`SAFETY REJECTED: Catalog result is missing expected field "${field}".`);
-        }
-      }
-    } catch (err) {
-      if (/SAFETY REJECTED:/.test(err.message)) {
-        failed = true;
-      }
-    }
-    assert.ok(failed, `Malformed row ${JSON.stringify(badRow)} must be rejected`);
+    assert.throws(
+      () => validateCatalogRowShape(badRow),
+      /SAFETY REJECTED:/,
+      `Malformed row ${JSON.stringify(badRow)} must be rejected`
+    );
   }
   console.log("PASS: Malformed catalog result rows (null, primitives, arrays, missing own properties) correctly rejected.");
 }
 
 testCatalogSqlSyntaxAndRowShape();
+
+// 20. Chronological migration stage partitioning & Phase B non-transactional statement splitting
+function testMigrationOrchestrationPartitioningAndPhaseBSplit() {
+  const migrations = discoverAndValidateMigrations();
+  assert.equal(migrations.length, 25, "Expected all 25 repository migrations to be discovered");
+  assert.equal(migrations[0], "20260826000001_prevent_duplicate_active_bookings.sql", "Earliest migration must be 20260826000001");
+
+  const stages = partitionChronologicalMigrationStages(migrations);
+  assert.equal(stages.prePhaseA.length, 18, "Expected 18 earlier migrations before Phase A");
+  assert.equal(stages.phaseA, PHASE_A_MIGRATION);
+  assert.equal(stages.phaseB, PHASE_B_MIGRATION);
+  assert.equal(stages.postPhaseB.length, 5, "Expected 5 later migrations after Phase B");
+  assert.equal(stages.prePhaseA.length + 1 + 1 + stages.postPhaseB.length, migrations.length);
+
+  // Fail closed if Phase A or Phase B is skipped/missing
+  assert.throws(
+    () => partitionChronologicalMigrationStages(migrations.filter(m => m !== PHASE_A_MIGRATION)),
+    /Required Phase A migration.*is missing/
+  );
+  assert.throws(
+    () => partitionChronologicalMigrationStages(migrations.filter(m => m !== PHASE_B_MIGRATION)),
+    /Required Phase B migration.*is missing/
+  );
+
+  // Verify Phase B statement splitter extracts 8 standalone CREATE INDEX CONCURRENTLY statements outside transactions
+  const phaseBSql = fs.readFileSync(path.resolve(process.cwd(), "supabase/migrations", PHASE_B_MIGRATION), "utf8");
+  const stmts = splitPhaseBStatements(phaseBSql);
+  const concurrentStmts = stmts.filter(s => /CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY/i.test(s));
+  assert.equal(concurrentStmts.length, 8, "Phase B must split into 8 standalone CREATE INDEX CONCURRENTLY statements");
+  for (const idxName of EXPECTED_PHASE_B_INDEXES) {
+    assert.ok(
+      concurrentStmts.some(s => s.includes(idxName)),
+      `Expected standalone concurrent index statement for ${idxName}`
+    );
+  }
+
+  // Verify splitPhaseBStatements rejects SQL wrapped in BEGIN/COMMIT
+  assert.throws(
+    () => splitPhaseBStatements("BEGIN;\n" + phaseBSql + "\nCOMMIT;"),
+    /Phase B SQL must not contain explicit transaction block statements/
+  );
+  console.log("PASS: Chronological stage partitioning and Phase B non-transactional statement splitting verified.");
+}
+
+testMigrationOrchestrationPartitioningAndPhaseBSplit();
 
 console.log("\n========================================================");
 console.log("SUCCESS: ALL POSTGRESQL SAFETY GUARD REGRESSION TESTS PASSED");

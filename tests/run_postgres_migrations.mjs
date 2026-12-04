@@ -1,16 +1,46 @@
 /**
- * DIGITALMUID V4.3 — STANDALONE POSTGRESQL MIGRATION RUNNER (SAFETY HARDENED)
- * Dynamically discovers, validates, and applies all timestamped migration files
- * in strict chronological order with strict fail-closed database isolation guards
- * and mandatory pre-connection test fixture validation.
+ * DIGITALMUID V4.3 — SINGLE COHERENT CHRONOLOGICAL MIGRATION ORCHESTRATOR (SAFETY HARDENED)
+ * File: tests/run_postgres_migrations.mjs
+ *
+ * Dynamically discovers, validates, and applies all 25 timestamped migration files
+ * in strict chronological order with:
+ *   1. Strict fail-closed database isolation guards (approved host, exact DB name, clean-database catalog check)
+ *   2. Mandatory pre-connection test fixture validation & single application (tests/postgres_fixture.sql)
+ *   3. Exact-once migration execution ledger (public._migrations_ledger)
+ *   4. Partitioned chronological staging:
+ *      - Earlier migrations (< 20261107000001)
+ *      - Legacy payment constraint & row seeding (with legacy statuses '  CAPTURED  ', 'canceled', '  PAID ', 'FAILED ')
+ *      - Stage pre_a verification (executes supabase/tests/v4_3_isolated_verification_queries.sql -v verify_stage=pre_a)
+ *      - Phase A migration (20261107000001_student_id_and_invoices.sql)
+ *      - Stage post_a verification (asserts exact normalized statuses + executes verify_stage=post_a)
+ *      - Phase B migration (20261107000002_concurrent_indexes.sql) outside any explicit transaction block
+ *      - Stage post_b verification (asserts all 8 expected index names have indisvalid=true & indisready=true + executes verify_stage=post_b)
+ *      - Remaining migrations (> 20261107000002)
+ *   5. Final ledger reconciliation proving every migration in supabase/migrations was applied exactly once.
  */
 
-import fs from "fs";
-import path from "path";
-import { fileURLToPath } from "url";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import pg from "pg";
 
 const { Client } = pg;
+
+export const PHASE_A_MIGRATION = "20261107000001_student_id_and_invoices.sql";
+export const PHASE_B_MIGRATION = "20261107000002_concurrent_indexes.sql";
+
+export const EXPECTED_PHASE_B_INDEXES = [
+  "idx_credit_notes_number",
+  "idx_credit_notes_refund_id",
+  "idx_credit_notes_payment_id",
+  "idx_credit_notes_user_id",
+  "idx_profiles_student_id",
+  "idx_course_enrollments_enrollment_id",
+  "idx_payments_invoice_number",
+  "idx_payments_credit_note_number"
+];
 
 export function discoverAndValidateMigrations(migrationsDir = path.resolve(process.cwd(), "supabase/migrations")) {
   if (!fs.existsSync(migrationsDir)) {
@@ -46,6 +76,133 @@ export function discoverAndValidateMigrations(migrationsDir = path.resolve(proce
   validMigrations.sort((a, b) => a.localeCompare(b));
 
   return validMigrations;
+}
+
+export function partitionChronologicalMigrationStages(migrationFiles) {
+  if (!Array.isArray(migrationFiles) || migrationFiles.length === 0) {
+    throw new Error("SAFETY REJECTED: Migration list must be a non-empty array.");
+  }
+
+  const idxA = migrationFiles.indexOf(PHASE_A_MIGRATION);
+  const idxB = migrationFiles.indexOf(PHASE_B_MIGRATION);
+
+  if (idxA === -1) {
+    throw new Error(`SAFETY REJECTED: Required Phase A migration "${PHASE_A_MIGRATION}" is missing from migration plan.`);
+  }
+  if (idxB === -1) {
+    throw new Error(`SAFETY REJECTED: Required Phase B migration "${PHASE_B_MIGRATION}" is missing from migration plan.`);
+  }
+  if (idxB !== idxA + 1) {
+    throw new Error(`SAFETY REJECTED: Phase B migration "${PHASE_B_MIGRATION}" must immediately follow Phase A "${PHASE_A_MIGRATION}".`);
+  }
+
+  const prePhaseA = migrationFiles.slice(0, idxA);
+  const phaseA = migrationFiles[idxA];
+  const phaseB = migrationFiles[idxB];
+  const postPhaseB = migrationFiles.slice(idxB + 1);
+
+  assert.equal(
+    prePhaseA.length + 1 + 1 + postPhaseB.length,
+    migrationFiles.length,
+    "Partitioned stage count must equal total migration count"
+  );
+
+  return {
+    prePhaseA,
+    phaseA,
+    phaseB,
+    postPhaseB
+  };
+}
+
+export function splitPhaseBStatements(phaseBSql) {
+  if (typeof phaseBSql !== "string" || phaseBSql.trim() === "") {
+    throw new Error("SAFETY REJECTED: Phase B SQL content is empty.");
+  }
+  if (/\b(BEGIN|COMMIT|ROLLBACK|SAVEPOINT)\b\s*;/i.test(phaseBSql)) {
+    throw new Error("SAFETY REJECTED: Phase B SQL must not contain explicit transaction block statements (BEGIN/COMMIT/ROLLBACK/SAVEPOINT).");
+  }
+
+  const statements = [];
+  let current = "";
+  let inDollarQuote = false;
+  let dollarTag = "";
+  let inSingleQuote = false;
+  let inLineComment = false;
+
+  for (let i = 0; i < phaseBSql.length; i++) {
+    const ch = phaseBSql[i];
+    const next = phaseBSql[i + 1] || "";
+
+    if (inLineComment) {
+      current += ch;
+      if (ch === "\n") inLineComment = false;
+      continue;
+    }
+
+    if (!inSingleQuote && !inDollarQuote && ch === "-" && next === "-") {
+      inLineComment = true;
+      current += ch;
+      continue;
+    }
+
+    if (!inDollarQuote && ch === "'") {
+      current += ch;
+      if (inSingleQuote && next === "'") {
+        current += next;
+        i++;
+      } else {
+        inSingleQuote = !inSingleQuote;
+      }
+      continue;
+    }
+
+    if (!inSingleQuote && ch === "$") {
+      const rest = phaseBSql.slice(i);
+      const match = rest.match(/^\$([A-Za-z0-9_]*)\$/);
+      if (match) {
+        const tag = match[0];
+        if (!inDollarQuote) {
+          inDollarQuote = true;
+          dollarTag = tag;
+          current += tag;
+          i += tag.length - 1;
+          continue;
+        } else if (tag === dollarTag) {
+          inDollarQuote = false;
+          dollarTag = "";
+          current += tag;
+          i += tag.length - 1;
+          continue;
+        }
+      }
+    }
+
+    if (!inSingleQuote && !inDollarQuote && ch === ";") {
+      current += ch;
+      const trimmed = current.trim();
+      const nonCommentLines = trimmed
+        .split("\n")
+        .map(l => l.trim())
+        .filter(l => l.length > 0 && !l.startsWith("--"));
+      if (nonCommentLines.length > 0) {
+        statements.push(trimmed);
+      }
+      current = "";
+      continue;
+    }
+
+    current += ch;
+  }
+
+  const concurrentStatements = statements.filter(s => /CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY/i.test(s));
+  assert.equal(
+    concurrentStatements.length,
+    8,
+    "Phase B must contain exactly 8 standalone CREATE [UNIQUE] INDEX CONCURRENTLY statements"
+  );
+
+  return statements;
 }
 
 export function validateSafetyGuards(env = process.env) {
@@ -151,6 +308,91 @@ export function validateStringArrayResult(arr, count, fieldName) {
   }
 }
 
+export function validateCatalogRowShape(row) {
+  if (!row || typeof row !== "object" || Array.isArray(row)) {
+    throw new Error("SAFETY REJECTED: Catalog query result row is missing, null, not an object, or an array.");
+  }
+
+  const requiredFields = [
+    "user_objects_count", "user_objects_list",
+    "user_funcs_count", "user_funcs_list",
+    "user_types_count", "user_types_list",
+    "unexpected_schemas_count", "unexpected_schemas_list"
+  ];
+  for (const field of requiredFields) {
+    if (!Object.prototype.hasOwnProperty.call(row, field)) {
+      throw new Error(`SAFETY REJECTED: Catalog result is missing expected field "${field}".`);
+    }
+  }
+  return true;
+}
+
+async function applyMigrationOnce(client, migrationsDir, file, stageName, executionOrderRef) {
+  const filePath = path.join(migrationsDir, file);
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`SAFETY REJECTED: Migration file not found: ${filePath}`);
+  }
+
+  const dupRes = await client.query(
+    "SELECT execution_order, stage FROM public._migrations_ledger WHERE filename = $1;",
+    [file]
+  );
+  if (dupRes.rows.length > 0) {
+    throw new Error(
+      `SAFETY REJECTED: Migration "${file}" was already applied at order ${dupRes.rows[0].execution_order} (stage=${dupRes.rows[0].stage}). Duplicate replay is strictly prohibited.`
+    );
+  }
+
+  const sql = fs.readFileSync(filePath, "utf8");
+  console.log(`[${stageName}] Applying migration (#${executionOrderRef.current + 1}): ${file}...`);
+
+  if (file === PHASE_B_MIGRATION) {
+    // Phase B MUST execute outside any explicit transaction block so CREATE INDEX CONCURRENTLY runs natively
+    const statements = splitPhaseBStatements(sql);
+    for (let idx = 0; idx < statements.length; idx++) {
+      const stmt = statements[idx];
+      await client.query(stmt);
+    }
+  } else {
+    await client.query(sql);
+  }
+
+  executionOrderRef.current += 1;
+  await client.query(
+    "INSERT INTO public._migrations_ledger (filename, execution_order, stage) VALUES ($1, $2, $3);",
+    [file, executionOrderRef.current, stageName]
+  );
+  console.log(`✅ [${stageName}] Applied migration (#${executionOrderRef.current}): ${file}`);
+}
+
+function runIsolatedVerificationSqlStage(connectionString, stage) {
+  const allowedStages = ["pre_a", "post_a", "post_b"];
+  if (!allowedStages.includes(stage)) {
+    throw new Error(`SAFETY REJECTED: Invalid verification stage "${stage}".`);
+  }
+
+  const verifSqlPath = path.resolve(process.cwd(), "supabase/tests/v4_3_isolated_verification_queries.sql");
+  if (!fs.existsSync(verifSqlPath)) {
+    throw new Error(`SAFETY REJECTED: Verification SQL file missing at ${verifSqlPath}.`);
+  }
+
+  console.log(`=== EXECUTING ISOLATED VERIFICATION QUERIES (verify_stage=${stage}) ===`);
+  execFileSync(
+    "psql",
+    [
+      connectionString,
+      "-v", "ON_ERROR_STOP=1",
+      "-v", `verify_stage=${stage}`,
+      "-f", verifSqlPath
+    ],
+    {
+      stdio: "inherit",
+      env: process.env
+    }
+  );
+  console.log(`✅ Verification SQL stage "${stage}" passed.`);
+}
+
 export async function runMigrations() {
   // Mandatory pre-connection fixture check and read (fails closed before creating or connecting client)
   const fixturePath = path.resolve(process.cwd(), "tests/postgres_fixture.sql");
@@ -162,8 +404,14 @@ export async function runMigrations() {
     throw new Error(`SAFETY REJECTED: Mandatory test fixture at ${fixturePath} is empty or whitespace-only. Aborting.`);
   }
 
+  const verifSqlPath = path.resolve(process.cwd(), "supabase/tests/v4_3_isolated_verification_queries.sql");
+  if (!fs.existsSync(verifSqlPath)) {
+    throw new Error(`SAFETY REJECTED: Mandatory verification SQL not found at ${verifSqlPath}. Aborting before database connection.`);
+  }
+
   const safety = validateSafetyGuards(process.env);
   const migrationFiles = discoverAndValidateMigrations();
+  const stages = partitionChronologicalMigrationStages(migrationFiles);
 
   const client = new Client({ connectionString: safety.connectionString });
   
@@ -178,7 +426,7 @@ export async function runMigrations() {
 
     validateDatabaseIdentity(actualDbName, safety.expectedDbName);
 
-    // Comprehensive pre-fixture system catalog cleanliness check using array_agg() and corrected OR condition for typrelid
+    // Comprehensive pre-fixture system catalog cleanliness check using array_agg() and logical OR condition for typrelid
     const catalogCheckQuery = `
       SELECT 
         (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace 
@@ -217,21 +465,7 @@ export async function runMigrations() {
     }
 
     const row = catalogCheckResult.rows[0];
-    if (!row || typeof row !== "object" || Array.isArray(row)) {
-      throw new Error("SAFETY REJECTED: Catalog query result row is missing, null, not an object, or an array.");
-    }
-
-    const requiredFields = [
-      "user_objects_count", "user_objects_list",
-      "user_funcs_count", "user_funcs_list",
-      "user_types_count", "user_types_list",
-      "unexpected_schemas_count", "unexpected_schemas_list"
-    ];
-    for (const field of requiredFields) {
-      if (!Object.prototype.hasOwnProperty.call(row, field)) {
-        throw new Error(`SAFETY REJECTED: Catalog result is missing expected field "${field}".`);
-      }
-    }
+    validateCatalogRowShape(row);
 
     const userObjectsCount = validateStrictNonNegativeInteger(row.user_objects_count, "user_objects_count");
     const userObjectsList = validateStringArrayResult(row.user_objects_list, userObjectsCount, "user_objects_list");
@@ -255,30 +489,260 @@ export async function runMigrations() {
     }
 
     console.log("=== SAFETY GUARDS PASSED: SYSTEM CATALOG CLEANLINESS VERIFIED ===");
-    console.log(`Applying ${migrationFiles.length} migrations to isolated database...`);
+    console.log(`Orchestrating ${migrationFiles.length} chronological migrations across staged verification gates...`);
 
-    // 1. Apply fixture
-    console.log("Applying standalone test fixture...");
+    // -------------------------------------------------------------------------
+    // STAGE 1: Apply standalone test fixture exactly once & initialize ledger
+    // -------------------------------------------------------------------------
+    console.log("Stage 1: Applying standalone test fixture (tests/postgres_fixture.sql)...");
     await client.query(fixtureSql);
-    console.log("✅ Fixture applied successfully.");
+    await client.query(`
+      CREATE TABLE public._migrations_ledger (
+        filename TEXT PRIMARY KEY,
+        execution_order INTEGER UNIQUE NOT NULL,
+        stage TEXT NOT NULL,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+    console.log("✅ Stage 1 Complete: Fixture applied and _migrations_ledger initialized.");
 
-    // 2. Apply migrations in chronological order (individual execution to support CREATE INDEX CONCURRENTLY)
     const migrationsDir = path.resolve(process.cwd(), "supabase/migrations");
-    for (const file of migrationFiles) {
-      const filePath = path.join(migrationsDir, file);
-      if (!fs.existsSync(filePath)) {
-        throw new Error(`Migration file not found: ${file}`);
-      }
-      console.log(`Applying migration: ${file}...`);
-      const sql = fs.readFileSync(filePath, "utf8");
-      await client.query(sql);
-      console.log(`✅ Applied: ${file}`);
+    const executionOrderRef = { current: 0 };
+
+    // -------------------------------------------------------------------------
+    // STAGE 2: Apply all earlier migrations (< 20261107000001) chronologically
+    // -------------------------------------------------------------------------
+    console.log(`Stage 2: Applying ${stages.prePhaseA.length} earlier migrations in chronological order...`);
+    for (const file of stages.prePhaseA) {
+      await applyMigrationOnce(client, migrationsDir, file, "pre_phase_a", executionOrderRef);
+    }
+    assert.equal(executionOrderRef.current, stages.prePhaseA.length, "Earlier migration count mismatch");
+    console.log(`✅ Stage 2 Complete: All ${stages.prePhaseA.length} earlier migrations applied.`);
+
+    // -------------------------------------------------------------------------
+    // STAGE 3: Seed valid legacy rows using actual legacy schema & run pre_a
+    // -------------------------------------------------------------------------
+    console.log("Stage 3: Seeding pre-Phase-A profiles, enrollments, legacy payment constraints, and unnormalized legacy payment statuses...");
+    await client.query(`
+      INSERT INTO public.profiles (id, full_name)
+      VALUES
+        ('10000000-0000-4000-8000-000000000001'::uuid, 'Aarav Sharma'),
+        ('10000000-0000-4000-8000-000000000002'::uuid, 'Priya Verma')
+      ON CONFLICT (id) DO NOTHING;
+
+      INSERT INTO public.courses (id, title, slug, description, level, duration, price, status)
+      VALUES (
+        '11000000-0000-4000-8000-000000000011'::uuid,
+        'Legacy Baseline Architecture Course',
+        'legacy-baseline-architecture-course',
+        'Pre-Phase-A baseline course for enrollment backfill verification',
+        'Intermediate',
+        '8 Weeks',
+        1180.00,
+        'published'
+      )
+      ON CONFLICT (id) DO NOTHING;
+
+      INSERT INTO public.course_enrollments (id, user_id, course_id, status, source, order_id)
+      VALUES
+        (
+          '12000000-0000-4000-8000-000000000121'::uuid,
+          '10000000-0000-4000-8000-000000000001'::uuid,
+          '11000000-0000-4000-8000-000000000011'::uuid,
+          'active',
+          'purchase',
+          'ord_fresh_001'
+        ),
+        (
+          '12000000-0000-4000-8000-000000000122'::uuid,
+          '10000000-0000-4000-8000-000000000002'::uuid,
+          '11000000-0000-4000-8000-000000000011'::uuid,
+          'active',
+          'purchase',
+          'ord_fresh_002'
+        )
+      ON CONFLICT (id) DO NOTHING;
+
+      ALTER TABLE public.payments
+        DROP CONSTRAINT IF EXISTS payments_amount_check,
+        ADD CONSTRAINT payments_amount_check CHECK (amount > 0);
+
+      ALTER TABLE public.payments
+        DROP CONSTRAINT IF EXISTS payments_status_check,
+        ADD CONSTRAINT payments_status_check CHECK (
+          LOWER(BTRIM(status, E' \\t\\n\\r\\f\\v')) IN ('captured', 'paid', 'canceled', 'cancelled', 'failed', 'refunded', 'pending')
+        );
+
+      INSERT INTO public.payments (
+        id, user_id, item_type, item_id, item_title,
+        amount, currency, razorpay_order_id, razorpay_payment_id, status, created_at
+      ) VALUES
+        (
+          '10000000-0000-4000-8000-000000000101'::uuid,
+          '10000000-0000-4000-8000-000000000001'::uuid,
+          'course',
+          '11000000-0000-4000-8000-000000000011'::uuid,
+          'Legacy Fresh Baseline Course 1',
+          1180.00,
+          'INR',
+          'ord_fresh_001',
+          'pay_fresh_001',
+          '  CAPTURED  ',
+          NOW() - INTERVAL '3 days'
+        ),
+        (
+          '10000000-0000-4000-8000-000000000102'::uuid,
+          '10000000-0000-4000-8000-000000000002'::uuid,
+          'course',
+          '11000000-0000-4000-8000-000000000011'::uuid,
+          'Legacy Fresh Baseline Course 2',
+          590.00,
+          'INR',
+          'ord_fresh_002',
+          'pay_fresh_002',
+          '  PAID ',
+          NOW() - INTERVAL '2 days'
+        ),
+        (
+          '10000000-0000-4000-8000-000000000103'::uuid,
+          '10000000-0000-4000-8000-000000000001'::uuid,
+          'course',
+          '11000000-0000-4000-8000-000000000011'::uuid,
+          'Legacy Canceled Spelling Payment',
+          499.00,
+          'INR',
+          'ord_legacy_canceled_01',
+          'pay_legacy_canceled_01',
+          'canceled',
+          NOW() - INTERVAL '1 day'
+        ),
+        (
+          '10000000-0000-4000-8000-000000000104'::uuid,
+          '10000000-0000-4000-8000-000000000002'::uuid,
+          'course',
+          '11000000-0000-4000-8000-000000000011'::uuid,
+          'Legacy Uppercase Failed Payment',
+          299.00,
+          'INR',
+          'ord_legacy_failed_01',
+          'pay_legacy_failed_01',
+          '  FAILED ',
+          NOW() - INTERVAL '12 hours'
+        );
+    `);
+
+    runIsolatedVerificationSqlStage(safety.connectionString, "pre_a");
+    console.log("✅ Stage 3 Complete: Legacy rows seeded and pre_a verification passed.");
+
+    // -------------------------------------------------------------------------
+    // STAGE 4: Apply Phase A exactly once and run post_a verification
+    // -------------------------------------------------------------------------
+    console.log("Stage 4: Applying Phase A migration and verifying post_a...");
+    await applyMigrationOnce(client, migrationsDir, stages.phaseA, "phase_a", executionOrderRef);
+
+    // Explicitly assert the exact normalized status and backfilled invoice_number of each seeded legacy payment row after Phase A
+    const normRes = await client.query(`
+      SELECT razorpay_payment_id, status, invoice_number
+      FROM public.payments
+      WHERE razorpay_payment_id IN (
+        'pay_fresh_001',
+        'pay_fresh_002',
+        'pay_legacy_canceled_01',
+        'pay_legacy_failed_01'
+      )
+      ORDER BY razorpay_payment_id ASC;
+    `);
+    const rowMap = new Map(normRes.rows.map(r => [r.razorpay_payment_id, r]));
+    assert.equal(rowMap.get("pay_fresh_001")?.status, "captured", "pay_fresh_001 status must normalize from '  CAPTURED  ' to 'captured'");
+    assert.match(rowMap.get("pay_fresh_001")?.invoice_number || "", /^DM\/\d{2}-\d{2}\/\d{4,}$/, "pay_fresh_001 must have a backfilled invoice_number");
+    assert.equal(rowMap.get("pay_fresh_002")?.status, "paid", "pay_fresh_002 status must normalize from '  PAID ' to 'paid'");
+    assert.match(rowMap.get("pay_fresh_002")?.invoice_number || "", /^DM\/\d{2}-\d{2}\/\d{4,}$/, "pay_fresh_002 must have a backfilled invoice_number");
+    assert.equal(rowMap.get("pay_legacy_canceled_01")?.status, "cancelled", "pay_legacy_canceled_01 status must normalize from 'canceled' to 'cancelled'");
+    assert.equal(rowMap.get("pay_legacy_canceled_01")?.invoice_number, null, "pay_legacy_canceled_01 must not have an invoice_number");
+    assert.equal(rowMap.get("pay_legacy_failed_01")?.status, "failed", "pay_legacy_failed_01 status must normalize from '  FAILED ' to 'failed'");
+    assert.equal(rowMap.get("pay_legacy_failed_01")?.invoice_number, null, "pay_legacy_failed_01 must not have an invoice_number");
+
+    runIsolatedVerificationSqlStage(safety.connectionString, "post_a");
+    console.log("✅ Stage 4 Complete: Phase A applied, legacy status normalization verified, and post_a verification passed.");
+
+    // -------------------------------------------------------------------------
+    // STAGE 5: Apply Phase B outside an explicit transaction and run post_b
+    // -------------------------------------------------------------------------
+    console.log("Stage 5: Applying Phase B concurrent index migration outside any explicit transaction...");
+    await applyMigrationOnce(client, migrationsDir, stages.phaseB, "phase_b", executionOrderRef);
+
+    // Explicitly verify all 8 expected index names and assert both indisvalid and indisready are true
+    const idxCheckRes = await client.query(`
+      SELECT
+        c.relname AS index_name,
+        i.indisvalid AS is_valid,
+        i.indisready AS is_ready
+      FROM pg_catalog.pg_index i
+      JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+      JOIN pg_catalog.pg_namespace nc ON nc.oid = c.relnamespace
+      WHERE nc.nspname = 'public'
+        AND c.relname = ANY($1::text[])
+      ORDER BY c.relname ASC;
+    `, [EXPECTED_PHASE_B_INDEXES]);
+
+    assert.equal(
+      idxCheckRes.rows.length,
+      EXPECTED_PHASE_B_INDEXES.length,
+      `Expected all ${EXPECTED_PHASE_B_INDEXES.length} Phase B indexes to exist in public schema`
+    );
+
+    const foundIndexNames = idxCheckRes.rows.map(r => r.index_name);
+    for (const expectedName of EXPECTED_PHASE_B_INDEXES) {
+      assert.ok(foundIndexNames.includes(expectedName), `Missing expected Phase B index: ${expectedName}`);
+    }
+    for (const idxRow of idxCheckRes.rows) {
+      assert.equal(idxRow.is_valid, true, `Phase B index "${idxRow.index_name}" must have indisvalid = true`);
+      assert.equal(idxRow.is_ready, true, `Phase B index "${idxRow.index_name}" must have indisready = true`);
+    }
+
+    runIsolatedVerificationSqlStage(safety.connectionString, "post_b");
+    console.log("✅ Stage 5 Complete: Phase B applied non-transactionally, all 8 indexes verified valid & ready, and post_b passed.");
+
+    // -------------------------------------------------------------------------
+    // STAGE 6: Apply all remaining migrations (> 20261107000002) exactly once
+    // -------------------------------------------------------------------------
+    console.log(`Stage 6: Applying ${stages.postPhaseB.length} remaining migrations in chronological order...`);
+    for (const file of stages.postPhaseB) {
+      await applyMigrationOnce(client, migrationsDir, file, "post_phase_b", executionOrderRef);
+    }
+
+    // -------------------------------------------------------------------------
+    // STAGE 7: Verify migration execution ledger (exactly-once proof)
+    // -------------------------------------------------------------------------
+    const ledgerRes = await client.query(
+      "SELECT filename, execution_order, stage FROM public._migrations_ledger ORDER BY execution_order ASC;"
+    );
+    assert.equal(
+      ledgerRes.rows.length,
+      migrationFiles.length,
+      `Migration ledger row count (${ledgerRes.rows.length}) must exactly match discovered migrations (${migrationFiles.length})`
+    );
+    for (let i = 0; i < migrationFiles.length; i++) {
+      assert.equal(
+        ledgerRes.rows[i].filename,
+        migrationFiles[i],
+        `Ledger order mismatch at position ${i + 1}: expected ${migrationFiles[i]}, got ${ledgerRes.rows[i].filename}`
+      );
+      assert.equal(
+        Number(ledgerRes.rows[i].execution_order),
+        i + 1,
+        `Ledger execution_order must be contiguous 1..${migrationFiles.length}`
+      );
     }
 
     console.log("\n========================================================");
-    console.log(`SUCCESS: ALL ${migrationFiles.length} MIGRATIONS APPLIED SUCCESSFULLY`);
+    console.log(`SUCCESS: ALL ${migrationFiles.length} MIGRATIONS APPLIED EXACTLY ONCE AND VERIFIED`);
     console.log("========================================================");
-    return { success: true, count: migrationFiles.length };
+    return {
+      success: true,
+      count: migrationFiles.length,
+      ledger: ledgerRes.rows
+    };
   } finally {
     await client.end().catch(() => {});
   }
@@ -287,7 +751,7 @@ export async function runMigrations() {
 // Only run if executed directly (portable check using fileURLToPath)
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   runMigrations().catch(err => {
-    console.error("❌ Migration failed with safety error:", err.message);
+    console.error("❌ Migration orchestration failed with safety error:", err.message);
     process.exit(1);
   });
 }

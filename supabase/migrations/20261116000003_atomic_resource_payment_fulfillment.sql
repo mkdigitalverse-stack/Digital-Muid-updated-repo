@@ -63,7 +63,12 @@ BEGIN
   END IF;
 END $$;
 
--- 1. Reconcile resource_purchases & payments columns, nullability, and active partial user+resource index
+-- 1. Reconcile resources, resource_purchases & payments columns, nullability, and active partial user+resource index
+ALTER TABLE public.resources
+  ADD COLUMN IF NOT EXISTS access_type TEXT NOT NULL DEFAULT 'free',
+  ADD COLUMN IF NOT EXISTS price NUMERIC(10,2) DEFAULT 0.00,
+  ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'INR';
+
 ALTER TABLE public.resource_purchases
   ADD COLUMN IF NOT EXISTS customer_email TEXT,
   ADD COLUMN IF NOT EXISTS customer_phone TEXT,
