@@ -4,7 +4,12 @@ import express from "express";
 import path from "path";
 import fs from "fs";
 import { createServer as createViteServer } from "vite";
-import { isRazorpayConfigured, isWebhookConfigured } from "./server/razorpay.js";
+import {
+  isRazorpayConfigured,
+  isWebhookConfigured,
+  isStagingEnvironment,
+  validateStagingRazorpayConfig
+} from "./server/razorpay.js";
 import { isSupabaseServerConfigured } from "./server/supabaseServer.js";
 import { isMailerConfigured } from "./server/mailerService.js";
 import { handleRazorpayWebhook } from "./server/paymentWebhook.js";
@@ -43,6 +48,13 @@ function buildClientEnvScript(isProd: boolean): string {
 
   if (!isProd && safety.isLiveRazorpay) {
     clientRazorpayKey = "";
+  }
+
+  if (isStagingEnvironment()) {
+    const stagingCheck = validateStagingRazorpayConfig();
+    if (!stagingCheck.valid) {
+      clientRazorpayKey = "";
+    }
   }
 
   const clientEnv = {

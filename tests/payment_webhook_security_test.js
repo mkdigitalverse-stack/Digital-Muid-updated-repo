@@ -6,6 +6,7 @@
 
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { verifyWebhookSignature } from "../server/razorpay.js";
 
 console.log("=== STARTING RAZORPAY WEBHOOK SECURITY & SIGNATURE TESTS ===");
 
@@ -18,7 +19,9 @@ function computeSignature(payload, secret) {
     .digest("hex");
 }
 
-// Test 1: Valid HMAC-SHA256 signature computation and matching
+process.env.RAZORPAY_WEBHOOK_SECRET = WEBHOOK_SECRET;
+
+// Test 1: Valid HMAC-SHA256 signature verification
 console.log("Running Test 1: Valid HMAC-SHA256 signature verification...");
 const samplePayload = {
   event: "payment.captured",
@@ -37,32 +40,26 @@ const samplePayload = {
 const payloadString = JSON.stringify(samplePayload);
 const validSig = computeSignature(payloadString, WEBHOOK_SECRET);
 
-const expectedMatch = crypto.timingSafeEqual(
-  Buffer.from(validSig),
-  Buffer.from(computeSignature(payloadString, WEBHOOK_SECRET))
-);
-assert.equal(expectedMatch, true, "Valid signature must match via timingSafeEqual");
+assert.equal(verifyWebhookSignature(payloadString, validSig), true, "Valid signature must pass");
 console.log("✅ Test 1 Passed.");
 
-// Test 2: Invalid signature mismatch detection
-console.log("Running Test 2: Invalid signature rejection...");
-const invalidSig = "deadbeef1234567890abcdef";
-const invalidMatch = crypto.timingSafeEqual(
-  Buffer.from(invalidSig),
-  Buffer.from(computeSignature(payloadString, WEBHOOK_SECRET))
-);
-assert.equal(invalidMatch, false, "Invalid signature must not match");
+// Test 2: Mismatched length signature rejection (safe failure, no throw)
+console.log("Running Test 2: Mismatched length signature rejection...");
+const shortSig = "deadbeef1234567890abcdef";
+assert.equal(verifyWebhookSignature(payloadString, shortSig), false, "Short signature must safely fail");
 console.log("✅ Test 2 Passed.");
 
-// Test 3: Modified payload body detection
-console.log("Running Test 3: Modified request body signature mismatch...");
-const modifiedPayload = JSON.stringify({ ...samplePayload, payload: { payment: { entity: { id: "pay_tampered" } } } });
-const tamperedMatch = crypto.timingSafeEqual(
-  Buffer.from(validSig),
-  Buffer.from(computeSignature(modifiedPayload, WEBHOOK_SECRET))
-);
-assert.equal(tamperedMatch, false, "Modified payload body must fail signature verification");
+// Test 3: Equal-length invalid signature rejection
+console.log("Running Test 3: Equal-length invalid digest rejection...");
+const forgedSig = "0".repeat(64);
+assert.equal(verifyWebhookSignature(payloadString, forgedSig), false, "Forged signature must safely fail");
 console.log("✅ Test 3 Passed.");
+
+// Test 4: Modified payload body detection
+console.log("Running Test 4: Modified request body signature mismatch...");
+const modifiedPayload = JSON.stringify({ ...samplePayload, payload: { payment: { entity: { id: "pay_tampered" } } } });
+assert.equal(verifyWebhookSignature(modifiedPayload, validSig), false, "Modified payload body must fail signature verification");
+console.log("✅ Test 4 Passed.");
 
 console.log("\n========================================================");
 console.log("SUCCESS: ALL RAZORPAY WEBHOOK SECURITY TESTS PASSED");
