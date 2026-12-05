@@ -46,11 +46,9 @@ console.log("✅ Test 1 Passed.");
 
 // Test 2: Invalid signature mismatch detection
 console.log("Running Test 2: Invalid signature rejection...");
-const invalidSig = "deadbeef1234567890abcdef";
-const invalidMatch = crypto.timingSafeEqual(
-  Buffer.from(invalidSig),
-  Buffer.from(computeSignature(payloadString, WEBHOOK_SECRET))
-);
+const invalidSig = Buffer.alloc(32, 0); // 32 bytes (64 hex chars equivalent)
+const computedBuf = Buffer.from(computeSignature(payloadString, WEBHOOK_SECRET), "hex");
+const invalidMatch = invalidSig.length === computedBuf.length && crypto.timingSafeEqual(invalidSig, computedBuf);
 assert.equal(invalidMatch, false, "Invalid signature must not match");
 console.log("✅ Test 2 Passed.");
 
