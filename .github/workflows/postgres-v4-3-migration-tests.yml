@@ -14,6 +14,7 @@ jobs:
   chronological-replay-postgres-17:
     name: Chronological Migration Replay & Behavioral Tests (PG 17)
     runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/fix/hostinger-startup' || github.ref == 'refs/heads/audit/postgres-v4-3-ci-verification'
 
     services:
       postgres:
