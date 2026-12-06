@@ -2,7 +2,7 @@
  * DIGITALMUID V4.3 — SINGLE COHERENT CHRONOLOGICAL MIGRATION ORCHESTRATOR (SAFETY HARDENED)
  * File: tests/run_postgres_migrations.mjs
  *
- * Dynamically discovers, validates, and applies all 25 timestamped migration files
+ * Dynamically discovers, validates, and applies all timestamped migration files
  * in strict chronological order with:
  *   1. Strict fail-closed database isolation guards (approved host, exact DB name, clean-database catalog check)
  *   2. Mandatory pre-connection test fixture validation & single application (tests/postgres_fixture.sql)
@@ -261,6 +261,117 @@ export function validateDatabaseIdentity(actualDbName, expectedDbName) {
   return true;
 }
 
+export function validateServerVersion17(versionInfo) {
+  if (!versionInfo || typeof versionInfo !== "object" || Array.isArray(versionInfo)) {
+    throw new Error("SAFETY REJECTED: PostgreSQL server version query returned invalid row shape.");
+  }
+  const fullVersion = typeof versionInfo.full_version === "string" ? versionInfo.full_version.trim() : "";
+  const serverVersion = typeof versionInfo.server_version === "string" ? versionInfo.server_version.trim() : "";
+  const majorNum = validateStrictNonNegativeInteger(versionInfo.major_version, "server_version_major");
+
+  if (!fullVersion || !fullVersion.startsWith("PostgreSQL ")) {
+    throw new Error(`SAFETY REJECTED: Unexpected PostgreSQL version() output: "${fullVersion || "<empty>"}".`);
+  }
+  if (!serverVersion) {
+    throw new Error("SAFETY REJECTED: Empty server_version returned by PostgreSQL server.");
+  }
+  if (majorNum !== 17) {
+    throw new Error(`SAFETY REJECTED: Expected PostgreSQL server major version 17, but connected server reported major version ${majorNum} (${serverVersion}). Aborting.`);
+  }
+  return { fullVersion, serverVersion, majorVersion: majorNum };
+}
+
+export function validateDockerBridgeEnv(env = process.env) {
+  const rawAllow = env.DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE;
+  const rawCidr = env.DIGITALMUID_LOCAL_DOCKER_CIDR;
+  const rawServerIp = env.DIGITALMUID_LOCAL_DOCKER_SERVER_IP;
+
+  if (rawAllow === undefined || rawAllow === "" || rawAllow === "false") {
+    if (rawCidr !== undefined && String(rawCidr).trim() !== "") {
+      throw new Error("SAFETY REJECTED: DIGITALMUID_LOCAL_DOCKER_CIDR was set without DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE='true'.");
+    }
+    if (rawServerIp !== undefined && String(rawServerIp).trim() !== "") {
+      throw new Error("SAFETY REJECTED: DIGITALMUID_LOCAL_DOCKER_SERVER_IP was set without DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE='true'.");
+    }
+    return { allowDockerBridge: false, dockerCidr: null, serverIp: null };
+  }
+
+  if (rawAllow !== "true") {
+    throw new Error(`SAFETY REJECTED: DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE must be 'true' or 'false', got "${rawAllow}".`);
+  }
+
+  if (typeof rawCidr !== "string" || rawCidr.trim() === "" || /\r|\n/.test(rawCidr)) {
+    throw new Error("SAFETY REJECTED: DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE='true' requires an explicit valid single-line RFC1918 DIGITALMUID_LOCAL_DOCKER_CIDR.");
+  }
+
+  const cidr = rawCidr.trim();
+  const match = cidr.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/);
+  if (!match) {
+    throw new Error(`SAFETY REJECTED: Invalid DIGITALMUID_LOCAL_DOCKER_CIDR format "${cidr}". Expected strict IPv4 CIDR (e.g. 172.18.0.0/16).`);
+  }
+
+  const octetStrs = [match[1], match[2], match[3], match[4]];
+  const prefixStr = match[5];
+  if (octetStrs.some(s => s.length > 1 && s.startsWith("0")) || (prefixStr.length > 1 && prefixStr.startsWith("0"))) {
+    throw new Error(`SAFETY REJECTED: Leading-zero octets or prefix are not permitted in CIDR "${cidr}".`);
+  }
+
+  const octets = octetStrs.map(Number);
+  const prefix = Number(prefixStr);
+  if (octets.some(o => !Number.isInteger(o) || o < 0 || o > 255)) {
+    throw new Error(`SAFETY REJECTED: Out-of-range IPv4 octet in DIGITALMUID_LOCAL_DOCKER_CIDR "${cidr}".`);
+  }
+  if (!Number.isInteger(prefix) || prefix < 16 || prefix > 32) {
+    throw new Error(`SAFETY REJECTED: DIGITALMUID_LOCAL_DOCKER_CIDR "${cidr}" prefix /${prefix} is outside allowed /16../32 range.`);
+  }
+
+  const isRfc1918 =
+    octets[0] === 10 ||
+    (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
+    (octets[0] === 192 && octets[1] === 168);
+
+  if (!isRfc1918) {
+    throw new Error(`SAFETY REJECTED: DIGITALMUID_LOCAL_DOCKER_CIDR "${cidr}" is not a private RFC1918 subnet.`);
+  }
+
+  const ipUint32 = ((octets[0] << 24) >>> 0) + ((octets[1] << 16) >>> 0) + ((octets[2] << 8) >>> 0) + octets[3];
+  const mask = prefix === 0 ? 0 : ((0xFFFFFFFF << (32 - prefix)) >>> 0);
+  if (prefix < 32 && ((ipUint32 & mask) >>> 0) !== ipUint32) {
+    throw new Error(`SAFETY REJECTED: DIGITALMUID_LOCAL_DOCKER_CIDR "${cidr}" has non-zero host bits (must be a canonical network address).`);
+  }
+
+  if (typeof rawServerIp !== "string" || rawServerIp.trim() === "" || /\r|\n/.test(rawServerIp)) {
+    throw new Error("SAFETY REJECTED: DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE='true' requires a valid single-line DIGITALMUID_LOCAL_DOCKER_SERVER_IP.");
+  }
+
+  const serverIp = rawServerIp.trim();
+  const ipMatch = serverIp.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!ipMatch) {
+    throw new Error(`SAFETY REJECTED: Invalid DIGITALMUID_LOCAL_DOCKER_SERVER_IP format "${serverIp}".`);
+  }
+  const sOctetStrs = [ipMatch[1], ipMatch[2], ipMatch[3], ipMatch[4]];
+  if (sOctetStrs.some(s => s.length > 1 && s.startsWith("0"))) {
+    throw new Error(`SAFETY REJECTED: Leading-zero octets are not permitted in server IP "${serverIp}".`);
+  }
+  const sOctets = sOctetStrs.map(Number);
+  if (sOctets.some(o => !Number.isInteger(o) || o < 0 || o > 255)) {
+    throw new Error(`SAFETY REJECTED: Out-of-range octet in server IP "${serverIp}".`);
+  }
+
+  const sIpUint32 = ((sOctets[0] << 24) >>> 0) + ((sOctets[1] << 16) >>> 0) + ((sOctets[2] << 8) >>> 0) + sOctets[3];
+  if (prefix < 32) {
+    if (((sIpUint32 & mask) >>> 0) !== ((ipUint32 & mask) >>> 0)) {
+      throw new Error(`SAFETY REJECTED: Server IP "${serverIp}" does not belong to Docker CIDR "${cidr}".`);
+    }
+  } else {
+    if (sIpUint32 !== ipUint32) {
+      throw new Error(`SAFETY REJECTED: Server IP "${serverIp}" does not match host CIDR "${cidr}".`);
+    }
+  }
+
+  return { allowDockerBridge: true, dockerCidr: cidr, serverIp };
+}
+
 export function validateStrictNonNegativeInteger(val, fieldName) {
   if (val === null || val === undefined) {
     throw new Error(`SAFETY REJECTED: Catalog query returned null/undefined for ${fieldName}.`);
@@ -365,7 +476,7 @@ async function applyMigrationOnce(client, migrationsDir, file, stageName, execut
   console.log(`✅ [${stageName}] Applied migration (#${executionOrderRef.current}): ${file}`);
 }
 
-function runIsolatedVerificationSqlStage(connectionString, stage) {
+function runIsolatedVerificationSqlStage(connectionString, stage, dockerBridgeConfig = { allowDockerBridge: false, dockerCidr: null }) {
   const allowedStages = ["pre_a", "post_a", "post_b"];
   if (!allowedStages.includes(stage)) {
     throw new Error(`SAFETY REJECTED: Invalid verification stage "${stage}".`);
@@ -376,15 +487,25 @@ function runIsolatedVerificationSqlStage(connectionString, stage) {
     throw new Error(`SAFETY REJECTED: Verification SQL file missing at ${verifSqlPath}.`);
   }
 
-  console.log(`=== EXECUTING ISOLATED VERIFICATION QUERIES (verify_stage=${stage}) ===`);
+  const psqlArgs = [
+    connectionString,
+    "-v", "ON_ERROR_STOP=1",
+    "-v", `verify_stage=${stage}`
+  ];
+
+  if (dockerBridgeConfig.allowDockerBridge) {
+    psqlArgs.push(
+      "-v", "allow_local_docker_bridge=true",
+      "-v", `local_docker_cidr=${dockerBridgeConfig.dockerCidr}`
+    );
+  }
+
+  psqlArgs.push("-f", verifSqlPath);
+
+  console.log(`=== EXECUTING ISOLATED VERIFICATION QUERIES (verify_stage=${stage}, docker_bridge=${dockerBridgeConfig.allowDockerBridge ? dockerBridgeConfig.dockerCidr : "disabled"}) ===`);
   execFileSync(
     "psql",
-    [
-      connectionString,
-      "-v", "ON_ERROR_STOP=1",
-      "-v", `verify_stage=${stage}`,
-      "-f", verifSqlPath
-    ],
+    psqlArgs,
     {
       stdio: "inherit",
       env: process.env
@@ -410,6 +531,7 @@ export async function runMigrations() {
   }
 
   const safety = validateSafetyGuards(process.env);
+  const dockerBridgeConfig = validateDockerBridgeEnv(process.env);
   const migrationFiles = discoverAndValidateMigrations();
   const stages = partitionChronologicalMigrationStages(migrationFiles);
 
@@ -425,6 +547,29 @@ export async function runMigrations() {
     const actualDbName = dbCheckResult.rows[0].db_name;
 
     validateDatabaseIdentity(actualDbName, safety.expectedDbName);
+
+    // Explicitly query and assert actual PostgreSQL 17 server version via SQL
+    const showVerRes = await client.query("SHOW server_version;");
+    const versionCheckRes = await client.query(`
+      SELECT
+        pg_catalog.version() AS full_version,
+        pg_catalog.current_setting('server_version') AS server_version,
+        (pg_catalog.current_setting('server_version_num')::integer / 10000) AS major_version;
+    `);
+    const verifiedVersion = validateServerVersion17(versionCheckRes.rows?.[0]);
+    console.log("=== POSTGRESQL SERVER VERSION VERIFIED ===");
+    console.log(`SELECT version(): ${verifiedVersion.fullVersion}`);
+    console.log(`SHOW server_version: ${showVerRes.rows?.[0]?.server_version ?? verifiedVersion.serverVersion}`);
+    console.log(`Major version asserted: ${verifiedVersion.majorVersion}`);
+
+    const srvAddrRes = await client.query("SELECT COALESCE(host(pg_catalog.inet_server_addr()), 'unix-socket') AS srv_addr;");
+    const actualSrvAddr = srvAddrRes.rows?.[0]?.srv_addr;
+    if (dockerBridgeConfig.allowDockerBridge) {
+      if (actualSrvAddr !== dockerBridgeConfig.serverIp) {
+        throw new Error(`SAFETY REJECTED: Connected PostgreSQL server address ("${actualSrvAddr}") does not match expected Docker server IP ("${dockerBridgeConfig.serverIp}").`);
+      }
+      console.log(`Verified PostgreSQL inet_server_addr() matches expected Docker container IP: ${actualSrvAddr}`);
+    }
 
     // Comprehensive pre-fixture system catalog cleanliness check using array_agg() and logical OR condition for typrelid
     const catalogCheckQuery = `
@@ -631,7 +776,7 @@ export async function runMigrations() {
         );
     `);
 
-    runIsolatedVerificationSqlStage(safety.connectionString, "pre_a");
+    runIsolatedVerificationSqlStage(safety.connectionString, "pre_a", dockerBridgeConfig);
     console.log("✅ Stage 3 Complete: Legacy rows seeded and pre_a verification passed.");
 
     // -------------------------------------------------------------------------
@@ -662,7 +807,7 @@ export async function runMigrations() {
     assert.equal(rowMap.get("pay_legacy_failed_01")?.status, "failed", "pay_legacy_failed_01 status must normalize from '  FAILED ' to 'failed'");
     assert.equal(rowMap.get("pay_legacy_failed_01")?.invoice_number, null, "pay_legacy_failed_01 must not have an invoice_number");
 
-    runIsolatedVerificationSqlStage(safety.connectionString, "post_a");
+    runIsolatedVerificationSqlStage(safety.connectionString, "post_a", dockerBridgeConfig);
     console.log("✅ Stage 4 Complete: Phase A applied, legacy status normalization verified, and post_a verification passed.");
 
     // -------------------------------------------------------------------------
@@ -700,7 +845,7 @@ export async function runMigrations() {
       assert.equal(idxRow.is_ready, true, `Phase B index "${idxRow.index_name}" must have indisready = true`);
     }
 
-    runIsolatedVerificationSqlStage(safety.connectionString, "post_b");
+    runIsolatedVerificationSqlStage(safety.connectionString, "post_b", dockerBridgeConfig);
     console.log("✅ Stage 5 Complete: Phase B applied non-transactionally, all 8 indexes verified valid & ready, and post_b passed.");
 
     // -------------------------------------------------------------------------

@@ -34,6 +34,8 @@ import os from "node:os";
 import {
   validateSafetyGuards,
   validateDatabaseIdentity,
+  validateServerVersion17,
+  validateDockerBridgeEnv,
   discoverAndValidateMigrations,
   partitionChronologicalMigrationStages,
   splitPhaseBStatements,
@@ -447,14 +449,14 @@ testCatalogSqlSyntaxAndRowShape();
 // 20. Chronological migration stage partitioning & Phase B non-transactional statement splitting
 function testMigrationOrchestrationPartitioningAndPhaseBSplit() {
   const migrations = discoverAndValidateMigrations();
-  assert.equal(migrations.length, 25, "Expected all 25 repository migrations to be discovered");
+  assert.equal(migrations.length, 26, "Expected all 26 repository migrations to be discovered");
   assert.equal(migrations[0], "20260826000001_prevent_duplicate_active_bookings.sql", "Earliest migration must be 20260826000001");
 
   const stages = partitionChronologicalMigrationStages(migrations);
   assert.equal(stages.prePhaseA.length, 18, "Expected 18 earlier migrations before Phase A");
   assert.equal(stages.phaseA, PHASE_A_MIGRATION);
   assert.equal(stages.phaseB, PHASE_B_MIGRATION);
-  assert.equal(stages.postPhaseB.length, 5, "Expected 5 later migrations after Phase B");
+  assert.equal(stages.postPhaseB.length, 6, "Expected 6 later migrations after Phase B");
   assert.equal(stages.prePhaseA.length + 1 + 1 + stages.postPhaseB.length, migrations.length);
 
   // Fail closed if Phase A or Phase B is skipped/missing
@@ -488,6 +490,72 @@ function testMigrationOrchestrationPartitioningAndPhaseBSplit() {
 }
 
 testMigrationOrchestrationPartitioningAndPhaseBSplit();
+
+// 21. PostgreSQL 17 server version enforcement (fail-closed)
+function testServerVersion17Validation() {
+  const valid = validateServerVersion17({
+    full_version: "PostgreSQL 17.4 (Debian 17.4-1.pgdg120+2) on x86_64-pc-linux-gnu",
+    server_version: "17.4 (Debian 17.4-1.pgdg120+2)",
+    major_version: 17
+  });
+  assert.equal(valid.majorVersion, 17);
+
+  for (const badMajor of [15, 16, 18, "16", "18"]) {
+    assert.throws(
+      () => validateServerVersion17({
+        full_version: `PostgreSQL ${badMajor}.0 on x86_64`,
+        server_version: `${badMajor}.0`,
+        major_version: badMajor
+      }),
+      /Expected PostgreSQL server major version 17/
+    );
+  }
+
+  for (const malformed of [null, undefined, [], { full_version: "MySQL 8.0", server_version: "8.0", major_version: 17 }, { full_version: "PostgreSQL 17.0", server_version: "", major_version: 17 }]) {
+    assert.throws(() => validateServerVersion17(malformed), /SAFETY REJECTED:/);
+  }
+  console.log("PASS: PostgreSQL 17 server version enforcement verified fail-closed.");
+}
+
+testServerVersion17Validation();
+
+// 22. Isolated Docker bridge CIDR and server IP validation (fail-closed)
+function testDockerBridgeEnvValidation() {
+  assert.deepEqual(validateDockerBridgeEnv({}), { allowDockerBridge: false, dockerCidr: null, serverIp: null });
+  assert.deepEqual(validateDockerBridgeEnv({ DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "false" }), { allowDockerBridge: false, dockerCidr: null, serverIp: null });
+
+  assert.deepEqual(
+    validateDockerBridgeEnv({
+      DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true",
+      DIGITALMUID_LOCAL_DOCKER_CIDR: "172.18.0.0/16",
+      DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "172.18.0.2"
+    }),
+    { allowDockerBridge: true, dockerCidr: "172.18.0.0/16", serverIp: "172.18.0.2" }
+  );
+
+  const badEnvs = [
+    { DIGITALMUID_LOCAL_DOCKER_CIDR: "172.18.0.0/16" }, // CIDR without opt-in
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "yes" },
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true" }, // missing CIDR and server IP
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.18.0.0/16" }, // missing server IP
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.18.0.0/16", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "192.168.1.1" }, // server IP outside CIDR
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.18.0.5/16", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "172.18.0.5" }, // non-zero host bits in CIDR
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "010.0.0.0/16", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "10.0.0.1" }, // leading-zero octet in CIDR
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.18.0.0/016", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "172.18.0.1" }, // leading-zero prefix
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.18.0.0/16", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "0172.18.0.1" }, // leading-zero octet in server IP
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "0.0.0.0/0", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "0.0.0.1" }, // broad
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.16.0.0/12", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "172.16.0.1" }, // prefix < /16
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "8.8.8.0/24", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "8.8.8.8" }, // public IP
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.32.0.0/16", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "172.32.0.1" }, // non-RFC1918
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.18.0.0/16\n", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "172.18.0.2" } // newline injection
+  ];
+  for (const badEnv of badEnvs) {
+    assert.throws(() => validateDockerBridgeEnv(badEnv), /SAFETY REJECTED:/);
+  }
+  console.log("PASS: Isolated Docker bridge CIDR opt-in and server-IP validation verified fail-closed.");
+}
+
+testDockerBridgeEnvValidation();
 
 console.log("\n========================================================");
 console.log("SUCCESS: ALL POSTGRESQL SAFETY GUARD REGRESSION TESTS PASSED");
