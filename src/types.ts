@@ -548,6 +548,17 @@ export interface RecoverLeadResult {
   [key: string]: any;
 }
 
+export type TaxInvoiceStatus = 'PENDING_RECIPIENT_STATE' | 'FINALIZED' | 'EXEMPT';
+
+export interface SupplierEstablishment {
+  establishmentId: string;
+  legalName: string;
+  gstin: string;
+  stateCode: string;
+  stateName: string;
+  address: string;
+}
+
 export interface InvoiceModel {
   invoiceNumber: string;
   paymentId: string;
@@ -556,16 +567,32 @@ export interface InvoiceModel {
   customerEmail?: string;
   customerPhone?: string;
   customerState?: string;
+  customerStateCode?: string;
   billingAddress?: string;
   userId?: string;
   studentId?: string;
   enrollmentId?: string;
   itemTitle?: string;
   itemType?: string;
+  deliveryMode?: string;
   amount: number;
   currency: string;
   paymentDate: string;
   status: string;
+  placeOfSupply?: string;
+  placeOfSupplyCode?: string;
+  supplierGstin?: string;
+  supplierState?: string;
+  supplierStateCode?: string;
+  establishmentId?: string;
+  isInterState?: boolean;
+  supplyType?: 'INTER_STATE' | 'INTRA_STATE';
+  baseAmount?: number;
+  taxAmount?: number;
+  cgstAmount?: number;
+  sgstAmount?: number;
+  igstAmount?: number;
+  taxInvoiceStatus?: TaxInvoiceStatus;
   [key: string]: any;
 }
 
@@ -577,6 +604,7 @@ export interface CreditNoteModel {
   customerEmail?: string;
   customerPhone?: string;
   customerState?: string;
+  customerStateCode?: string;
   billingAddress?: string;
   userId?: string;
   studentId?: string;
@@ -588,8 +616,23 @@ export interface CreditNoteModel {
   paymentDate: string;
   refundDate: string;
   invoiceNumber?: string;
+  originalInvoiceNumber?: string;
   refundId?: string;
   reason?: string;
+  isPartial?: boolean;
+  placeOfSupply?: string;
+  placeOfSupplyCode?: string;
+  supplierGstin?: string;
+  supplierState?: string;
+  supplierStateCode?: string;
+  establishmentId?: string;
+  isInterState?: boolean;
+  supplyType?: 'INTER_STATE' | 'INTRA_STATE';
+  baseAmount?: number;
+  taxAmount?: number;
+  cgstAmount?: number;
+  sgstAmount?: number;
+  igstAmount?: number;
   [key: string]: any;
 }
 

@@ -299,6 +299,8 @@ export const paymentService = {
     razorpay_payment_id: string;
     razorpay_signature: string;
     courseId: string;
+    customerState?: string;
+    customerStateCode?: string;
   }): Promise<VerifyCoursePaymentResult> {
     try {
       if (!isSupabaseConfigured()) {

@@ -304,7 +304,9 @@ export async function sendCourseAccessEmail({
   amount,
   currency = "INR",
   orderId,
-  paymentId
+  paymentId,
+  customerState = "",
+  customerStateCode = ""
 }) {
   const templateType = "course_access";
   const recipient = (to || "").trim();
@@ -351,6 +353,8 @@ export async function sendCourseAccessEmail({
       orderId,
       customerName: studentName,
       customerEmail: recipient,
+      customerState,
+      customerStateCode,
       itemTitle: courseTitle,
       itemType: "course",
       amount,
@@ -725,7 +729,9 @@ export async function sendConsultationConfirmationEmail({
   gstAmount,
   orderId,
   paymentId,
-  invoiceToken = null
+  invoiceToken = null,
+  customerState = "",
+  customerStateCode = ""
 }) {
   const templateType = "consultation_confirmation";
   const recipient = (to || "").trim();
@@ -774,6 +780,8 @@ export async function sendConsultationConfirmationEmail({
       orderId,
       customerName,
       customerEmail: recipient,
+      customerState,
+      customerStateCode,
       itemTitle: "Strategic Business Growth & Scaling Consultation",
       itemType: "consultation",
       amount,
@@ -1104,7 +1112,9 @@ export async function sendResourceDeliveryEmail({
   orderId,
   paymentId,
   invoiceToken = null,
-  resourceAccessToken = null
+  resourceAccessToken = null,
+  customerState = "",
+  customerStateCode = ""
 }) {
   const templateType = "resource_delivery";
   const recipient = (to || "").trim();
@@ -1151,6 +1161,8 @@ export async function sendResourceDeliveryEmail({
       orderId,
       customerName,
       customerEmail: recipient,
+      customerState,
+      customerStateCode,
       itemTitle: resourceTitle,
       itemType: "resource",
       amount,
