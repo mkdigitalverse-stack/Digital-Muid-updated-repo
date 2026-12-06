@@ -452,6 +452,62 @@ async function runRealPaymentTests() {
       }
       assert.ok(mismatchCaught, "Mismatched retry amount for existing refund_id must fail closed with P0001");
 
+      // 5C-2. Reject cross-payment refund_id reuse (SQLSTATE P0001)
+      let crossPayCaught = false;
+      await setupClient.query("SAVEPOINT sp_cn_cross_pay;");
+      try {
+        await setupClient.query(`
+          SELECT * FROM public.record_credit_note_with_limit(
+            $1, 'rfnd_res_partial_01', 118.00, 'Cross-payment refund_id reuse attempt', $2::uuid, 'INR', NOW()
+          );
+        `, [consultationPayId, testUserId]);
+      } catch (err) {
+        if (err.code === "P0001" && /already associated with another payment/i.test(err.message)) {
+          crossPayCaught = true;
+        } else {
+          throw err;
+        }
+      } finally {
+        await setupClient.query("ROLLBACK TO SAVEPOINT sp_cn_cross_pay;");
+      }
+      assert.ok(crossPayCaught, "Cross-payment refund_id reuse must fail closed with P0001");
+      const crossPayCnRes = await setupClient.query(
+        "SELECT COUNT(*)::int AS cnt FROM public.credit_notes WHERE payment_id = $1;",
+        [consultationPayId]
+      );
+      assert.equal(crossPayCnRes.rows[0].cnt, 0, "Rejected cross-payment refund_id reuse must leave target consultation payment with 0 credit notes");
+
+      // 5C-3. Reject ownership hijack via mismatched p_user_id argument (SQLSTATE P0001)
+      const otherUserId = "10000000-0000-4000-8000-000000000002";
+      let hijackCaught = false;
+      await setupClient.query("SAVEPOINT sp_cn_ownership_hijack;");
+      try {
+        await setupClient.query(`
+          SELECT * FROM public.record_credit_note_with_limit(
+            $1, 'rfnd_res_hijack_01', 50.00, 'Ownership hijack attempt', $2::uuid, 'INR', NOW()
+          );
+        `, [resourcePayId, otherUserId]);
+      } catch (err) {
+        if (err.code === "P0001" && /Ownership mismatch/i.test(err.message)) {
+          hijackCaught = true;
+        } else {
+          throw err;
+        }
+      } finally {
+        await setupClient.query("ROLLBACK TO SAVEPOINT sp_cn_ownership_hijack;");
+      }
+      assert.ok(hijackCaught, "Ownership hijack with mismatched caller p_user_id must fail closed with P0001");
+      const ownerVerifyRes = await setupClient.query(
+        "SELECT user_id FROM public.payments WHERE razorpay_payment_id = $1;",
+        [resourcePayId]
+      );
+      assert.equal(ownerVerifyRes.rows[0].user_id, testUserId, "Authoritative payment user_id must remain unchanged after rejected ownership hijack");
+      const cnAfterHijack = await setupClient.query(
+        "SELECT COUNT(*)::int AS cnt FROM public.credit_notes WHERE payment_id = $1;",
+        [resourcePayId]
+      );
+      assert.equal(cnAfterHijack.rows[0].cnt, 1, "Rejected ownership hijack must not insert an extra credit note");
+
       // 5D. Reject over-refund exceeding remaining balance (118.01 > 118.00 remaining)
       let overRefundCaught = false;
       await setupClient.query("SAVEPOINT sp_cn_over;");
