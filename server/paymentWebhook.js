@@ -12,6 +12,7 @@ import {
   fulfillConsultationPayment,
   fulfillResourcePurchase,
   getAuthoritativeResourcePricing,
+  calculateAuthoritativeCoursePrice,
   toPaiseStrict,
   parseGstRateStrict,
   syncConsultationDraftFulfilled
@@ -379,7 +380,7 @@ export async function handleRazorpayWebhook(req, res) {
 
             const { data: courseRecord, error: courseErr } = await supabaseServer
               .from("courses")
-              .select("id, title, price, status")
+              .select("id, title, price, offer_price, offer_expires_at, currency, status")
               .eq("id", courseId)
               .maybeSingle();
 
@@ -418,15 +419,20 @@ export async function handleRazorpayWebhook(req, res) {
               });
             }
 
-            const expectedAmountInPaise = toPaiseStrict(courseRecord.price);
+            const { effectivePrice, currency: courseCurrency, isOfferValid } =
+              calculateAuthoritativeCoursePrice(courseRecord);
+            const expectedCurrency = String(courseCurrency || "INR").trim().toUpperCase();
+            const expectedAmountInPaise = toPaiseStrict(effectivePrice);
+
             if (
+              expectedCurrency !== "INR" ||
               !expectedAmountInPaise ||
               expectedAmountInPaise <= 0 ||
               payAmountPaise !== expectedAmountInPaise ||
               ordAmountPaise !== expectedAmountInPaise
             ) {
               console.warn(
-                `[Razorpay Webhook] Course paise mismatch for ${courseId}: paid=${payAmountPaise}, order=${ordAmountPaise}, expected=${expectedAmountInPaise}`
+                `[Razorpay Webhook] Course paise or currency mismatch for ${courseId}: paid=${payAmountPaise}, order=${ordAmountPaise}, expected=${expectedAmountInPaise}, currency=${expectedCurrency}, isOfferValid=${isOfferValid}`
               );
               return res.status(200).json({
                 status: "received",
@@ -442,7 +448,7 @@ export async function handleRazorpayWebhook(req, res) {
               userId,
               courseId: courseRecord.id,
               amount: expectedAmountInPaise / 100,
-              currency: "INR",
+              currency: expectedCurrency,
               orderId: cleanOrderId,
               paymentId: cleanPaymentId
             });

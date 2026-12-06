@@ -81,6 +81,9 @@ function createHarness() {
         title: "Full-Stack Performance Marketing Masterclass",
         slug: "performance-marketing-masterclass",
         price: 4999,
+        offer_price: null,
+        offer_expires_at: null,
+        currency: "INR",
         status: "published"
       },
       {
@@ -605,7 +608,13 @@ function createHarness() {
         if (!course) {
           return { data: { success: false, error: "Course not found", code: "COURSE_NOT_FOUND" }, error: null };
         }
-        if (Number(args.p_amount) !== Number(course.price)) {
+        const isOfferActive =
+          course.offer_price != null &&
+          Number(course.offer_price) > 0 &&
+          (!course.offer_expires_at || new Date(course.offer_expires_at).getTime() > Date.now());
+        const effectiveCoursePrice = isOfferActive ? Number(course.offer_price) : Number(course.price);
+
+        if (Number(args.p_amount) !== effectiveCoursePrice) {
           return { data: { success: false, error: "Course amount mismatch", code: "AMOUNT_MISMATCH" }, error: null };
         }
 
@@ -2794,6 +2803,151 @@ async function runTests() {
       assert.equal(resMismatch.body.fulfilled, false);
 
       assert.equal(harness.rpcCalls.length, beforeRpcCount, "Zero RPC calls must occur for unpublished course or amount mismatch on webhook");
+    });
+
+    await test("11c. Course webhook accepts active promotional offer price and fulfills course enrollment", async () => {
+      const promoCourseId = "c0000000-0000-4000-8000-000000000109";
+      harness.state.courses.push({
+        id: promoCourseId,
+        title: "Active Promo Course",
+        slug: "active-promo-course",
+        price: 4999,
+        offer_price: 2999,
+        offer_expires_at: new Date(Date.now() + 86400000).toISOString(),
+        currency: "INR",
+        status: "published"
+      });
+
+      const orderPromo = "order_course_promo_1103";
+      const payPromo = "pay_course_promo_1103";
+      harness.razorpayOrders[orderPromo] = {
+        id: orderPromo,
+        amount: 299900,
+        currency: "INR",
+        status: "paid",
+        notes: { itemType: "course", courseId: promoCourseId, userId: USER_1_ID }
+      };
+      harness.razorpayPayments[payPromo] = {
+        id: payPromo,
+        order_id: orderPromo,
+        amount: 299900,
+        currency: "INR",
+        status: "captured"
+      };
+
+      const resPromo = await postWebhook(server.baseUrl, {
+        event: "payment.captured",
+        payload: { payment: { entity: { id: payPromo, order_id: orderPromo } } }
+      });
+      assert.equal(resPromo.status, 200);
+      assert.equal(resPromo.body.fulfilled, true);
+      assert.ok(
+        harness.rpcCalls.some(
+          (c) => c.fnName === "fulfill_course_enrollment" && c.args.p_payment_id === payPromo && c.args.p_amount === 2999
+        ),
+        "Fulfillment RPC must be invoked with authoritative promotional amount 2999"
+      );
+    });
+
+    await test("11d. Course webhook rejects expired promotional price and reverts to regular price", async () => {
+      const expiredCourseId = "c0000000-0000-4000-8000-000000000110";
+      harness.state.courses.push({
+        id: expiredCourseId,
+        title: "Expired Promo Course",
+        slug: "expired-promo-course",
+        price: 4999,
+        offer_price: 2999,
+        offer_expires_at: new Date(Date.now() - 86400000).toISOString(),
+        currency: "INR",
+        status: "published"
+      });
+
+      const orderExpired = "order_course_expired_1104";
+      const payExpired = "pay_course_expired_1104";
+      harness.razorpayOrders[orderExpired] = {
+        id: orderExpired,
+        amount: 299900, // Attempting to pay expired 2999
+        currency: "INR",
+        status: "paid",
+        notes: { itemType: "course", courseId: expiredCourseId, userId: USER_1_ID }
+      };
+      harness.razorpayPayments[payExpired] = {
+        id: payExpired,
+        order_id: orderExpired,
+        amount: 299900,
+        currency: "INR",
+        status: "captured"
+      };
+
+      const beforeRpcCount = harness.rpcCalls.length;
+      const resExpired = await postWebhook(server.baseUrl, {
+        event: "payment.captured",
+        payload: { payment: { entity: { id: payExpired, order_id: orderExpired } } }
+      });
+      assert.equal(resExpired.status, 200);
+      assert.equal(resExpired.body.fulfilled, false);
+      assert.equal(resExpired.body.code, "AMOUNT_MISMATCH");
+      assert.equal(harness.rpcCalls.length, beforeRpcCount, "Zero RPC calls on expired offer amount mismatch");
+
+      // Verify paying regular price (4999) succeeds for this course with expired offer
+      const orderReg = "order_course_revert_1105";
+      const payReg = "pay_course_revert_1105";
+      harness.razorpayOrders[orderReg] = {
+        id: orderReg,
+        amount: 499900,
+        currency: "INR",
+        status: "paid",
+        notes: { itemType: "course", courseId: expiredCourseId, userId: USER_1_ID }
+      };
+      harness.razorpayPayments[payReg] = {
+        id: payReg,
+        order_id: orderReg,
+        amount: 499900,
+        currency: "INR",
+        status: "captured"
+      };
+
+      const resReg = await postWebhook(server.baseUrl, {
+        event: "payment.captured",
+        payload: { payment: { entity: { id: payReg, order_id: orderReg } } }
+      });
+      assert.equal(resReg.status, 200);
+      assert.equal(resReg.body.fulfilled, true);
+      assert.ok(
+        harness.rpcCalls.some(
+          (c) => c.fnName === "fulfill_course_enrollment" && c.args.p_payment_id === payReg && c.args.p_amount === 4999
+        ),
+        "Fulfillment RPC must be invoked with regular base price 4999 when offer is expired"
+      );
+    });
+
+    await test("11e. Course webhook rejects non-INR currency with INVALID_CURRENCY and 0 RPC calls", async () => {
+      const orderUsd = "order_course_usd_1106";
+      const payUsd = "pay_course_usd_1106";
+      harness.razorpayOrders[orderUsd] = {
+        id: orderUsd,
+        amount: 499900,
+        currency: "USD",
+        status: "paid",
+        notes: { itemType: "course", courseId: COURSE_ID, userId: USER_1_ID }
+      };
+      harness.razorpayPayments[payUsd] = {
+        id: payUsd,
+        order_id: orderUsd,
+        amount: 499900,
+        currency: "USD",
+        status: "captured"
+      };
+
+      const beforeRpcCount = harness.rpcCalls.length;
+      const resUsd = await postWebhook(server.baseUrl, {
+        event: "payment.captured",
+        payload: { payment: { entity: { id: payUsd, order_id: orderUsd } } }
+      });
+      assert.equal(resUsd.status, 200);
+      assert.equal(resUsd.body.fulfilled, false);
+      assert.equal(resUsd.body.code, "INVALID_CURRENCY");
+      assert.equal(harness.rpcCalls.length, beforeRpcCount, "Zero RPC calls on non-INR currency");
     });
 
     // =========================================================================

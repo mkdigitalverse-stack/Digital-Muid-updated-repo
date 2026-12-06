@@ -31,7 +31,10 @@ import {
   generateAuthoritativeInvoicePdf,
   buildAuthoritativeInvoiceModel,
   generateAuthoritativeCreditNotePdf,
-  buildAuthoritativeCreditNoteModel
+  buildAuthoritativeCreditNoteModel,
+  determinePlaceOfSupply,
+  getAuthoritativeSupplierGstInfo,
+  SupplierGstConfigurationError
 } from "./invoiceService.js";
 import {
   formatStudentId,
@@ -5154,6 +5157,16 @@ async function handleInvoiceOrCreditNoteRequest(req, res, { forceCreditNote = fa
 
       const effectiveRefundAmount = existingCreditNoteRow?.amount ? Number(existingCreditNoteRow.amount) : requestedRefundAmount;
 
+      const parentInvoiceModel = paymentRecord?.invoice_number ? {
+        invoiceNumber: paymentRecord.invoice_number,
+        placeOfSupplyCode: paymentRecord.place_of_supply_code || paymentRecord.customer_state_code || "",
+        placeOfSupply: paymentRecord.customer_state || "",
+        supplierGstin: paymentRecord.supplier_gstin || "",
+        supplierStateCode: paymentRecord.supplier_state_code || "",
+        isInterState: paymentRecord.is_inter_state,
+        supplyType: paymentRecord.is_inter_state ? "INTER_STATE" : "INTRA_STATE"
+      } : null;
+
       const creditNoteModel = buildAuthoritativeCreditNoteModel({
         paymentId: cleanPayId,
         orderId: cleanOrderId,
@@ -5161,6 +5174,7 @@ async function handleInvoiceOrCreditNoteRequest(req, res, { forceCreditNote = fa
         customerEmail,
         customerPhone,
         customerState,
+        parentInvoice: parentInvoiceModel,
         billingAddress: customerBillingAddress,
         userId: targetUserId,
         studentId: profileData?.student_id,
@@ -5263,6 +5277,65 @@ async function handleInvoiceOrCreditNoteRequest(req, res, { forceCreditNote = fa
       }
     }
 
+    // 8. Place of Supply & Tax Validation Gate (HIGH-02 Remediation)
+    const candidateEstablishmentId = req.query.establishment || paymentRecord?.supplier_establishment_id || process.env.ACTIVE_SUPPLIER_ESTABLISHMENT_ID || "UP_HQ";
+    let supplierGstInfo;
+    try {
+      supplierGstInfo = getAuthoritativeSupplierGstInfo(candidateEstablishmentId);
+    } catch (gstErr) {
+      if (gstErr instanceof SupplierGstConfigurationError) {
+        console.warn("[Invoice Endpoint] Supplier GST configuration error:", gstErr.message);
+        return res.status(503).json({
+          success: false,
+          code: "SUPPLIER_GST_UNCONFIGURED",
+          error: "Tax invoice generation is unavailable due to missing or invalid supplier GST configuration."
+        });
+      }
+      throw gstErr;
+    }
+
+    const effectiveCustomerState = String(req.query.state || customerState || "").trim();
+    const effectiveCustomerStateCode = String(req.query.state_code || req.query.stateCode || paymentRecord?.customer_state_code || "").trim();
+    const effectiveCustomerGstin = String(req.query.gstin || paymentRecord?.customer_gstin || "").trim();
+
+    const posResult = determinePlaceOfSupply({
+      customerStateCode: effectiveCustomerStateCode,
+      customerState: effectiveCustomerState,
+      customerGstin: effectiveCustomerGstin,
+      deliveryMode: rawItemType === "resource" ? "downloadable_resource" : (rawItemType === "consultation" ? "consultation" : "prerecorded_course"),
+      itemType: rawItemType,
+      establishmentId: candidateEstablishmentId
+    }, supplierGstInfo);
+
+    // If digital good / OIDAR evidence is pending, invoice has not been finalized yet, and customer state is missing,
+    // return PENDING_RECIPIENT_STATE without burning an atomic invoice sequence number
+    if (!finalInvoiceNumber && posResult.isPendingEvidence && !effectiveCustomerState && !effectiveCustomerStateCode && !effectiveCustomerGstin) {
+      return res.status(200).json({
+        success: true,
+        status: "PENDING_RECIPIENT_STATE",
+        message: "Tax invoice pending state of residence confirmation. Please provide customer state to finalize invoice.",
+        promptForState: true,
+        paymentId: cleanPayId,
+        orderId: cleanOrderId,
+        amount,
+        currency
+      });
+    }
+
+    // Persist verified customer state if provided via request query
+    if ((req.query.state || req.query.state_code) && paymentRecord?.id && supabaseServer) {
+      try {
+        await supabaseServer
+          .from("payments")
+          .update({
+            customer_state: posResult.displayPlaceOfSupply,
+            customer_state_code: posResult.stateCode
+          })
+          .eq("id", paymentRecord.id);
+      } catch {}
+    }
+
+    // 9. Atomic Invoice Sequence Assignment & Persistence (Executed ONLY when evidence is valid)
     if (!finalInvoiceNumber && paymentRecord?.id) {
       try {
         const { data: rpcNum } = await supabaseServer.rpc("get_next_invoice_number", {
@@ -5325,14 +5398,15 @@ async function handleInvoiceOrCreditNoteRequest(req, res, { forceCreditNote = fa
       }
     }
 
-    // 8. Assemble Authoritative Invoice Model
+    // 10. Assemble Authoritative Invoice Model
     const invoiceModel = buildAuthoritativeInvoiceModel({
       paymentId: cleanPayId,
       orderId: cleanOrderId,
       customerName,
       customerEmail,
       customerPhone,
-      customerState,
+      customerState: effectiveCustomerState || posResult.displayPlaceOfSupply,
+      customerStateCode: effectiveCustomerStateCode || posResult.stateCode,
       billingAddress: customerBillingAddress,
       userId: targetUserId,
       studentId: profileData?.student_id,
@@ -5343,7 +5417,9 @@ async function handleInvoiceOrCreditNoteRequest(req, res, { forceCreditNote = fa
       currency,
       paymentDate,
       invoiceNumber: finalInvoiceNumber,
-      status: rawStatus
+      status: rawStatus,
+      supplierInfo: supplierGstInfo,
+      establishmentId: candidateEstablishmentId
     });
 
     // Support JSON response for interactive modal viewer
