@@ -63,6 +63,8 @@ import {
   verifyTokenGuestIdentityBinding,
   extractResourceAccessToken
 } from "./resourceToken.js";
+import { sendConsultationMeetingLinkEmail } from "./mailerService.js";
+import { isValidProvisionedMeetUrl } from "./calendarService.js";
 
 export {
   AUTHORITATIVE_PAID_RESOURCES,
@@ -860,6 +862,91 @@ router.post("/verify-course-payment", async (req, res) => {
 });
 
 /**
+ * Validates that a booking date string is strictly YYYY-MM-DD and represents a real calendar date.
+ */
+export function isValidBookingDateString(dateStr) {
+  if (typeof dateStr !== "string") return false;
+  const trimmed = dateStr.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return false;
+  const [yStr, mStr, dStr] = trimmed.split("-");
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() + 1 === m && dt.getUTCDate() === d;
+}
+
+/**
+ * GET /api/payments/consultation-slot-availability
+ *
+ * Privacy-safe server-side endpoint returning ONLY occupied slot times, durations, and statuses
+ * for a requested YYYY-MM-DD date. Never exposes customer names, emails, phones, payment IDs,
+ * meeting links, or any PII.
+ */
+router.get("/consultation-slot-availability", paymentRateLimiter, async (req, res) => {
+  try {
+    const rawDate = typeof req.query?.date === "string" ? req.query.date.trim() : "";
+    if (!isValidBookingDateString(rawDate)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_BOOKING_DATE",
+        error: "A valid YYYY-MM-DD calendar date query parameter is required."
+      });
+    }
+
+    const dbClient = getSupabaseServerClient() || getSupabaseDbClient(req.headers.authorization);
+    if (!dbClient) {
+      return res.status(503).json({
+        success: false,
+        code: "DATABASE_UNAVAILABLE",
+        error: "Database service is not currently available."
+      });
+    }
+
+    const { data: rows, error: dbErr } = await dbClient
+      .from("bookings")
+      .select("booking_date, booking_time, duration_minutes, status")
+      .eq("booking_date", rawDate)
+      .in("status", ["confirmed", "rescheduled"]);
+
+    if (dbErr) {
+      console.error("[Consultation Slot Availability] Database query failed:", dbErr.message || dbErr);
+      return res.status(503).json({
+        success: false,
+        code: "SLOT_AVAILABILITY_QUERY_FAILED",
+        error: "Failed to check consultation slot availability."
+      });
+    }
+
+    const occupiedSlots = (rows || [])
+      .filter((r) => {
+        const st = String(r?.status || "").trim().toLowerCase();
+        return (st === "confirmed" || st === "rescheduled") && Boolean(r?.booking_time);
+      })
+      .map((r) => ({
+        time: String(r.booking_time).trim(),
+        durationMinutes: Number(r.duration_minutes) || 30,
+        status: String(r.status).trim().toLowerCase()
+      }));
+
+    return res.status(200).json({
+      success: true,
+      date: rawDate,
+      occupiedSlots
+    });
+  } catch (err) {
+    console.error("[Consultation Slot Availability] Unexpected error:", err?.message || err);
+    return res.status(500).json({
+      success: false,
+      code: "INTERNAL_ERROR",
+      error: "An unexpected error occurred while checking consultation slot availability."
+    });
+  }
+});
+
+/**
  * POST /api/payments/create-consultation-order
  *
  * Creates a server-side Razorpay order for a paid consultation booking.
@@ -895,6 +982,16 @@ router.post("/create-consultation-order", async (req, res) => {
       });
     }
 
+    const cleanDate = String(date).trim();
+    const cleanTime = String(time).trim();
+    if (!isValidBookingDateString(cleanDate)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_BOOKING_DATE",
+        error: "Invalid booking date format. A real YYYY-MM-DD calendar date is required."
+      });
+    }
+
     // 1. Obtain Supabase database client
     const dbClient = getSupabaseDbClient(authHeader) || getSupabaseServerClient();
     if (!dbClient) {
@@ -902,6 +999,28 @@ router.post("/create-consultation-order", async (req, res) => {
         success: false,
         error: "Database service is not currently available."
       });
+    }
+
+    // 1b. Pre-order slot conflict check against active bookings (confirmed / rescheduled)
+    const slotCheckClient = getSupabaseServerClient() || dbClient;
+    try {
+      const { data: conflictingBookings, error: conflictErr } = await slotCheckClient
+        .from("bookings")
+        .select("booking_date, booking_time, status")
+        .eq("booking_date", cleanDate)
+        .eq("booking_time", cleanTime)
+        .in("status", ["confirmed", "rescheduled"])
+        .limit(1);
+
+      if (!conflictErr && Array.isArray(conflictingBookings) && conflictingBookings.length > 0) {
+        return res.status(409).json({
+          success: false,
+          code: "SLOT_ALREADY_OCCUPIED",
+          error: `The requested consultation slot (${cleanDate} at ${cleanTime}) is already reserved. Please select another available time slot.`
+        });
+      }
+    } catch (slotErr) {
+      console.warn("[Create Consultation Order] Pre-order slot check notice:", slotErr?.message || slotErr);
     }
 
     // 2. Read authoritative consultation product from Supabase
@@ -4140,6 +4259,596 @@ router.post("/admin/update-consultation-pricing", async (req, res) => {
   } catch (err) {
     console.error("[Admin Consultation Pricing] Unexpected error:", err);
     return res.status(500).json({ success: false, error: "Internal server error updating consultation product." });
+  }
+});
+
+const BOOKING_ID_FORMAT_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+export function isValidBookingIdentifier(bookingId) {
+  if (typeof bookingId !== "string") return false;
+  const trimmed = bookingId.trim();
+  if (!trimmed || trimmed.length > 128) return false;
+  return BOOKING_ID_FORMAT_REGEX.test(trimmed);
+}
+
+/**
+ * Authoritatively verifies that a consultation booking is backed by a valid, captured,
+ * non-refunded payment record in public.payments. Never trusts bookings.payment_status alone.
+ */
+export async function verifyBookingPaymentAuthoritative(supabaseServer, existingBooking) {
+  const paymentId = String(existingBooking?.payment_id || "").trim();
+  const bookingPaymentStatus = String(existingBooking?.payment_status || "").trim().toLowerCase();
+
+  if (bookingPaymentStatus === "refunded") {
+    return {
+      verified: false,
+      refunded: true,
+      code: "BOOKING_PAYMENT_REFUNDED",
+      error: "This consultation booking payment has been refunded."
+    };
+  }
+
+  if (!paymentId) {
+    return {
+      verified: false,
+      refunded: false,
+      code: "UNVERIFIED_BOOKING_PAYMENT",
+      error: "Booking does not have a linked payment reference."
+    };
+  }
+
+  let paymentRecord = null;
+  try {
+    const { data: byRzpId, error: rzpErr } = await supabaseServer
+      .from("payments")
+      .select("*")
+      .eq("razorpay_payment_id", paymentId)
+      .maybeSingle();
+
+    if (rzpErr) {
+      return {
+        verified: false,
+        refunded: false,
+        dbError: true,
+        code: "PAYMENT_VERIFICATION_QUERY_FAILED",
+        error: "Failed to query authoritative payment ledger."
+      };
+    }
+
+    if (byRzpId) {
+      paymentRecord = byRzpId;
+    } else if (isValidUUID(paymentId)) {
+      const { data: byUuid, error: uuidErr } = await supabaseServer
+        .from("payments")
+        .select("*")
+        .eq("id", paymentId)
+        .maybeSingle();
+      if (uuidErr) {
+        return {
+          verified: false,
+          refunded: false,
+          dbError: true,
+          code: "PAYMENT_VERIFICATION_QUERY_FAILED",
+          error: "Failed to query authoritative payment ledger."
+        };
+      }
+      if (byUuid) {
+        paymentRecord = byUuid;
+      }
+    }
+  } catch (err) {
+    return {
+      verified: false,
+      refunded: false,
+      dbError: true,
+      code: "PAYMENT_VERIFICATION_QUERY_FAILED",
+      error: "Exception querying authoritative payment ledger."
+    };
+  }
+
+  if (!paymentRecord) {
+    return {
+      verified: false,
+      refunded: false,
+      code: "UNVERIFIED_BOOKING_PAYMENT",
+      error: "No authoritative payment record found in public.payments for this booking."
+    };
+  }
+
+  const itemType = String(paymentRecord.item_type || "").trim().toLowerCase();
+  if (itemType && itemType !== "consultation") {
+    return {
+      verified: false,
+      refunded: false,
+      code: "INVALID_PAYMENT_ITEM_TYPE",
+      error: `Linked payment record item_type ('${itemType}') is not a consultation payment.`
+    };
+  }
+
+  const ledgerStatus = String(paymentRecord.status || "").trim().toLowerCase();
+  if (ledgerStatus === "refunded") {
+    return {
+      verified: false,
+      refunded: true,
+      paymentRecord,
+      code: "BOOKING_PAYMENT_REFUNDED",
+      error: "Authoritative payment record in public.payments is marked as refunded."
+    };
+  }
+
+  if (ledgerStatus !== "captured" && ledgerStatus !== "partially_refunded") {
+    return {
+      verified: false,
+      refunded: false,
+      paymentRecord,
+      code: "UNVERIFIED_BOOKING_PAYMENT",
+      error: `Authoritative payment record is not captured (current status: '${ledgerStatus || "unknown"}').`
+    };
+  }
+
+  const paymentAmountPaise = toPaiseStrict(paymentRecord.amount) || 0;
+  const directRefundPaise = toPaiseStrict(paymentRecord.refund_amount) || 0;
+  if (paymentAmountPaise > 0 && directRefundPaise >= paymentAmountPaise) {
+    return {
+      verified: false,
+      refunded: true,
+      paymentRecord,
+      code: "BOOKING_PAYMENT_REFUNDED",
+      error: "Authoritative payment record has been fully refunded."
+    };
+  }
+
+  try {
+    const rzpPayId = String(paymentRecord.razorpay_payment_id || paymentId).trim();
+    if (rzpPayId) {
+      const { data: creditNotes } = await supabaseServer
+        .from("credit_notes")
+        .select("amount, status")
+        .eq("payment_id", rzpPayId);
+      if (Array.isArray(creditNotes) && creditNotes.length > 0 && paymentAmountPaise > 0) {
+        const refundedPaise = creditNotes.reduce((sum, cn) => {
+          const st = String(cn?.status || "issued").trim().toLowerCase();
+          if (st === "cancelled" || st === "void") return sum;
+          return sum + (toPaiseStrict(cn?.amount) || 0);
+        }, 0);
+        if (refundedPaise >= paymentAmountPaise) {
+          return {
+            verified: false,
+            refunded: true,
+            paymentRecord,
+            code: "BOOKING_PAYMENT_REFUNDED",
+            error: "Authoritative payment has been fully refunded via issued credit notes."
+          };
+        }
+      }
+    }
+  } catch {
+    // Non-fatal if credit_notes table is unavailable in minimal test harness
+  }
+
+  return {
+    verified: true,
+    refunded: false,
+    paymentRecord
+  };
+}
+
+/**
+ * POST /api/payments/admin/provision-booking-meeting-link
+ *
+ * Admin-authenticated endpoint to provision or update a Google Meet room link
+ * on an existing paid consultation booking and dispatch an idempotent notification
+ * email (with updated .ics invite) to the customer.
+ */
+router.post("/admin/provision-booking-meeting-link", paymentRateLimiter, async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader) {
+      return res.status(401).json({ success: false, error: "Authentication required." });
+    }
+
+    const { user, error: authError } = await verifySupabaseToken(authHeader);
+    if (authError || !user) {
+      return res.status(401).json({ success: false, error: "Invalid or expired administrator session." });
+    }
+
+    if (!checkIsAdmin(user)) {
+      return res.status(403).json({ success: false, error: "Access denied. Administrator privileges required." });
+    }
+
+    const { bookingId, meetUrl } = req.body || {};
+    const cleanBookingId = String(bookingId || "").trim();
+    const cleanMeetUrl = String(meetUrl || "").trim();
+
+    if (!cleanBookingId) {
+      return res.status(400).json({
+        success: false,
+        code: "MISSING_BOOKING_ID",
+        error: "bookingId is required."
+      });
+    }
+
+    if (!isValidBookingIdentifier(cleanBookingId)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_BOOKING_ID",
+        error: "Invalid bookingId format."
+      });
+    }
+
+    if (!isValidProvisionedMeetUrl(cleanMeetUrl)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_MEET_URL",
+        error:
+          "Invalid Google Meet URL. Please supply a valid HTTPS Google Meet room link (e.g. https://meet.google.com/abc-defg-hij)."
+      });
+    }
+
+    const supabaseServer = getSupabaseServerClient() || getSupabaseDbClient(authHeader);
+    if (!supabaseServer) {
+      return res.status(503).json({ success: false, error: "Database service unavailable." });
+    }
+
+    const { data: existingBooking, error: fetchError } = await supabaseServer
+      .from("bookings")
+      .select("*")
+      .eq("id", cleanBookingId)
+      .maybeSingle();
+
+    if (fetchError) {
+      console.error("[Admin Provision Meet Link] Error querying booking:", fetchError);
+      return res.status(500).json({ success: false, error: "Failed to query booking record." });
+    }
+
+    if (!existingBooking) {
+      return res.status(404).json({
+        success: false,
+        code: "BOOKING_NOT_FOUND",
+        error: "Consultation booking record not found."
+      });
+    }
+
+    const bookingStatus = String(existingBooking.status || "").trim().toLowerCase();
+    if (bookingStatus === "cancelled") {
+      return res.status(400).json({
+        success: false,
+        code: "BOOKING_CANCELLED",
+        error: "Cannot provision a meeting link for a cancelled booking."
+      });
+    }
+
+    // Authoritative payment verification against public.payments (never trust bookings.payment_status alone)
+    const payCheck = await verifyBookingPaymentAuthoritative(supabaseServer, existingBooking);
+    if (payCheck.dbError) {
+      return res.status(503).json({
+        success: false,
+        code: payCheck.code,
+        error: payCheck.error
+      });
+    }
+    if (!payCheck.verified) {
+      return res.status(400).json({
+        success: false,
+        code: payCheck.code || "UNVERIFIED_BOOKING_PAYMENT",
+        error:
+          payCheck.error ||
+          "Cannot provision a meeting link for a booking without an authoritative verified paid transaction."
+      });
+    }
+
+    const prevMeetingLink = String(existingBooking.meeting_link || "").trim();
+    const prevMeetUrl = String(existingBooking.meet_url || "").trim();
+    const isUnchangedUrl = prevMeetingLink === cleanMeetUrl && prevMeetUrl === cleanMeetUrl;
+
+    let updatedBooking = existingBooking;
+    if (!isUnchangedUrl) {
+      const { data: updatedRow, error: updateError } = await supabaseServer
+        .from("bookings")
+        .update({
+          meeting_link: cleanMeetUrl,
+          meet_url: cleanMeetUrl,
+          updated_at: new Date().toISOString()
+        })
+        .eq("id", cleanBookingId)
+        .select("*")
+        .maybeSingle();
+
+      if (updateError || !updatedRow) {
+        console.error("[Admin Provision Meet Link] Error updating booking meeting_link/meet_url:", updateError);
+        return res.status(500).json({
+          success: false,
+          error: "Failed to persist Google Meet link on booking record."
+        });
+      }
+      updatedBooking = updatedRow;
+    }
+
+    // Dispatch idempotent meeting-link notification email only after DB update succeeds
+    const mailResult = await sendConsultationMeetingLinkEmail({
+      to: updatedBooking.customer_email,
+      customerName: updatedBooking.customer_name || "Valued Client",
+      bookingId: updatedBooking.id,
+      bookingCode: updatedBooking.booking_code,
+      bookingDate: updatedBooking.booking_date,
+      bookingTime: updatedBooking.booking_time,
+      durationMinutes: Number(updatedBooking.duration_minutes) || 30,
+      meetUrl: cleanMeetUrl,
+      primaryChallenge: updatedBooking.primary_challenge || "Business Growth Strategy",
+      orderId: updatedBooking.razorpay_order_id || null,
+      paymentId: updatedBooking.payment_id || null
+    });
+
+    return res.json({
+      success: true,
+      booking: updatedBooking,
+      emailDispatched: Boolean(mailResult?.success && !mailResult?.skipped),
+      emailSkipped: Boolean(mailResult?.skipped),
+      emailReason: mailResult?.reason || null
+    });
+  } catch (err) {
+    console.error("[Admin Provision Meet Link] Unexpected error:", err);
+    return res.status(500).json({
+      success: false,
+      error: "Internal server error while provisioning Google Meet link."
+    });
+  }
+});
+
+const ALLOWED_ADMIN_BOOKING_UPDATE_KEYS = new Set([
+  "status",
+  "date",
+  "booking_date",
+  "time",
+  "booking_time",
+  "notes"
+]);
+
+// Matches chk_bookings_status in 20260417000018_restore_Authoritative_schema.sql
+const ALLOWED_BOOKING_STATUSES = new Set([
+  "confirmed",
+  "rescheduled",
+  "cancelled",
+  "completed",
+  "reschedule_pending"
+]);
+
+/**
+ * POST /api/payments/admin/update-booking
+ *
+ * Admin-authenticated endpoint to update booking status, reschedule date/time,
+ * update notes, or delete an unfulfilled/unpaid booking record via server-side service_role client.
+ *
+ * Security & Integrity Guarantees (Fix E):
+ * 1. Rate-limited via paymentRateLimiter and strictly validates bookingId format.
+ * 2. Prohibits deleting any booking linked to a payment, order, invoice, or positive financial amount.
+ * 3. Rejects any unallowed update keys (e.g., payment_status, payment_id, total_amount, invoice_number, user_id).
+ * 4. Reconciles status values with chk_bookings_status ('confirmed', 'rescheduled', 'cancelled', 'completed', 'reschedule_pending').
+ * 5. Blocks reactivating or rescheduling bookings whose payment is unverified or refunded in public.payments.
+ */
+router.post("/admin/update-booking", paymentRateLimiter, async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader) {
+      return res.status(401).json({ success: false, error: "Authentication required." });
+    }
+
+    const { user, error: authError } = await verifySupabaseToken(authHeader);
+    if (authError || !user) {
+      return res.status(401).json({ success: false, error: "Invalid or expired administrator session." });
+    }
+
+    if (!checkIsAdmin(user)) {
+      return res.status(403).json({ success: false, error: "Access denied. Administrator privileges required." });
+    }
+
+    const { bookingId, action = "update", updates = {} } = req.body || {};
+    const cleanBookingId = String(bookingId || "").trim();
+    if (!cleanBookingId) {
+      return res.status(400).json({
+        success: false,
+        code: "MISSING_BOOKING_ID",
+        error: "bookingId is required."
+      });
+    }
+
+    if (!isValidBookingIdentifier(cleanBookingId)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_BOOKING_ID",
+        error: "Invalid bookingId format."
+      });
+    }
+
+    const supabaseServer = getSupabaseServerClient() || getSupabaseDbClient(authHeader);
+    if (!supabaseServer) {
+      return res.status(503).json({ success: false, error: "Database service unavailable." });
+    }
+
+    const { data: existingBooking, error: fetchError } = await supabaseServer
+      .from("bookings")
+      .select("*")
+      .eq("id", cleanBookingId)
+      .maybeSingle();
+
+    if (fetchError) {
+      console.error("[Admin Update Booking] Fetch error:", fetchError);
+      return res.status(500).json({ success: false, error: "Failed to query booking record." });
+    }
+
+    if (!existingBooking) {
+      return res.status(404).json({
+        success: false,
+        code: "BOOKING_NOT_FOUND",
+        error: "Booking record not found."
+      });
+    }
+
+    if (action === "delete") {
+      const hasPaymentId = Boolean(String(existingBooking.payment_id || "").trim());
+      const hasOrderId = Boolean(String(existingBooking.razorpay_order_id || "").trim());
+      const hasInvoice = Boolean(String(existingBooking.invoice_number || "").trim());
+      const hasPaidStatus = ["paid", "captured", "refunded", "partially_refunded"].includes(
+        String(existingBooking.payment_status || "").trim().toLowerCase()
+      );
+      const hasPositiveAmount = Number(existingBooking.total_amount) > 0;
+
+      if (hasPaymentId || hasOrderId || hasInvoice || hasPaidStatus || hasPositiveAmount) {
+        return res.status(409).json({
+          success: false,
+          code: "PAID_BOOKING_DELETE_FORBIDDEN",
+          error:
+            "Deleting a paid or financially recorded consultation booking is prohibited to preserve financial audit records. Use status 'cancelled' instead."
+        });
+      }
+
+      const { error: delError } = await supabaseServer
+        .from("bookings")
+        .delete()
+        .eq("id", cleanBookingId);
+
+      if (delError) {
+        console.error("[Admin Update Booking] Delete error:", delError);
+        return res.status(500).json({ success: false, error: "Failed to delete booking record." });
+      }
+      return res.json({ success: true, deletedId: cleanBookingId });
+    }
+
+    if (!updates || typeof updates !== "object" || Array.isArray(updates)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_UPDATES_PAYLOAD",
+        error: "updates must be a valid object."
+      });
+    }
+
+    const suppliedKeys = Object.keys(updates);
+    const forbiddenKeys = suppliedKeys.filter((k) => !ALLOWED_ADMIN_BOOKING_UPDATE_KEYS.has(k));
+    if (forbiddenKeys.length > 0) {
+      return res.status(400).json({
+        success: false,
+        code: "FORBIDDEN_BOOKING_UPDATE_FIELDS",
+        error: `Forbidden booking update fields supplied: ${forbiddenKeys.join(", ")}. Financial and identity columns cannot be modified via this endpoint.`
+      });
+    }
+
+    const currentStatus = String(existingBooking.status || "").trim().toLowerCase();
+    const dbUpdates = {
+      updated_at: new Date().toISOString()
+    };
+
+    let targetStatus = currentStatus;
+    if (updates.status !== undefined) {
+      const cleanStatus = String(updates.status).trim().toLowerCase();
+      if (!ALLOWED_BOOKING_STATUSES.has(cleanStatus)) {
+        return res.status(400).json({
+          success: false,
+          code: "INVALID_BOOKING_STATUS",
+          error: "Invalid booking status."
+        });
+      }
+
+      if (currentStatus === "completed" && cleanStatus !== "completed") {
+        return res.status(400).json({
+          success: false,
+          code: "INVALID_STATUS_TRANSITION",
+          error: "A completed consultation booking cannot be transitioned back to an active or cancelled state."
+        });
+      }
+
+      targetStatus = cleanStatus;
+      dbUpdates.status = cleanStatus;
+    }
+
+    const rawNewDate = updates.date !== undefined ? updates.date : updates.booking_date;
+    if (rawNewDate !== undefined) {
+      const cleanNewDate = String(rawNewDate).trim();
+      if (!isValidBookingDateString(cleanNewDate)) {
+        return res.status(400).json({
+          success: false,
+          code: "INVALID_BOOKING_DATE",
+          error: "Invalid booking date format. A real YYYY-MM-DD calendar date is required."
+        });
+      }
+      dbUpdates.booking_date = cleanNewDate;
+    }
+
+    const rawNewTime = updates.time !== undefined ? updates.time : updates.booking_time;
+    if (rawNewTime !== undefined) {
+      const cleanNewTime = String(rawNewTime).trim();
+      if (!cleanNewTime) {
+        return res.status(400).json({
+          success: false,
+          code: "INVALID_BOOKING_TIME",
+          error: "Booking time cannot be empty."
+        });
+      }
+      dbUpdates.booking_time = cleanNewTime;
+    }
+
+    if (updates.notes !== undefined) {
+      dbUpdates.notes = updates.notes === null ? null : String(updates.notes);
+    }
+
+    const isReactivatingOrActiveTransition =
+      (updates.status !== undefined && targetStatus !== "cancelled") ||
+      rawNewDate !== undefined ||
+      rawNewTime !== undefined;
+
+    if (isReactivatingOrActiveTransition) {
+      const hasFinancialBinding =
+        Boolean(String(existingBooking.payment_id || "").trim()) ||
+        Number(existingBooking.total_amount) > 0 ||
+        String(existingBooking.payment_status || "").trim().toLowerCase() === "refunded";
+
+      if (hasFinancialBinding) {
+        const payCheck = await verifyBookingPaymentAuthoritative(supabaseServer, existingBooking);
+        if (payCheck.dbError) {
+          return res.status(503).json({
+            success: false,
+            code: payCheck.code,
+            error: payCheck.error
+          });
+        }
+        if (payCheck.refunded) {
+          return res.status(400).json({
+            success: false,
+            code: "REFUNDED_BOOKING_REACTIVATION_FORBIDDEN",
+            error: "Cannot confirm, reactivate, or reschedule a consultation booking whose payment has been refunded."
+          });
+        }
+        if (!payCheck.verified) {
+          return res.status(400).json({
+            success: false,
+            code: payCheck.code || "UNVERIFIED_BOOKING_PAYMENT",
+            error:
+              payCheck.error ||
+              "Cannot confirm, reactivate, or reschedule a paid booking without an authoritative verified payment in public.payments."
+          });
+        }
+      }
+    }
+
+    const { data: updatedRow, error: updError } = await supabaseServer
+      .from("bookings")
+      .update(dbUpdates)
+      .eq("id", cleanBookingId)
+      .select("*")
+      .maybeSingle();
+
+    if (updError) {
+      console.error("[Admin Update Booking] Update error:", updError);
+      return res.status(500).json({ success: false, error: "Failed to update booking record." });
+    }
+
+    if (!updatedRow) {
+      return res.status(404).json({ success: false, error: "Booking record not found." });
+    }
+
+    return res.json({ success: true, booking: updatedRow });
+  } catch (err) {
+    console.error("[Admin Update Booking] Unexpected error:", err);
+    return res.status(500).json({ success: false, error: "Internal server error updating booking." });
   }
 });
 

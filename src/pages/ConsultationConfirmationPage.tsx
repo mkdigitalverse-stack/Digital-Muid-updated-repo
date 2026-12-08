@@ -2,6 +2,7 @@ import React from 'react';
 import { CheckCircle2, Calendar, Clock, Video, Download, ArrowRight, ShieldCheck, Mail } from 'lucide-react';
 import { Booking } from '../types';
 import { useApp } from '../context/AppContext';
+import { isValidProvisionedMeetUrl, resolveCanonicalMeetingLink } from '../services/bookingService';
 
 interface ConsultationConfirmationPageProps {
   booking: Booking | null;
@@ -26,22 +27,45 @@ export const ConsultationConfirmationPage: React.FC<ConsultationConfirmationPage
     );
   }
 
-  const meetingUrl = currentBooking.meetUrl || (currentBooking as any).meetingLink || '';
+  const meetingUrl = resolveCanonicalMeetingLink(currentBooking);
+  const isPendingMeetingUrl = !isValidProvisionedMeetUrl(meetingUrl);
   const baseFee = currentBooking.baseAmount ?? (currentBooking as any).basePrice ?? 0;
 
   const handleDownloadCalendar = () => {
-    const icsContent = `BEGIN:VCALENDAR
-VERSION:2.0
-PRODID:-//Digital Muid//Consultation Session//EN
-BEGIN:VEVENT
-SUMMARY:Strategic Consultation with Digital Muid
-DESCRIPTION:Focus on ${currentBooking.primaryChallenge}\\nGoogle Meet: ${meetingUrl}
-DTSTART:${currentBooking.date.replace(/-/g, '')}T${currentBooking.time.replace(':', '')}00Z
-DURATION:PT30M
-LOCATION:Google Meet (${meetingUrl})
-STATUS:CONFIRMED
-END:VEVENT
-END:VCALENDAR`;
+    const locationStr = isPendingMeetingUrl
+      ? 'Google Meet (Link will be dispatched via email)'
+      : `Google Meet (${meetingUrl})`;
+
+    // Convert IST (Asia/Kolkata, UTC+05:30) booking date & time to UTC for RFC 5545 DTSTART/DTEND
+    const [yr, mo, dy] = String(currentBooking.date || '').split('-').map(Number);
+    const [hr, mn] = String(currentBooking.time || '10:00').slice(0, 5).split(':').map(Number);
+    const startUtc = new Date(Date.UTC(yr || 2026, (mo || 1) - 1, dy || 1, (hr || 10) - 5, (mn || 0) - 30, 0));
+    const durationMins = Number(currentBooking.durationMinutes) || 30;
+    const endUtc = new Date(startUtc.getTime() + durationMins * 60000);
+    const fmtUtc = (d: Date) => d.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+    const icsSequence = isPendingMeetingUrl ? 0 : 1;
+
+    const icsContent = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//DigitalMuid//Consultation Booking//EN',
+      'CALSCALE:GREGORIAN',
+      'METHOD:REQUEST',
+      'BEGIN:VEVENT',
+      `UID:consultation-${currentBooking.bookingCode}@digitalmuid.com`,
+      `SEQUENCE:${icsSequence}`,
+      `DTSTAMP:${fmtUtc(new Date())}`,
+      `DTSTART:${fmtUtc(startUtc)}`,
+      `DTEND:${fmtUtc(endUtc)}`,
+      `SUMMARY:DigitalMuid Growth Consultation [${currentBooking.bookingCode}]`,
+      `DESCRIPTION:Focus on ${currentBooking.primaryChallenge}\\nGoogle Meet: ${isPendingMeetingUrl ? 'Link dispatched prior to session' : meetingUrl}`,
+      `LOCATION:${locationStr}`,
+      `ORGANIZER:mailto:support@digitalmuid.in`,
+      `ATTENDEE;CN=${currentBooking.customerName || 'Client'};RSVP=TRUE:mailto:${currentBooking.customerEmail}`,
+      'STATUS:CONFIRMED',
+      'END:VEVENT',
+      'END:VCALENDAR'
+    ].join('\r\n');
 
     const blob = new Blob([icsContent], { type: 'text/calendar;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -113,12 +137,16 @@ END:VCALENDAR`;
         {/* Meeting Link Callout */}
         <div className="p-5 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-4">
           <div className="space-y-1 text-center sm:text-left">
-            <div className="text-xs font-bold uppercase tracking-wider text-[#1877F2]">Private Video Room Link</div>
+            <div className="text-xs font-bold uppercase tracking-wider text-[#1877F2]">
+              {isPendingMeetingUrl ? 'Meeting Room Status' : 'Private Video Room Link'}
+            </div>
             <div className="font-mono text-sm text-slate-900 font-semibold break-all">
-              {meetingUrl || 'Google Meet link will be provided prior to session'}
+              {isPendingMeetingUrl
+                ? 'Meeting Link Pending Provisioning — Your private Google Meet link will be dispatched to your email prior to the scheduled session.'
+                : meetingUrl}
             </div>
           </div>
-          {meetingUrl ? (
+          {!isPendingMeetingUrl && meetingUrl ? (
             <a
               href={meetingUrl}
               target="_blank"
@@ -128,7 +156,11 @@ END:VCALENDAR`;
               <Video className="w-4 h-4" />
               <span>Join Room Preview</span>
             </a>
-          ) : null}
+          ) : (
+            <div className="px-4 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-mono font-medium shrink-0">
+              Dispatched via Email
+            </div>
+          )}
         </div>
 
         {/* Tax Invoice Summary */}

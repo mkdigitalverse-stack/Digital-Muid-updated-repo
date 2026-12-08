@@ -8,14 +8,22 @@
 
 import pg from "pg";
 import assert from "node:assert/strict";
-import { validateSafetyGuards } from "./run_postgres_migrations.mjs";
+import {
+  validateSafetyGuards,
+  validateDatabaseIdentity,
+  validateServerVersion17,
+  validateDockerBridgeEnv,
+  validatePostgresServerIp
+} from "./run_postgres_migrations.mjs";
 
 const { Client } = pg;
 
 async function runRuntimeTests() {
   let safety;
+  let dockerBridgeConfig;
   try {
     safety = validateSafetyGuards(process.env);
+    dockerBridgeConfig = validateDockerBridgeEnv(process.env);
   } catch (err) {
     console.error("❌ SAFETY GUARD FAILURE:", err.message);
     process.exitCode = 1;
@@ -33,11 +41,19 @@ async function runRuntimeTests() {
 
     // Verify current_database() before executing any test SQL
     const dbCheckResult = await client.query("SELECT current_database() AS db_name;");
-    const actualDbName = dbCheckResult.rows[0].db_name;
+    const actualDbName = dbCheckResult.rows[0]?.db_name;
+    validateDatabaseIdentity(actualDbName, safety.expectedDbName);
 
-    if (actualDbName !== safety.expectedDbName) {
-      throw new Error(`SAFETY REJECTED: Connected to database "${actualDbName}", but expected designated isolated test database "${safety.expectedDbName}". Aborting.`);
-    }
+    const verRes = await client.query(`
+      SELECT
+        pg_catalog.version() AS full_version,
+        pg_catalog.current_setting('server_version') AS server_version,
+        (pg_catalog.current_setting('server_version_num')::integer / 10000) AS major_version;
+    `);
+    validateServerVersion17(verRes.rows?.[0]);
+
+    const srvAddrRes = await client.query("SELECT COALESCE(host(pg_catalog.inet_server_addr()), 'unix-socket') AS srv_addr;");
+    validatePostgresServerIp(srvAddrRes.rows?.[0]?.srv_addr, dockerBridgeConfig);
 
     console.log("=== RUNNING POSTGRESQL TRANSACTIONAL RUNTIME & AUTH HELPER TESTS (SAFETY APPROVED) ===");
 
@@ -240,6 +256,7 @@ async function runRuntimeTests() {
     // Test 2.1: Authenticated User A INSERT & SELECT success with explicit non-admin identity & public.is_admin() === false assertion
     console.log("Running Test 2.1: Authenticated User A INSERT and SELECT...");
     await client.query("SET LOCAL ROLE authenticated;");
+    assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "authenticated");
     await client.query("RESET request.jwt.claim;");
     await client.query("RESET request.jwt.claims;");
     
@@ -302,6 +319,7 @@ async function runRuntimeTests() {
 
     // 2. SET LOCAL ROLE anon
     await client.query("SET LOCAL ROLE anon;");
+    assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "anon");
 
     // 3. Ensure JWT subject and claims are missing or empty
     await client.query("RESET request.jwt.claim;");
@@ -324,6 +342,7 @@ async function runRuntimeTests() {
     // Test 2.4: service_role cross-user visibility while JWT subject remains User B (proving actual RLS bypass)
     console.log("Running Test 2.4: service_role RLS bypass cross-user visibility...");
     await client.query("SET LOCAL ROLE service_role;");
+    assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
     await client.query(`SET LOCAL request.jwt.claims = '${userBJwt}';`);
     await client.query(`SET LOCAL request.jwt.claim.sub = '${user2Id}';`); // Subject remains User B
     await client.query("SET LOCAL request.jwt.claim.role = 'authenticated';");

@@ -2,6 +2,72 @@ import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import { Resource } from '../types';
 import { slugify } from './articleService';
 import { generateResourcePdfBlob } from '../utils/pdfGenerator';
+import { getStoredGuestResourceToken } from './paymentService';
+
+export const BUNDLE_RESOURCE_ID = '2d50e5e3-711d-4461-a70d-0ed54dd29f17';
+export const BUNDLE_SLUG = 'meta-ads-campaign-planner-bundle';
+
+export const BUNDLE_CHILD_ITEMS = [
+  {
+    id: '27ef2c04-4d4a-4dbe-a702-d4013b2542b9',
+    slug: 'meta-ads-campaign-planner-workbook',
+    price: 129,
+    originalPrice: 299,
+    filename: 'meta-ads-campaign-planner-workbook.pdf'
+  },
+  {
+    id: 'fafe5ffc-3323-4761-9d22-50a2588f6326',
+    slug: 'the-ad-budget-breat-even-calculate',
+    aliasSlugs: ['the-ad-budget-break-even-calculator'],
+    price: 79,
+    originalPrice: 399,
+    filename: 'the-ad-budget-break-even-calculator.xlsx'
+  },
+  {
+    id: '004d374c-d872-4bfe-bf54-8083504e9174',
+    slug: '10-high-converting-meta-ads-copy-frameworks',
+    price: 79,
+    originalPrice: 199,
+    filename: '10-high-converting-meta-ads-copy-frameworks.pdf'
+  },
+  {
+    id: '6867ecdd-2797-40f0-bdc8-ead20600ac6c',
+    slug: 'pre-launch-tracking-audit-checklist',
+    price: 79,
+    originalPrice: 199,
+    filename: 'pre-launch-tracking-audit-checklist.pdf'
+  }
+];
+
+export const isParentBundleResource = (idOrSlug?: string | null): boolean => {
+  if (!idOrSlug) return false;
+  const clean = String(idOrSlug).trim().toLowerCase();
+  return clean === BUNDLE_RESOURCE_ID || clean === BUNDLE_SLUG;
+};
+
+export const isBundleChildResource = (idOrSlug?: string | null): boolean => {
+  if (!idOrSlug) return false;
+  const clean = String(idOrSlug).trim().toLowerCase();
+  return BUNDLE_CHILD_ITEMS.some(
+    (item) =>
+      item.id === clean ||
+      item.slug === clean ||
+      (item.aliasSlugs && item.aliasSlugs.includes(clean))
+  );
+};
+
+export const findBundleChildMeta = (idOrSlug?: string | null) => {
+  if (!idOrSlug) return null;
+  const clean = String(idOrSlug).trim().toLowerCase();
+  return (
+    BUNDLE_CHILD_ITEMS.find(
+      (item) =>
+        item.id === clean ||
+        item.slug === clean ||
+        (item.aliasSlugs && item.aliasSlugs.includes(clean))
+    ) || null
+  );
+};
 
 /**
  * Transforms a Supabase database row from public.resources into an application Resource object.
@@ -18,12 +84,49 @@ export const mapDbRowToResource = (row: any): Resource => {
   const thumbnailUrl = row.thumbnail_url || row.thumbnailUrl || row.coverImage || undefined;
   const title = String(row.title || row.name || '');
   const resourceType = String(row.resource_type || row.resourceType || row.type || 'Guide');
+  const idStr = String(row.id || '');
+  const slugStr = String(row.slug || '');
+
+  const rawAccessType = String(row.access_type ?? row.accessType ?? '').trim().toLowerCase();
+  const rawPrice = row.price !== undefined && row.price !== null ? Number(row.price) : undefined;
+  const rawOriginalPrice =
+    row.original_price !== undefined && row.original_price !== null
+      ? Number(row.original_price)
+      : row.originalPrice !== undefined && row.originalPrice !== null
+      ? Number(row.originalPrice)
+      : undefined;
+
+  const isBundle = isParentBundleResource(idStr) || isParentBundleResource(slugStr);
+  const childMeta = findBundleChildMeta(idStr) || findBundleChildMeta(slugStr);
+
+  const accessType: 'free' | 'paid' =
+    rawAccessType === 'paid' || (typeof rawPrice === 'number' && rawPrice > 0) || isBundle || Boolean(childMeta)
+      ? 'paid'
+      : 'free';
+
+  const resolvedPrice =
+    typeof rawPrice === 'number' && !Number.isNaN(rawPrice) && rawPrice > 0
+      ? rawPrice
+      : isBundle
+      ? 299
+      : childMeta
+      ? childMeta.price
+      : 0;
+
+  const resolvedOriginalPrice =
+    typeof rawOriginalPrice === 'number' && !Number.isNaN(rawOriginalPrice) && rawOriginalPrice > 0
+      ? rawOriginalPrice
+      : isBundle
+      ? 999
+      : childMeta
+      ? childMeta.originalPrice
+      : undefined;
 
   return {
-    id: String(row.id),
+    id: idStr,
     title,
     name: title, // alias for UI compatibility
-    slug: String(row.slug || ''),
+    slug: slugStr,
     description: String(row.description || ''),
     resourceType,
     type: resourceType as any, // alias for UI compatibility
@@ -50,7 +153,12 @@ export const mapDbRowToResource = (row: any): Resource => {
     seoTitle: row.seo_title || row.seoTitle || undefined,
     seoDescription: row.seo_description || row.seoDescription || undefined,
     createdAt: String(row.created_at || row.createdAt || new Date().toISOString()),
-    updatedAt: String(row.updated_at || row.updatedAt || new Date().toISOString())
+    updatedAt: String(row.updated_at || row.updatedAt || new Date().toISOString()),
+    accessType,
+    price: resolvedPrice,
+    originalPrice: resolvedOriginalPrice,
+    currency: String(row.currency || 'INR'),
+    paymentDescription: row.payment_description || row.paymentDescription || undefined
   };
 };
 
@@ -502,6 +610,23 @@ export const resourceService = {
       return { success: false, error: 'This resource is temporarily unavailable. Please try again later.' };
     }
 
+    const isBundle = isParentBundleResource(resource.id) || isParentBundleResource(resource.slug);
+    if (isBundle) {
+      return {
+        success: true,
+        isBundle: true,
+        bundleUrl: `/resources/bundle/${BUNDLE_SLUG}`
+      };
+    }
+
+    const childMeta = findBundleChildMeta(resource.id) || findBundleChildMeta(resource.slug);
+    const isPaidResource =
+      (resource as any).accessType === 'paid' ||
+      (typeof (resource as any).price === 'number' && (resource as any).price > 0) ||
+      Boolean(childMeta) ||
+      Boolean(options?.isAuthorized) ||
+      Boolean(options?.orderId && options?.paymentId);
+
     const externalUrl = resource.externalUrl?.trim() || null;
     const rawFileUrl = (resource.fileUrl || resource.downloadUrl)?.trim() || null;
 
@@ -513,10 +638,136 @@ export const resourceService = {
     let errorCode = '';
     let errorMessage = '';
 
-    const safeFilename = `${(resource.slug || resource.title || resource.name || 'resource')
-      .replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+    const defaultExtension = childMeta?.filename?.endsWith('.xlsx') ? '.xlsx' : '.pdf';
+    const baseSafeName = (resource.slug || resource.title || resource.name || 'resource').replace(
+      /[^a-zA-Z0-9_-]/g,
+      '_'
+    );
+    const safeFilename = childMeta?.filename || `${baseSafeName}${defaultExtension}`;
 
     try {
+      // -------------------------------------------------------------
+      // 0. Paid Resource Server-Authoritative Delivery via POST /api/payments/get-resource-download-url
+      // -------------------------------------------------------------
+      if (isPaidResource) {
+        deliveryMethod = 'Server Authorized Paid Asset';
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json'
+        };
+
+        const resolvedGuestToken =
+          options?.resourceAccessToken ||
+          getStoredGuestResourceToken(resource.id, options?.orderId, options?.paymentId);
+        if (resolvedGuestToken) {
+          headers['x-resource-access-token'] = resolvedGuestToken;
+        }
+
+        if (isSupabaseConfigured()) {
+          const { data: { session } } = await supabase.auth.getSession();
+          if (session?.access_token) {
+            headers['Authorization'] = `Bearer ${session.access_token}`;
+          }
+        }
+
+        const authResp = await fetch('/api/payments/get-resource-download-url', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            resourceId: resource.id || resource.slug,
+            ...(options?.orderId ? { orderId: options.orderId } : {}),
+            ...(options?.paymentId ? { paymentId: options.paymentId } : {})
+          })
+        });
+
+        const authJson = await authResp.json().catch(() => ({}));
+        if (!authResp.ok || !authJson.success) {
+          errorCode = authJson.code || 'PAID_RESOURCE_UNAUTHORIZED';
+          errorMessage =
+            authJson.error || 'Unauthorized: A confirmed payment is required to access this paid asset.';
+          this.logDeliveryDiagnostic({
+            resource,
+            deliveryMethod,
+            resolvedUrl: '/api/payments/get-resource-download-url',
+            storageBucket: 'resources',
+            storageObjectPath: childMeta?.filename || 'paid-asset',
+            deliveryResult: 'failure',
+            errorCode,
+            errorMessage
+          });
+          return {
+            success: false,
+            error: errorMessage
+          };
+        }
+
+        if (authJson.isBundle) {
+          return {
+            success: true,
+            isBundle: true,
+            bundleUrl: authJson.bundleAccessUrl || authJson.downloadUrl || `/resources/bundle/${BUNDLE_SLUG}`
+          };
+        }
+
+        const authorizedDownloadUrl: string | null = authJson.downloadUrl || authJson.fileUrl || null;
+        if (!authorizedDownloadUrl) {
+          return {
+            success: false,
+            error: 'Authorized download link could not be generated. Please try again.'
+          };
+        }
+
+        resolvedUrl = authorizedDownloadUrl;
+
+        try {
+          const fileResp = await fetch(authorizedDownloadUrl);
+          const contentType = fileResp.headers.get('content-type') || '';
+          if (fileResp.ok && !contentType.includes('text/html')) {
+            const blob = await fileResp.blob();
+            const blobUrl = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = blobUrl;
+            link.download = safeFilename;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+          } else {
+            const link = document.createElement('a');
+            link.href = authorizedDownloadUrl;
+            link.download = safeFilename;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+          }
+        } catch {
+          const link = document.createElement('a');
+          link.href = authorizedDownloadUrl;
+          link.download = safeFilename;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+        }
+
+        deliveryResult = 'success';
+        this.logDeliveryDiagnostic({
+          resource,
+          deliveryMethod,
+          resolvedUrl,
+          storageBucket: 'resources',
+          storageObjectPath: safeFilename,
+          deliveryResult,
+          errorCode,
+          errorMessage
+        });
+        return { success: true };
+      }
+
       // -------------------------------------------------------------
       // 1. External URL Delivery (Google Drive, Dropbox, Notion, etc.)
       // -------------------------------------------------------------
@@ -779,6 +1030,36 @@ export const resourceService = {
       return data;
     } catch (err: any) {
       return { success: false, error: err?.message || 'Failed to fetch bundle files' };
+    }
+  },
+
+  /**
+   * Fetches verified resource purchases for the currently authenticated student.
+   * Bound strictly to auth.uid() = user_id.
+   */
+  async fetchMyResourcePurchases(): Promise<{ data: any[]; error: any }> {
+    try {
+      if (!isSupabaseConfigured()) {
+        return { data: [], error: null };
+      }
+      const { data: { user }, error: authError } = await supabase.auth.getUser();
+      if (authError || !user) {
+        return { data: [], error: authError || 'User is not authenticated' };
+      }
+      const { data, error } = await supabase
+        .from('resource_purchases')
+        .select('*')
+        .eq('user_id', user.id)
+        .order('created_at', { ascending: false });
+
+      if (error) {
+        console.error('[ResourceService] Error querying resource purchases:', error);
+        return { data: [], error };
+      }
+      return { data: data || [], error: null };
+    } catch (err: any) {
+      console.error('[ResourceService] Unexpected exception fetching resource purchases:', err);
+      return { data: [], error: err };
     }
   },
 

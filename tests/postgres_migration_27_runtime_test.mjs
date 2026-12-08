@@ -48,7 +48,9 @@ import assert from "node:assert/strict";
 import {
   validateSafetyGuards,
   validateDatabaseIdentity,
-  validateServerVersion17
+  validateServerVersion17,
+  validateDockerBridgeEnv,
+  validatePostgresServerIp
 } from "./run_postgres_migrations.mjs";
 
 const { Client } = pg;
@@ -78,18 +80,40 @@ const CONC_ORD_IDS = [
   "ord_m27_conc_full_03"
 ];
 
-function createBarrier(parties) {
+function createBarrier(parties, timeoutMs = 15000) {
   let count = 0;
+  let settled = false;
   let release;
-  const promise = new Promise(resolve => {
+  let rejectBarrier;
+  const promise = new Promise((resolve, reject) => {
     release = resolve;
+    rejectBarrier = reject;
   });
-  return async () => {
-    count += 1;
-    if (count === parties) {
-      release();
+  const timer = setTimeout(() => {
+    if (!settled) {
+      settled = true;
+      rejectBarrier(new Error(`Refund concurrency barrier timed out after ${timeoutMs}ms (${count}/${parties} workers arrived)`));
     }
-    await promise;
+  }, timeoutMs);
+  if (typeof timer.unref === "function") timer.unref();
+
+  return {
+    wait: async () => {
+      count += 1;
+      if (count === parties && !settled) {
+        settled = true;
+        clearTimeout(timer);
+        release();
+      }
+      await promise;
+    },
+    abort: (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        rejectBarrier(err instanceof Error ? err : new Error(String(err || "Barrier aborted")));
+      }
+    }
   };
 }
 
@@ -106,8 +130,10 @@ async function seedUsers(client, users) {
 
 async function runMigration27RuntimeTests() {
   let safety;
+  let dockerBridgeConfig;
   try {
     safety = validateSafetyGuards(process.env);
+    dockerBridgeConfig = validateDockerBridgeEnv(process.env);
   } catch (err) {
     console.error("❌ SAFETY GUARD FAILURE:", err.message);
     process.exitCode = 1;
@@ -135,6 +161,10 @@ async function runMigration27RuntimeTests() {
         (pg_catalog.current_setting('server_version_num')::integer / 10000) AS major_version;
     `);
     const verifiedVersion = validateServerVersion17(verRes.rows?.[0]);
+
+    const srvAddrRes = await client.query("SELECT COALESCE(host(pg_catalog.inet_server_addr()), 'unix-socket') AS srv_addr;");
+    validatePostgresServerIp(srvAddrRes.rows?.[0]?.srv_addr, dockerBridgeConfig);
+
     console.log("=== STARTING MIGRATION 20261205000002 LIVE POSTGRESQL 17 RUNTIME SUITE ===");
     console.log(`Server verified: ${verifiedVersion.fullVersion}`);
 
@@ -190,6 +220,7 @@ async function runMigration27RuntimeTests() {
 
       // A1. Partial refund (400.00 of 1000.00) must NOT revoke enrollment or decrement enrolled_count
       await client.query("SET LOCAL ROLE service_role;");
+      assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       const partRes = await client.query(`
         SELECT * FROM public.record_credit_note_with_limit($1, 'rfnd_m27_course_part_01', 400.00, 'Partial course refund', $2::uuid, 'INR', NOW());
       `, [payA, USER_A]);
@@ -204,6 +235,7 @@ async function runMigration27RuntimeTests() {
 
       // A2. Full remaining refund (600.00 of remaining 600.00) revokes ONLY User A's purchase & decrements enrolled_count once (4 -> 3)
       await client.query("SET LOCAL ROLE service_role;");
+      assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       const fullRes = await client.query(`
         SELECT * FROM public.record_credit_note_with_limit($1, 'rfnd_m27_course_full_02', 600.00, 'Final course refund', $2::uuid, 'INR', NOW());
       `, [payA, USER_A]);
@@ -234,6 +266,7 @@ async function runMigration27RuntimeTests() {
 
       // A3. Replaying the same full refund_id is idempotent (no new credit note, no double decrement)
       await client.query("SET LOCAL ROLE service_role;");
+      assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       const replayRes = await client.query(`
         SELECT * FROM public.record_credit_note_with_limit($1, 'rfnd_m27_course_full_02', 600.00, 'Final course refund', $2::uuid, 'INR', NOW());
       `, [payA, USER_A]);
@@ -252,6 +285,7 @@ async function runMigration27RuntimeTests() {
       let extraRejected = false;
       try {
         await client.query("SET LOCAL ROLE service_role;");
+        assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
         await client.query(`
           SELECT * FROM public.record_credit_note_with_limit($1, 'rfnd_m27_course_extra_03', 1.00, 'Extra post-full refund', $2::uuid, 'INR', NOW());
         `, [payA, USER_A]);
@@ -295,6 +329,7 @@ async function runMigration27RuntimeTests() {
 
       // Fulfill via real RPC as service_role for User A (RES_1, RES_2) and User B (RES_1)
       await client.query("SET LOCAL ROLE service_role;");
+      assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       await client.query(
         "SELECT public.fulfill_resource_purchase($1::uuid, $2::uuid, 200.00, 'INR', 'ord_m27_res_a1', 'pay_m27_res_a1', 'User A', 'm27_user_a@example.test', '9999999901', 'M27 Resource 1');",
         [USER_A, RES_1]
@@ -320,6 +355,7 @@ async function runMigration27RuntimeTests() {
 
       // B2-B4. Full remaining refund (100.00) revokes ONLY User A's RES_1; User A's RES_2 & User B's RES_1 remain active
       await client.query("SET LOCAL ROLE service_role;");
+      assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       await client.query(
         "SELECT * FROM public.record_credit_note_with_limit('pay_m27_res_a1', 'rfnd_m27_res_full_02', 100.00, 'Full resource refund', $1::uuid, 'INR', NOW());",
         [USER_A]
@@ -347,6 +383,7 @@ async function runMigration27RuntimeTests() {
       `, [USER_A, RES_UUID_REG]);
 
       await client.query("SET LOCAL ROLE service_role;");
+      assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       await client.query(
         "SELECT * FROM public.record_credit_note_with_limit($1, 'rfnd_m27_res_uuid_01', 250.00, 'UUID-invoked resource refund', $2::uuid, 'INR', NOW());",
         [uuidPayId, USER_A]
@@ -400,6 +437,7 @@ async function runMigration27RuntimeTests() {
 
       // C1. Partial refund on confirmed booking leaves status = 'confirmed'
       await client.query("SET LOCAL ROLE service_role;");
+      assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       await client.query(
         "SELECT * FROM public.record_credit_note_with_limit('pay_m27_bk_conf', 'rfnd_m27_bk_conf_part', 200.00, 'Partial consultation refund', $1::uuid, 'INR', NOW());",
         [USER_A]
@@ -411,6 +449,7 @@ async function runMigration27RuntimeTests() {
 
       // C2. Full refunds cancel confirmed, rescheduled, and reschedule_pending bookings
       await client.query("SET LOCAL ROLE service_role;");
+      assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       await client.query(
         "SELECT * FROM public.record_credit_note_with_limit('pay_m27_bk_conf', 'rfnd_m27_bk_conf_full', 388.82, 'Full refund confirmed', $1::uuid, 'INR', NOW());",
         [USER_A]
@@ -505,6 +544,7 @@ async function runMigration27RuntimeTests() {
         let hijackRejected = false;
         try {
           await client.query("SET LOCAL ROLE service_role;");
+          assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
           await client.query(
             "SELECT * FROM public.record_credit_note_with_limit($1, $2, $3, 'Unauthorized hijack', $4::uuid, 'INR', NOW());",
             [targetPay, rfndId, amt, USER_A]
@@ -575,7 +615,8 @@ async function runMigration27RuntimeTests() {
       await pgClient.query("BEGIN;");
       try {
         await pgClient.query("SET LOCAL ROLE service_role;");
-        await barrier();
+        assert.equal((await pgClient.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
+        await barrier.wait();
         const res = await pgClient.query(
           "SELECT * FROM public.record_credit_note_with_limit($1, $2, $3, 'Concurrent refund test', $4::uuid, 'INR', NOW());",
           [payId, rfndId, amount, CONC_USER_1]
@@ -583,6 +624,7 @@ async function runMigration27RuntimeTests() {
         await pgClient.query("COMMIT;");
         return res.rows[0];
       } catch (err) {
+        barrier.abort(err);
         await pgClient.query("ROLLBACK;").catch(() => {});
         throw err;
       }
@@ -708,6 +750,7 @@ async function runMigration27RuntimeTests() {
       // F1. anon role: SELECT/INSERT/UPDATE/DELETE all denied with SQLSTATE 42501
       await client.query("SAVEPOINT sp_f1_anon;");
       await client.query("SET LOCAL ROLE anon;");
+      assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "anon");
       await client.query("SELECT set_config('request.jwt.claims', '', true);");
       await client.query("SELECT set_config('request.jwt.claim.sub', '', true);");
       await client.query("SELECT set_config('request.jwt.claim.role', 'anon', true);");
@@ -737,6 +780,7 @@ async function runMigration27RuntimeTests() {
       const userAJwt = JSON.stringify({ sub: USER_A, role: "authenticated", email: "m27_user_a@example.test", app_metadata: { role: "student" } });
       await client.query("SAVEPOINT sp_f2_user_a;");
       await client.query("SET LOCAL ROLE authenticated;");
+      assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "authenticated");
       await client.query("SELECT set_config('request.jwt.claims', $1, true);", [userAJwt]);
       await client.query("SELECT set_config('request.jwt.claim.sub', $1, true);", [USER_A]);
       await client.query("SELECT set_config('request.jwt.claim.role', 'authenticated', true);");
@@ -796,6 +840,7 @@ async function runMigration27RuntimeTests() {
       const userBJwt = JSON.stringify({ sub: USER_B, role: "authenticated", email: "m27_user_b@example.test", app_metadata: { role: "student" } });
       await client.query("SAVEPOINT sp_f3_user_b;");
       await client.query("SET LOCAL ROLE authenticated;");
+      assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "authenticated");
       await client.query("SELECT set_config('request.jwt.claims', $1, true);", [userBJwt]);
       await client.query("SELECT set_config('request.jwt.claim.sub', $1, true);", [USER_B]);
       await client.query("SELECT set_config('request.jwt.claim.role', 'authenticated', true);");
@@ -810,6 +855,7 @@ async function runMigration27RuntimeTests() {
       const adminJwt = JSON.stringify({ sub: ADMIN_USER, role: "authenticated", email: "admin@digitalmuid.com", app_metadata: { role: "admin" } });
       await client.query("SAVEPOINT sp_f4_admin;");
       await client.query("SET LOCAL ROLE authenticated;");
+      assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "authenticated");
       await client.query("SELECT set_config('request.jwt.claims', $1, true);", [adminJwt]);
       await client.query("SELECT set_config('request.jwt.claim.sub', $1, true);", [ADMIN_USER]);
       await client.query("SELECT set_config('request.jwt.claim.role', 'authenticated', true);");
@@ -838,6 +884,7 @@ async function runMigration27RuntimeTests() {
       // F5. service_role with JWT subject still set to User B (proves real BYPASSRLS)
       await client.query("SAVEPOINT sp_f5_svc;");
       await client.query("SET LOCAL ROLE service_role;");
+      assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       await client.query("SELECT set_config('request.jwt.claims', $1, true);", [userBJwt]);
       await client.query("SELECT set_config('request.jwt.claim.sub', $1, true);", [USER_B]);
       await client.query("SELECT set_config('request.jwt.claim.role', 'authenticated', true);");
@@ -875,6 +922,8 @@ async function runMigration27RuntimeTests() {
         await client.query("DELETE FROM public.course_enrollments WHERE course_id = ANY($1::uuid[]);", [CONC_COURSES]);
         await client.query("DELETE FROM public.payments WHERE razorpay_payment_id = ANY($1::text[]);", [CONC_PAY_IDS]);
         await client.query("DELETE FROM public.courses WHERE id = ANY($1::uuid[]);", [CONC_COURSES]);
+        await client.query("DELETE FROM public.profiles WHERE id = ANY($1::uuid[]);", [[CONC_USER_1, CONC_USER_COHORT]]);
+        await client.query("DELETE FROM auth.users WHERE id = ANY($1::uuid[]);", [[CONC_USER_1, CONC_USER_COHORT]]);
         await client.query("COMMIT;");
       } catch {}
     }

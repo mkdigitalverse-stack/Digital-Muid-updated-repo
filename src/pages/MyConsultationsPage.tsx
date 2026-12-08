@@ -18,6 +18,7 @@ import {
   MessageSquare
 } from 'lucide-react';
 import { Booking, BookingStatus } from '../types';
+import { isValidProvisionedMeetUrl } from '../services/bookingService';
 
 interface MyConsultationsPageProps {
   navigate: (path: string) => void;
@@ -363,6 +364,7 @@ export const MyConsultationsPage: React.FC<MyConsultationsPageProps> = ({ naviga
         <div className="space-y-5">
           {displayedBookings.map((b) => {
             const meetingLink = b.meetUrl;
+            const hasValidMeetLink = isValidProvisionedMeetUrl(meetingLink);
             const isUpcoming = isBookingUpcoming(b);
             const readableDate = formatReadableDate(b.date);
 
@@ -389,18 +391,25 @@ export const MyConsultationsPage: React.FC<MyConsultationsPageProps> = ({ naviga
                     </div>
                   </div>
 
-                  {/* Join Room CTA if active */}
-                  {isUpcoming && meetingLink && (
-                    <a
-                      href={meetingLink}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="px-5 py-3 rounded-xl bg-[#1877F2] hover:bg-blue-600 text-white font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 shadow-sm shrink-0"
-                    >
-                      <Video className="w-4 h-4" />
-                      <span>Join Google Meet</span>
-                      <ExternalLink className="w-3.5 h-3.5 opacity-80" />
-                    </a>
+                  {/* Join Room CTA if active & provisioned */}
+                  {isUpcoming && (
+                    hasValidMeetLink && meetingLink ? (
+                      <a
+                        href={meetingLink}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-5 py-3 rounded-xl bg-[#1877F2] hover:bg-blue-600 text-white font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 shadow-sm shrink-0"
+                      >
+                        <Video className="w-4 h-4" />
+                        <span>Join Google Meet</span>
+                        <ExternalLink className="w-3.5 h-3.5 opacity-80" />
+                      </a>
+                    ) : (
+                      <div className="px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 font-mono font-semibold text-xs flex items-center gap-1.5 shrink-0">
+                        <Clock className="w-3.5 h-3.5 text-amber-600" />
+                        <span>Meeting Link Pending Provisioning</span>
+                      </div>
+                    )
                   )}
                 </div>
 
@@ -434,7 +443,7 @@ export const MyConsultationsPage: React.FC<MyConsultationsPageProps> = ({ naviga
                       Google Meet HD
                     </div>
                     <div className="text-[11px] text-slate-500 truncate max-w-full">
-                      {meetingLink ? 'Active Room Link' : 'Provided prior to call'}
+                      {hasValidMeetLink ? 'Active Room Link' : 'Meeting Link Pending Provisioning'}
                     </div>
                   </div>
 
@@ -480,12 +489,14 @@ export const MyConsultationsPage: React.FC<MyConsultationsPageProps> = ({ naviga
                   <div className="flex items-center gap-2 text-slate-500 truncate">
                     <span className="font-semibold text-slate-700 shrink-0">Meeting URL:</span>
                     <span className="font-mono text-slate-600 truncate">
-                      {meetingLink || 'Private link configured upon room launch'}
+                      {hasValidMeetLink && meetingLink
+                        ? meetingLink
+                        : 'Meeting Link Pending Provisioning (Sent via email prior to session)'}
                     </span>
                   </div>
 
                   <div className="flex items-center gap-3">
-                    {meetingLink && (
+                    {hasValidMeetLink && meetingLink && (
                       <a
                         href={meetingLink}
                         target="_blank"

@@ -183,6 +183,10 @@ interface AppContextType {
   rescheduleBooking: (id: string, newDate: string, newTime: string) => boolean;
   updateBookingStatus: (id: string, status: Booking['status']) => void;
   deleteBooking: (id: string) => void;
+  provisionBookingMeetingLink: (
+    bookingId: string,
+    meetUrl: string
+  ) => Promise<{ success: boolean; booking?: Booking; emailDispatched?: boolean; emailSkipped?: boolean; error?: string }>;
 
   // Leads & Contact Messages
   leads: Lead[];
@@ -285,6 +289,12 @@ interface AppContextType {
   paymentsError: string | null;
   fetchStudentPayments: (overrideUserId?: string) => Promise<PaymentRecord[]>;
 
+  // Student Resource Purchases
+  studentResourcePurchases: any[];
+  isResourcePurchasesLoading: boolean;
+  resourcePurchasesError: string | null;
+  refreshStudentResourcePurchases: () => Promise<void>;
+  hasPurchasedResource: (resourceId: string) => boolean;
 
   // Global search & UI
   isSearchOpen: boolean;
@@ -805,6 +815,86 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
+  // Student Resource Purchases (Paid Toolkits)
+  const [studentResourcePurchases, setStudentResourcePurchases] = useState<any[]>([]);
+  const [isResourcePurchasesLoading, setIsResourcePurchasesLoading] = useState<boolean>(false);
+  const [resourcePurchasesError, setResourcePurchasesError] = useState<string | null>(null);
+
+  const refreshStudentResourcePurchases = useCallback(async (): Promise<void> => {
+    if (!isSupabaseConfigured()) {
+      setStudentResourcePurchases([]);
+      setIsResourcePurchasesLoading(false);
+      return;
+    }
+
+    setIsResourcePurchasesLoading(true);
+    setResourcePurchasesError(null);
+    try {
+      const res = await resourceService.fetchMyResourcePurchases();
+      if (res.error) {
+        setResourcePurchasesError(typeof res.error === 'string' ? res.error : res.error?.message || 'Error loading resource purchases');
+      } else {
+        setStudentResourcePurchases(res.data || []);
+      }
+    } catch (err: any) {
+      console.error('[AppContext] Error fetching student resource purchases:', err);
+      setResourcePurchasesError(err?.message || 'Error loading resource purchases');
+    } finally {
+      setIsResourcePurchasesLoading(false);
+    }
+  }, []);
+
+  const hasPurchasedResource = useCallback((resourceId: string): boolean => {
+    if (!resourceId) return false;
+    const cleanId = String(resourceId).trim().toLowerCase();
+    const BUNDLE_IDS = new Set([
+      '2d50e5e3-711d-4461-a70d-0ed54dd29f17',
+      'meta-ads-campaign-planner-bundle'
+    ]);
+    const BUNDLE_CHILD_IDENTIFIERS = new Set([
+      '27ef2c04-4d4a-4dbe-a702-d4013b2542b9',
+      'meta-ads-campaign-planner-workbook',
+      'fafe5ffc-3323-4761-9d22-50a2588f6326',
+      'the-ad-budget-breat-even-calculate',
+      'the-ad-budget-break-even-calculator',
+      '004d374c-d872-4bfe-bf54-8083504e9174',
+      '10-high-converting-meta-ads-copy-frameworks',
+      '6867ecdd-2797-40f0-bdc8-ead20600ac6c',
+      'pre-launch-tracking-audit-checklist'
+    ]);
+
+    // Resolve matching resource object to compare both ID and slug for direct purchases
+    const matchedResource = resources.find(
+      (r) =>
+        String(r.id || '').trim().toLowerCase() === cleanId ||
+        String(r.slug || '').trim().toLowerCase() === cleanId
+    );
+    const targetIdsAndSlugs = new Set<string>([cleanId]);
+    if (matchedResource?.id) targetIdsAndSlugs.add(String(matchedResource.id).trim().toLowerCase());
+    if (matchedResource?.slug) targetIdsAndSlugs.add(String(matchedResource.slug).trim().toLowerCase());
+
+    const isTargetBundleOrBundleChild = Array.from(targetIdsAndSlugs).some(
+      (identifier) => BUNDLE_IDS.has(identifier) || BUNDLE_CHILD_IDENTIFIERS.has(identifier)
+    );
+
+    return studentResourcePurchases.some((p) => {
+      const pStatus = String(p.status || '').trim().toLowerCase();
+      if (pStatus !== 'active') return false;
+
+      const pResId = String(p.resource_id || p.resourceId || '').trim().toLowerCase();
+      const pSlug = String(p.resource?.slug || p.slug || '').trim().toLowerCase();
+
+      // 1. Direct purchase of this specific resource (by ID or slug)
+      if (targetIdsAndSlugs.has(pResId) || (pSlug && targetIdsAndSlugs.has(pSlug))) {
+        return true;
+      }
+
+      // 2. Bundle inheritance: ONLY unlocks the parent bundle and the exact 4 bundle child items
+      const isBundlePurchase = BUNDLE_IDS.has(pResId) || (pSlug && BUNDLE_IDS.has(pSlug));
+      return Boolean(isBundlePurchase && isTargetBundleOrBundleChild);
+    });
+  }, [studentResourcePurchases, resources]);
+
 
   const refreshStudentEnrollments = useCallback(async (): Promise<void> => {
     if (!isSupabaseConfigured()) {
@@ -913,17 +1003,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }).catch(() => {});
     }
 
-    // Refresh student enrollments, bookings, notifications, bookmarks, wishlist, certificates, and billing for all authenticated sessions
+    // Refresh student enrollments, bookings, notifications, bookmarks, wishlist, certificates, billing, and resource purchases for all authenticated sessions
     await Promise.all([
       refreshStudentEnrollments(),
       refreshStudentBookings(),
+      refreshStudentResourcePurchases(),
       fetchStudentNotifications(session.user.id),
       fetchStudentBookmarks(session.user.id),
       refreshCourseWishlist(session.user.id),
       fetchStudentCertificates(session.user.id),
       fetchStudentPayments(session.user.id)
     ]);
-  }, [refreshStudentEnrollments, refreshStudentBookings, fetchStudentNotifications, fetchStudentBookmarks, refreshCourseWishlist, fetchStudentCertificates, fetchStudentPayments]);
+  }, [refreshStudentEnrollments, refreshStudentBookings, refreshStudentResourcePurchases, fetchStudentNotifications, fetchStudentBookmarks, refreshCourseWishlist, fetchStudentCertificates, fetchStudentPayments]);
 
   // Supabase Auth Session Initialization and Real-time State Listener
   useEffect(() => {
@@ -1681,35 +1772,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return slots;
   };
 
-  // Async Live Availability check using Supabase database query
+  // Async Live Availability check using server-side slot availability endpoint (Fix B)
+  // Fails closed (returns empty array and throws/logs) if the endpoint fails — never silently reports all slots as available.
   const fetchLiveAvailableSlots = async (dateStr: string): Promise<string[]> => {
-    // Start with rule-based base slots (hours, breaks, manual blocked slots)
     const baseSlots = getAvailableSlotsForDate(dateStr);
-    if (!isSupabaseConfigured()) {
-      return baseSlots;
+    const { data: dbBookings, error } = await bookingService.fetchBookingsByDate(dateStr);
+    if (error || !dbBookings) {
+      console.error('[Slot Availability] Server slot availability check failed (failing closed):', error);
+      throw error || new Error('Unable to verify consultation slot availability.');
     }
 
-    try {
-      const { data: dbBookings, error } = await bookingService.fetchBookingsByDate(dateStr);
-      if (error || !dbBookings) {
-        return baseSlots;
-      }
+    const dbActiveTimes = new Set(
+      dbBookings
+        .filter(b => b.status === 'confirmed' || b.status === 'rescheduled')
+        .map(b => normalizeTimeSlot(b.time))
+    );
 
-      const dbActiveTimes = new Set(
-        dbBookings
-          .filter(b => b.status === 'confirmed' || b.status === 'rescheduled')
-          .map(b => normalizeTimeSlot(b.time))
-      );
-
-      return baseSlots.filter(slot => !dbActiveTimes.has(normalizeTimeSlot(slot)));
-    } catch (err) {
-      console.warn('[Supabase Availability] Live fetch fallback to local:', err);
-      return baseSlots;
-    }
+    return baseSlots.filter(slot => !dbActiveTimes.has(normalizeTimeSlot(slot)));
   };
 
-  // Consultation booking creator with double-booking prevention and price snapshot
-  const createBooking = async (bookingData: {
+  // Client-side booking creation is permanently disabled (Stage 2.2 Fix 1).
+  // Confirmed paid bookings can only be created server-side via verified Razorpay payment fulfillment.
+  const createBooking = async (_bookingData: {
     customerName: string;
     customerEmail: string;
     customerPhone: string;
@@ -1722,124 +1806,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     time: string;
     paymentId?: string;
   }): Promise<{ success: boolean; booking?: Booking; error?: string }> => {
-    const normalizedTime = normalizeTimeSlot(bookingData.time);
+    return {
+      success: false,
+      error:
+        'Direct client-side booking creation is disabled. Bookings must be created via verified server-side payment fulfillment.'
+    };
+  };
 
-    // 1. Double check slot availability locally (double-booking prevention)
-    const isAlreadyBooked = bookings.some(
-      b => b.date === bookingData.date && normalizeTimeSlot(b.time) === normalizedTime && (b.status === 'confirmed' || b.status === 'rescheduled')
+  const provisionBookingMeetingLink = async (
+    bookingId: string,
+    meetUrl: string
+  ): Promise<{ success: boolean; booking?: Booking; emailDispatched?: boolean; emailSkipped?: boolean; error?: string }> => {
+    const res = await bookingService.provisionMeetingLink(bookingId, meetUrl);
+    if (res.error || !res.data) {
+      const errMsg = res.error?.message || 'Failed to provision Google Meet link.';
+      notify(errMsg, 'error');
+      return { success: false, error: errMsg };
+    }
+
+    const updatedBooking = res.data;
+    setBookings((prev) => prev.map((b) => (b.id === bookingId ? updatedBooking : b)));
+    setStudentBookings((prev) => prev.map((b) => (b.id === bookingId ? updatedBooking : b)));
+    notify(
+      res.emailDispatched
+        ? 'Google Meet link provisioned and dispatched to customer email.'
+        : 'Google Meet link provisioned on booking record.',
+      'success'
     );
-
-    if (isAlreadyBooked) {
-      return {
-        success: false,
-        error: 'This time slot has just been booked. Please select another time.'
-      };
-    }
-
-    const availableSlots = getAvailableSlotsForDate(bookingData.date);
-    if (availableSlots.length > 0 && !availableSlots.some(s => normalizeTimeSlot(s) === normalizedTime)) {
-      console.info(`[Booking] Slot ${bookingData.time} normalized as ${normalizedTime}`);
-    }
-
-    // 2. Snapshot current pricing
-    const baseAmount = consultationProduct.basePrice;
-    const gstRate = consultationProduct.gstRate;
-    const gstAmount = Number((baseAmount * gstRate).toFixed(2));
-    const totalAmount = Number((baseAmount + gstAmount).toFixed(2));
-
-    const bookingId = generateUUID();
-    const bookingCode = `DM-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
-    const randomMeetHash = Math.random().toString(36).substring(2, 6) + '-' + Math.random().toString(36).substring(2, 6) + '-' + Math.random().toString(36).substring(2, 6);
-    const meetUrl = `https://meet.google.com/${randomMeetHash}`;
-    const paymentId = bookingData.paymentId || `pay_rzp_${Math.random().toString(36).substring(2, 11)}`;
-    const razorpayOrderId = `order_${Math.random().toString(36).substring(2, 10)}`;
-
-    const newBooking: Booking = {
-      id: bookingId,
-      bookingCode,
-      customerName: bookingData.customerName,
-      customerEmail: bookingData.customerEmail,
-      customerPhone: bookingData.customerPhone,
-      businessName: bookingData.businessName,
-      primaryChallenge: bookingData.primaryChallenge,
-      desiredOutcome: bookingData.desiredOutcome,
-      website: bookingData.website,
-      linkedin: bookingData.linkedin,
-      date: bookingData.date,
-      time: normalizedTime || bookingData.time,
-      durationMinutes: consultationProduct.durationMinutes,
-      baseAmount,
-      gstRate,
-      gstAmount,
-      totalAmount,
-      currency: consultationProduct.currency,
-      paymentId,
-      razorpayOrderId,
-      paymentStatus: 'paid',
-      calendarEventId: `cal_evt_${Date.now()}`,
-      meetUrl,
-      status: 'confirmed',
-      userId: currentUser?.id,
-      createdAt: new Date().toISOString(),
-      notes: 'Booked online with verified payment.'
+    return {
+      success: true,
+      booking: updatedBooking,
+      emailDispatched: res.emailDispatched,
+      emailSkipped: res.emailSkipped
     };
-
-    // Automatically create CRM Lead
-    const newLead: Lead = {
-      id: generateUUID(),
-      name: bookingData.customerName,
-      email: bookingData.customerEmail,
-      phone: bookingData.customerPhone,
-      source: 'Consultation Intake Brief',
-      interest: '1-on-1 Business Growth Consultation',
-      notes: `Booking Code: ${bookingCode}, Date: ${bookingData.date} at ${bookingData.time}. Company: ${bookingData.businessName || 'N/A'}, Phone: ${bookingData.customerPhone || 'N/A'}, Web: ${bookingData.website || 'N/A'}. Challenge: ${bookingData.primaryChallenge || 'N/A'}. Outcome: ${bookingData.desiredOutcome || 'N/A'}`,
-      status: 'New',
-      createdAt: new Date().toISOString(),
-      amount: totalAmount
-    };
-
-    // If Supabase is configured, enforce persistence validation
-    if (isSupabaseConfigured()) {
-      try {
-        const insertResult = await bookingService.insertBooking(newBooking);
-        if (insertResult.error) {
-          console.error('[Supabase Booking] Persistence validation failed:', insertResult.error);
-          const errorMsg = insertResult.error.isConflict || insertResult.error.code === '23505'
-            ? 'This time slot is no longer available. Please select another slot.'
-            : (insertResult.error.message || 'Unable to confirm booking. Please try again.');
-          return { success: false, error: errorMsg };
-        }
-
-        // Insert CRM Lead in background
-        leadService.insertLead(newLead).catch(err => {
-          console.warn('[Supabase Lead] Lead sync notice:', err);
-        });
-
-        // Update local state upon verified Supabase persistence
-        setBookings(prev => [newBooking, ...prev.filter(b => b.id !== newBooking.id)]);
-        if (currentUser && (newBooking.userId === currentUser.id || newBooking.customerEmail.toLowerCase() === (currentUser.email || '').toLowerCase())) {
-          setStudentBookings(prev => [newBooking, ...prev.filter(b => b.id !== newBooking.id)]);
-        }
-        setLeads(prev => [newLead, ...prev.filter(l => l.id !== newLead.id)]);
-        notify(`Consultation confirmed for ${bookingData.date} at ${bookingData.time}!`, 'success');
-        return { success: true, booking: newBooking };
-      } catch (err: any) {
-        console.error('[Supabase Booking] Unexpected insertion error:', err);
-        return {
-          success: false,
-          error: err?.message || 'Database error: unable to save booking.'
-        };
-      }
-    } else {
-      // Genuine offline/unconfigured fallback: preserve local storage architecture
-      setBookings(prev => [newBooking, ...prev]);
-      if (currentUser && (newBooking.userId === currentUser.id || newBooking.customerEmail.toLowerCase() === (currentUser.email || '').toLowerCase())) {
-        setStudentBookings(prev => [newBooking, ...prev.filter(b => b.id !== newBooking.id)]);
-      }
-      setLeads(prev => [newLead, ...prev]);
-      notify(`Consultation confirmed for ${bookingData.date} at ${bookingData.time}!`, 'success');
-      return { success: true, booking: newBooking };
-    }
   };
 
   const cancelBooking = (id: string, reason?: string) => {
@@ -1892,7 +1891,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const refreshArticles = useCallback(async () => {
     try {
       const { data: { session } } = isSupabaseConfigured() ? await supabase.auth.getSession() : { data: { session: null } };
-      const isAdmin = Boolean(session && session.user);
+      const isAdmin = session?.user ? await authService.checkIsAdmin(session.user) : false;
 
       if (isAdmin) {
         const res = await articleService.fetchAllArticles();
@@ -2056,8 +2055,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const refreshVideos = useCallback(async () => {
     if (!isSupabaseConfigured()) return;
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      const isAdmin = Boolean(session && session.user);
+      const { data: { session } } = isSupabaseConfigured() ? await supabase.auth.getSession() : { data: { session: null } };
+      const isAdmin = session?.user ? await authService.checkIsAdmin(session.user) : false;
 
       if (isAdmin) {
         const res = await videoService.fetchAllVideos();
@@ -2253,7 +2252,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setFrameworksLoading(true);
     try {
       const { data: { session } } = isSupabaseConfigured() ? await supabase.auth.getSession() : { data: { session: null } };
-      const isAdmin = Boolean(session && session.user);
+      const isAdmin = session?.user ? await authService.checkIsAdmin(session.user) : false;
 
       if (isAdmin) {
         const res = await frameworkService.fetchAllFrameworksAdmin();
@@ -2512,7 +2511,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const refreshFrameworkCategories = useCallback(async () => {
     try {
       const { data: { session } } = isSupabaseConfigured() ? await supabase.auth.getSession() : { data: { session: null } };
-      const isAdmin = Boolean(session && session.user);
+      const isAdmin = session?.user ? await authService.checkIsAdmin(session.user) : false;
 
       if (isAdmin) {
         const res = await frameworkCategoryService.fetchAllFrameworkCategoriesAdmin();
@@ -2737,7 +2736,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const refreshResources = useCallback(async () => {
     try {
       const { data: { session } } = isSupabaseConfigured() ? await supabase.auth.getSession() : { data: { session: null } };
-      const isAdmin = Boolean(session && session.user);
+      const isAdmin = session?.user ? await authService.checkIsAdmin(session.user) : false;
 
       if (isAdmin) {
         const res = await resourceService.fetchAllResources();
@@ -2991,7 +2990,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setCoursesLoading(true);
     try {
       const { data: { session } } = isSupabaseConfigured() ? await supabase.auth.getSession() : { data: { session: null } };
-      const isAdmin = Boolean(session && session.user);
+      const isAdmin = session?.user ? await authService.checkIsAdmin(session.user) : false;
 
       if (isAdmin) {
         const res = await courseService.fetchAllCourses();
@@ -3517,6 +3516,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         rescheduleBooking,
         updateBookingStatus,
         deleteBooking,
+        provisionBookingMeetingLink,
         leads,
         addLead,
         submitContactMessage,
@@ -3583,6 +3583,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         isPaymentsLoading,
         paymentsError,
         fetchStudentPayments,
+        studentResourcePurchases,
+        isResourcePurchasesLoading,
+        resourcePurchasesError,
+        refreshStudentResourcePurchases,
+        hasPurchasedResource,
         courseProgressMap,
         isProgressLoading,
         fetchCourseProgress,

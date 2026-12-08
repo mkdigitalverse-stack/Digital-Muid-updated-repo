@@ -1072,6 +1072,133 @@ export async function handleRazorpayWebhook(req, res) {
         });
       }
 
+      case "refund.processed": {
+        const refundEntity = payload?.payload?.refund?.entity;
+        const refPaymentId = refundEntity?.payment_id || paymentId;
+        const refId = refundEntity?.id || null;
+        const refAmountPaise = Number(refundEntity?.amount || 0);
+        const refCurrency = String(refundEntity?.currency || "INR").trim().toUpperCase();
+
+        console.log(
+          `[Razorpay Webhook] Cryptographically verified event: refund.processed (paymentId: ${refPaymentId}, refundId: ${refId}, amount: ${refAmountPaise})`
+        );
+
+        if (!refPaymentId || !refId || !Number.isSafeInteger(refAmountPaise) || refAmountPaise <= 0) {
+          console.warn("[Razorpay Webhook] refund.processed missing mandatory paymentId, refundId, or positive amount.");
+          return res.status(200).json({
+            status: "received",
+            event,
+            acknowledged: true,
+            processed: false,
+            code: "INVALID_REFUND_PAYLOAD"
+          });
+        }
+
+        const supabaseServer = getSupabaseServerClient();
+        if (!supabaseServer) {
+          return res.status(503).json({
+            success: false,
+            status: "retry_required",
+            event,
+            acknowledged: false,
+            retryable: true,
+            code: "DEPENDENCY_UNAVAILABLE",
+            error: "Supabase service-role client unavailable for refund webhook processing."
+          });
+        }
+
+        try {
+          const { data: existingCn, error: cnErr } = await supabaseServer
+            .from("credit_notes")
+            .select("id, credit_note_number")
+            .eq("refund_id", refId)
+            .maybeSingle();
+
+          if (cnErr) {
+            console.warn("[Razorpay Webhook] Transient error checking existing credit note for refund:", cnErr.message);
+            return res.status(503).json({
+              success: false,
+              status: "retry_required",
+              event,
+              acknowledged: false,
+              retryable: true,
+              code: "DATABASE_UNAVAILABLE",
+              error: "Transient database error verifying refund idempotency."
+            });
+          }
+
+          if (existingCn) {
+            console.log(`[Razorpay Webhook] Refund ${refId} already processed (credit note ${existingCn.credit_note_number}). Idempotent acknowledgment.`);
+            return res.status(200).json({
+              status: "received",
+              event,
+              acknowledged: true,
+              processed: true,
+              alreadyProcessed: true,
+              creditNoteNumber: existingCn.credit_note_number
+            });
+          }
+
+          const { data: rpcRows, error: rpcErr } = await supabaseServer.rpc("record_credit_note_with_limit", {
+            p_payment_id: refPaymentId,
+            p_refund_id: refId,
+            p_refund_amount: refAmountPaise / 100,
+            p_reason: "Gateway refund.processed webhook event",
+            p_currency: refCurrency
+          });
+
+          if (rpcErr) {
+            console.error("[Razorpay Webhook] record_credit_note_with_limit RPC error on refund.processed:", rpcErr.message);
+            const isRetryable = /transient|timeout|connection|lock/i.test(rpcErr.message);
+            return res.status(isRetryable ? 503 : 200).json({
+              success: !isRetryable,
+              status: isRetryable ? "retry_required" : "received",
+              event,
+              acknowledged: true,
+              retryable: isRetryable,
+              processed: false,
+              code: "CREDIT_NOTE_RPC_FAILED",
+              error: rpcErr.message
+            });
+          }
+
+          const cnRow = Array.isArray(rpcRows) && rpcRows.length > 0 ? rpcRows[0] : null;
+          console.log(`[Razorpay Webhook] Successfully recorded credit note for refund ${refId}:`, cnRow?.credit_note_number);
+
+          return res.status(200).json({
+            status: "received",
+            event,
+            acknowledged: true,
+            processed: true,
+            creditNoteNumber: cnRow?.credit_note_number || null
+          });
+        } catch (refErr) {
+          console.error("[Razorpay Webhook] Unexpected error processing refund.processed:", refErr?.message || refErr);
+          return res.status(503).json({
+            success: false,
+            status: "retry_required",
+            event,
+            acknowledged: false,
+            retryable: true,
+            code: "REFUND_PROCESSING_ERROR",
+            error: refErr?.message || "Unexpected error processing refund webhook."
+          });
+        }
+      }
+
+      case "refund.failed": {
+        const refundEntity = payload?.payload?.refund?.entity;
+        console.log(
+          `[Razorpay Webhook] Cryptographically verified event: refund.failed (paymentId: ${refundEntity?.payment_id || paymentId}, refundId: ${refundEntity?.id || "unknown"})`
+        );
+        return res.status(200).json({
+          status: "received",
+          event: "refund.failed",
+          acknowledged: true,
+          processed: false
+        });
+      }
+
       case "payment.failed":
         console.log(
           `[Razorpay Webhook] Cryptographically verified event: payment.failed (orderId: ${orderId}, paymentId: ${paymentId})`

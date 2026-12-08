@@ -12,38 +12,55 @@ export interface AuthResult {
   error?: string;
 }
 
-const AUTHORIZED_ADMIN_EMAILS = [
+const AUTHORIZED_ADMIN_EMAILS = new Set([
   'mkdigitalverse@gmail.com',
   'admin@digitalmuid.com'
-];
+]);
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const hasConfirmedTimestamp = (value: unknown): boolean =>
+  (typeof value === 'string' && value.trim() !== '') ||
+  (value instanceof Date && !Number.isNaN(value.getTime()));
 
 export const authService = {
   /**
    * Verifies whether a given Supabase user has verified administrative rights.
-   * Priority 1: Supabase RPC `is_admin()` which executes PostgreSQL security definer logic.
-   * Priority 2: Rigorous verification against authorized admin emails and verified claims.
-   * A normal user will NEVER be granted administrative access.
+   * Priority 1 (when Supabase is configured): Server-side PostgreSQL RPC `public.is_admin()`.
+   *   Fails closed (returns false) if the RPC returns an error, non-boolean, or throws.
+   * Priority 2 (offline/unconfigured mode only): Verified `app_metadata.role === 'admin'`
+   *   or confirmed authorized founder/admin email. Never trusts `user_metadata` or `user.role`.
    */
   async checkIsAdmin(user: User | null): Promise<boolean> {
-    if (!user || !user.email) return false;
+    if (!isPlainObject(user)) return false;
 
     if (isSupabaseConfigured()) {
       try {
         const { data, error } = await supabase.rpc('is_admin');
-        if (!error && typeof data === 'boolean') {
-          return data;
+        if (error || typeof data !== 'boolean') {
+          return false;
         }
+        return data;
       } catch {
-        // Fallback to strict claims verification if RPC is unavailable
+        return false;
       }
     }
 
-    const email = user.email.trim().toLowerCase();
-    const isEmailAdmin = AUTHORIZED_ADMIN_EMAILS.includes(email);
-    const hasAdminAppRole = user.app_metadata?.role === 'admin';
-    const hasAdminUserRole = user.user_metadata?.role === 'admin';
+    if (isPlainObject(user.app_metadata)) {
+      const appRole =
+        typeof user.app_metadata.role === 'string'
+          ? user.app_metadata.role.trim().toLowerCase()
+          : '';
+      if (appRole === 'admin') {
+        return true;
+      }
+    }
 
-    return isEmailAdmin || hasAdminAppRole || hasAdminUserRole;
+    const email = typeof user.email === 'string' ? user.email.trim().toLowerCase() : '';
+    const isEmailConfirmed = hasConfirmedTimestamp(user.email_confirmed_at);
+
+    return Boolean(email && isEmailConfirmed && AUTHORIZED_ADMIN_EMAILS.has(email));
   },
 
   /**

@@ -31,7 +31,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { validateSafetyGuards } from './run_postgres_migrations.mjs';
+import {
+  validateSafetyGuards,
+  validateDatabaseIdentity,
+  validateServerVersion17,
+  validateDockerBridgeEnv,
+  validatePostgresServerIp
+} from './run_postgres_migrations.mjs';
 
 const { Client } = pg;
 const __filename = fileURLToPath(import.meta.url);
@@ -89,6 +95,7 @@ export function runPhaseAOfflineContractCheck() {
  */
 export async function runPhaseAVerificationTests(env = process.env) {
   const { connectionString: dbUrl, expectedDbName } = validateSafetyGuards(env);
+  const dockerBridgeConfig = validateDockerBridgeEnv(env);
 
   const client = new Client({ connectionString: dbUrl });
   await client.connect();
@@ -97,9 +104,22 @@ export async function runPhaseAVerificationTests(env = process.env) {
   console.log('=== DigitalMuid V4.3: Phase A PostgreSQL 17 Verification Suite ===');
   console.log('================================================================\n');
 
+  let courseId = null;
+
   try {
     const dbCheck = await client.query('SELECT current_database() AS db');
-    assert.equal(dbCheck.rows[0].db, expectedDbName, 'Connected database must match designated test database');
+    validateDatabaseIdentity(dbCheck.rows[0]?.db, expectedDbName);
+
+    const verRes = await client.query(`
+      SELECT
+        pg_catalog.version() AS full_version,
+        pg_catalog.current_setting('server_version') AS server_version,
+        (pg_catalog.current_setting('server_version_num')::integer / 10000) AS major_version;
+    `);
+    validateServerVersion17(verRes.rows?.[0]);
+
+    const srvAddrRes = await client.query("SELECT COALESCE(host(pg_catalog.inet_server_addr()), 'unix-socket') AS srv_addr;");
+    validatePostgresServerIp(srvAddrRes.rows?.[0]?.srv_addr, dockerBridgeConfig);
 
     // Baseline test fixture users
     const u1 = '10000000-0000-4000-8000-000000000001';
@@ -128,7 +148,7 @@ export async function runPhaseAVerificationTests(env = process.env) {
       ON CONFLICT (slug) DO UPDATE SET title = EXCLUDED.title
       RETURNING id
     `);
-    const courseId = courseRes.rows[0].id;
+    courseId = courseRes.rows[0].id;
 
     // -------------------------------------------------------------------------
     // SCENARIO 1: Student ID generation and uniqueness
@@ -731,13 +751,13 @@ export async function runPhaseAVerificationTests(env = process.env) {
     assert.equal(probeRes.rows[0].cnt, 0, 'Rolled-back payment row must not exist');
     console.log('  -> PASS: Transaction ROLLBACK cleanly restored payments and invoice_series state.');
 
-    // Clean up the dedicated test course if no rows reference it
-    await client.query(`DELETE FROM public.courses WHERE id = $1`, [courseId]);
-
     console.log('\n[ALL 12 PHASE A POSTGRESQL 17 VERIFICATION SCENARIOS PASSED]');
     return { success: true, scenariosPassed: 12 };
   } finally {
-    await client.end();
+    if (courseId) {
+      await client.query(`DELETE FROM public.courses WHERE id = $1`, [courseId]).catch(() => {});
+    }
+    await client.end().catch(() => {});
   }
 }
 

@@ -18,6 +18,8 @@ import { CourseDetailPage } from './pages/CourseDetailPage';
 import { FrameworksPage } from './pages/FrameworksPage';
 import { FrameworkDetailPage } from './pages/FrameworkDetailPage';
 import { ResourcesPage } from './pages/ResourcesPage';
+import { BundleAccessPage } from './pages/BundleAccessPage';
+import { PaidResourceThankYouPage } from './pages/PaidResourceThankYouPage';
 import { SpeakingPage } from './pages/SpeakingPage';
 import { ServicesPage } from './pages/ServicesPage';
 import { ConsultationPage } from './pages/ConsultationPage';
@@ -129,6 +131,15 @@ const MainApp: React.FC = () => {
     if (path.startsWith('/frameworks/')) {
       const slug = path.replace('/frameworks/', '');
       return <FrameworkDetailPage slug={slug} navigate={navigate} />;
+    }
+    if (path === '/bundle-access' || path.startsWith('/resources/bundle') || path.startsWith('/bundle/')) {
+      const slug = path.startsWith('/resources/bundle/')
+        ? path.replace('/resources/bundle/', '')
+        : (path.startsWith('/bundle/') ? path.replace('/bundle/', '') : 'meta-ads-campaign-planner-bundle');
+      return <BundleAccessPage navigate={navigate} slug={slug || 'meta-ads-campaign-planner-bundle'} />;
+    }
+    if (path === '/resources/thank-you' || path.startsWith('/resources/thank-you') || path === '/paid-resource-thank-you') {
+      return <PaidResourceThankYouPage navigate={navigate} />;
     }
     if (path === '/resources' || path.startsWith('/resources/') || path.startsWith('/downloads/')) {
       const slug = path.startsWith('/resources/') ? path.replace('/resources/', '') : selectedResourceIdForModal;

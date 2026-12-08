@@ -1,5 +1,8 @@
 import React, { useState, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
+import { paymentService } from '../services/paymentService';
+import { loadRazorpayCheckoutScript, getClientRazorpayKeyId } from '../lib/razorpay';
+import { bookingService, mapDbRowToBooking } from '../services/bookingService';
 import {
   Calendar as CalendarIcon,
   Clock,
@@ -19,12 +22,27 @@ import {
   ChevronDown,
   ChevronUp,
   Send,
-  MessageSquare
+  MessageSquare,
+  CreditCard,
+  Loader2,
+  AlertCircle
 } from 'lucide-react';
 
 interface ConsultationPageProps {
   navigate: (path: string) => void;
   onBookingConfirmed?: (booking: any) => void;
+}
+
+function normalizeSlotTo24h(rawTime: string): string {
+  const clean = String(rawTime || '').replace(/\bIST\b/i, '').trim();
+  const match = clean.match(/^(\d{1,2}):(\d{2})(?::\d{2})?(?:\s*([AaPp][Mm]))?$/);
+  if (!match) return clean;
+  let h = parseInt(match[1], 10);
+  const m = match[2];
+  const ampm = match[3] ? match[3].toUpperCase() : null;
+  if (ampm === 'PM' && h !== 12) h += 12;
+  if (ampm === 'AM' && h === 12) h = 0;
+  return `${h.toString().padStart(2, '0')}:${m}`;
 }
 
 export const ConsultationPage: React.FC<ConsultationPageProps> = ({
@@ -33,11 +51,11 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
 }) => {
   const {
     consultationProduct,
-    createBooking,
     bookings,
     availabilityRules,
     getAvailableSlotsForDate,
     refreshAvailabilityRules,
+    refreshStudentBookings,
     notify
   } = useApp();
 
@@ -100,6 +118,10 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
 
   // Select the first valid available working day as the initial date
   const [selectedDate, setSelectedDate] = useState<string>(() => upcomingDates[0]?.iso || '');
+  const [serverOccupiedTimes, setServerOccupiedTimes] = useState<Set<string>>(new Set());
+  const [isLoadingSlots, setIsLoadingSlots] = useState<boolean>(false);
+  const [slotAvailabilityError, setSlotAvailabilityError] = useState<string | null>(null);
+  const [slotRetryCounter, setSlotRetryCounter] = useState<number>(0);
 
   // Keep selectedDate synchronized with valid upcoming dates
   React.useEffect(() => {
@@ -112,10 +134,52 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
     }
   }, [upcomingDates, selectedDate]);
 
-  // Available slots based on availability rules and booked slots
+  // Fetch privacy-safe occupied slots for selectedDate from the server-side availability endpoint.
+  // Fails closed on endpoint failure so occupied slots are never silently offered as available.
+  React.useEffect(() => {
+    if (!selectedDate) {
+      setServerOccupiedTimes(new Set());
+      setSlotAvailabilityError(null);
+      setIsLoadingSlots(false);
+      return;
+    }
+
+    let isMounted = true;
+    setIsLoadingSlots(true);
+    setSlotAvailabilityError(null);
+
+    bookingService.fetchBookingsByDate(selectedDate).then(({ data, error }) => {
+      if (!isMounted) return;
+      if (error || !data) {
+        setSlotAvailabilityError(
+          error?.message || 'Unable to verify live slot availability for this date. Please try again.'
+        );
+        setServerOccupiedTimes(new Set());
+      } else {
+        const occupied = new Set<string>();
+        for (const item of data) {
+          if (item.status === 'confirmed' || item.status === 'rescheduled') {
+            occupied.add(normalizeSlotTo24h(item.time));
+          }
+        }
+        setServerOccupiedTimes(occupied);
+        setSlotAvailabilityError(null);
+      }
+      setIsLoadingSlots(false);
+    });
+
+    return () => {
+      isMounted = false;
+    };
+  }, [selectedDate, slotRetryCounter]);
+
+  // Available slots based on availability rules and server-verified occupied slots.
+  // Fails closed (returns []) while loading or if the availability endpoint returned an error.
   const availableSlots = useMemo(() => {
-    if (!selectedDate) return [];
-    const rawSlots = getAvailableSlotsForDate(selectedDate);
+    if (!selectedDate || isLoadingSlots || slotAvailabilityError) return [];
+    const rawSlots = getAvailableSlotsForDate(selectedDate).filter(
+      (s) => !serverOccupiedTimes.has(normalizeSlotTo24h(s))
+    );
     if (rawSlots && rawSlots.length > 0) {
       return rawSlots.map(s => {
         const [hStr, mStr] = s.split(':');
@@ -125,9 +189,8 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
         return `${formattedH.toString().padStart(2, '0')}:${mStr} ${ampm} IST`;
       });
     }
-    // Hardcoded fallback removed: return empty array so "No available slots" state is shown
     return [];
-  }, [selectedDate, getAvailableSlotsForDate, bookings]);
+  }, [selectedDate, isLoadingSlots, slotAvailabilityError, serverOccupiedTimes, getAvailableSlotsForDate, bookings]);
 
   const [selectedTime, setSelectedTime] = useState<string>(() => availableSlots[0] || '');
 
@@ -156,11 +219,11 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
     }
   }, [availableSlots, selectedTime]);
 
-  // Standardized Consultation Pricing (Base: ₹499 + 18% GST: ₹89.82 => Total: ₹589)
-  const basePrice = consultationProduct?.basePrice || 499;
-  const gstRate = consultationProduct?.gstRate || 0.18;
+  // Standardized Consultation Pricing (Base: ₹499.00 + 18% GST: ₹89.82 => Total: ₹588.82 / 58882 paise)
+  const basePrice = Number((consultationProduct?.basePrice ?? 499).toFixed(2));
+  const gstRate = consultationProduct?.gstRate ?? 0.18;
   const gstAmount = Number((basePrice * gstRate).toFixed(2));
-  const totalAmount = Math.round(basePrice + gstAmount); // ₹589
+  const totalAmount = Number((basePrice + gstAmount).toFixed(2)); // ₹588.82
 
   const handleIntakeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -178,7 +241,7 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
 
     setIsSubmitting(true);
     try {
-      const bookingResult = await createBooking({
+      const intakeData = {
         customerName: customerName.trim(),
         customerEmail: customerEmail.trim(),
         customerPhone: customerPhone.trim(),
@@ -188,19 +251,97 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
         website: website.trim(),
         date: selectedDate,
         time: selectedTime
-      });
+      };
 
-      if (bookingResult.success && bookingResult.booking) {
-        if (onBookingConfirmed) {
-          onBookingConfirmed(bookingResult.booking);
-        }
-        setIsSubmitted(true);
-      } else if (bookingResult.error) {
-        notify(bookingResult.error, 'error');
+      // 1. Create server-side Razorpay consultation order
+      const orderResult = await paymentService.createConsultationOrder(intakeData);
+
+      if (!orderResult.success || !orderResult.orderId) {
+        notify(orderResult.error || 'Failed to initialize consultation order. Please try again.', 'error');
+        setIsSubmitting(false);
+        return;
       }
+
+      // 2. Load official Razorpay checkout script
+      const scriptLoaded = await loadRazorpayCheckoutScript();
+      const clientKey = orderResult.keyId || getClientRazorpayKeyId();
+
+      if (!scriptLoaded || typeof (window as any).Razorpay !== 'function' || !clientKey) {
+        notify('Payment gateway failed to initialize. Please check your internet connection.', 'error');
+        setIsSubmitting(false);
+        return;
+      }
+
+      // 3. Open Razorpay Checkout modal with authoritative server parameters
+      const options = {
+        key: clientKey,
+        order_id: orderResult.orderId,
+        amount: orderResult.amount, // Authoritative paise
+        currency: orderResult.currency || 'INR',
+        name: 'Digital Muid',
+        description: orderResult.productTitle || 'Strategic Business Consultation',
+        prefill: {
+          name: customerName.trim(),
+          email: customerEmail.trim(),
+          contact: customerPhone.trim()
+        },
+        theme: { color: '#FF6B00' },
+        modal: {
+          ondismiss: () => {
+            setIsSubmitting(false);
+            notify('Payment cancelled. Your consultation slot has not been confirmed.', 'info');
+          }
+        },
+        handler: async (response: {
+          razorpay_order_id: string;
+          razorpay_payment_id: string;
+          razorpay_signature: string;
+        }) => {
+          setIsSubmitting(true);
+          try {
+            // 4. Verify payment signature and fulfill consultation atomically on server
+            const verifyResult = await paymentService.verifyConsultationPayment({
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature: response.razorpay_signature,
+              bookingDetails: intakeData
+            });
+
+            if (verifyResult.success && verifyResult.verified && verifyResult.fulfilled) {
+              const confirmedBooking = verifyResult.booking
+                ? mapDbRowToBooking(verifyResult.booking)
+                : null;
+
+              if (confirmedBooking && onBookingConfirmed) {
+                onBookingConfirmed(confirmedBooking);
+              }
+
+              // Refresh student bookings if authenticated
+              refreshStudentBookings?.();
+              setIsSubmitted(true);
+              notify('Payment verified and strategic consultation confirmed!', 'success');
+              navigate('/consultation/confirmation');
+            } else {
+              notify(verifyResult.error || 'Payment verification failed. Please contact support.', 'error');
+            }
+          } catch (verErr: any) {
+            console.error('[Consultation Checkout] Verification exception:', verErr);
+            notify(verErr?.message || 'Payment completed, but confirmation failed. Our team will verify and contact you.', 'error');
+          } finally {
+            setIsSubmitting(false);
+          }
+        }
+      };
+
+      const rzp = new (window as any).Razorpay(options);
+      rzp.on('payment.failed', (failResp: any) => {
+        setIsSubmitting(false);
+        notify(failResp?.error?.description || 'Payment failed. Please try another payment method.', 'error');
+      });
+      rzp.open();
     } catch (err: any) {
+      console.error('[Consultation Checkout] Unexpected error:', err);
       notify(err?.message || 'Failed to submit consultation request. Please try again.', 'error');
-    } finally {
       setIsSubmitting(false);
     }
   };
@@ -566,13 +707,13 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
           <div className="w-full lg:w-auto min-w-[300px] p-6 rounded-2xl bg-slate-50 border border-slate-200 space-y-3 text-center lg:text-left">
             <div className="text-xs font-bold uppercase tracking-wider text-slate-500">Customer-Facing Total</div>
             <div className="flex items-baseline justify-center lg:justify-start gap-2">
-              <span className="text-4xl font-display font-bold text-slate-900 font-mono">₹{totalAmount}</span>
+              <span className="text-4xl font-display font-bold text-slate-900 font-mono">₹{totalAmount.toFixed(2)}</span>
               <span className="text-xs text-slate-500 font-medium">INR Total (incl. GST)</span>
             </div>
             <div className="text-xs text-slate-600 font-mono space-y-1 border-t border-slate-200 pt-2.5">
               <div className="flex justify-between">
                 <span>Base Consultation Fee:</span>
-                <span className="font-semibold">₹{basePrice}</span>
+                <span className="font-semibold">₹{basePrice.toFixed(2)}</span>
               </div>
               <div className="flex justify-between">
                 <span>+ 18% GST:</span>
@@ -580,7 +721,7 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
               </div>
               <div className="flex justify-between text-slate-900 font-bold border-t border-slate-200/60 pt-1">
                 <span>Total Payable:</span>
-                <span>₹{totalAmount}</span>
+                <span>₹{totalAmount.toFixed(2)}</span>
               </div>
             </div>
           </div>
@@ -679,7 +820,26 @@ export const ConsultationPage: React.FC<ConsultationPageProps> = ({
               {upcomingDates.length > 0 && (
                 <div className="space-y-2">
                   <label className="text-xs font-bold text-slate-700 uppercase tracking-wider">Select Time Slot (IST)</label>
-                  {availableSlots.length > 0 ? (
+                  {isLoadingSlots ? (
+                    <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-center gap-2 text-xs text-slate-500 font-interface">
+                      <Loader2 className="w-4 h-4 animate-spin text-[#FF6B00]" />
+                      <span>Verifying live slot availability...</span>
+                    </div>
+                  ) : slotAvailabilityError ? (
+                    <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 space-y-2 font-interface">
+                      <div className="flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                        <span>{slotAvailabilityError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSlotRetryCounter((c) => c + 1)}
+                        className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold text-xs transition-all cursor-pointer"
+                      >
+                        Retry Availability Check
+                      </button>
+                    </div>
+                  ) : availableSlots.length > 0 ? (
                     <div className="grid grid-cols-2 gap-2">
                       {availableSlots.map((slot) => {
                         const isSelected = selectedTime === slot;
