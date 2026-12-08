@@ -1,8 +1,18 @@
 import React, { useState } from 'react';
 import { useApp } from '../context/AppContext';
-import { Download, CheckCircle2, ArrowRight, ShieldCheck, X, ExternalLink, Search, Clock, Star, Loader2, Layers, Bookmark } from 'lucide-react';
+import { Download, CheckCircle2, ArrowRight, ShieldCheck, X, ExternalLink, Search, Clock, Star, Loader2, Layers, Bookmark, Lock, CreditCard, AlertCircle } from 'lucide-react';
 import { Resource } from '../types';
-import { resourceService } from '../services/resourceService';
+import {
+  resourceService,
+  isParentBundleResource,
+  findBundleChildMeta,
+  BUNDLE_SLUG
+} from '../services/resourceService';
+import {
+  paymentService,
+  saveStoredGuestResourceToken
+} from '../services/paymentService';
+import { loadRazorpayCheckoutScript, getClientRazorpayKeyId } from '../lib/razorpay';
 import { findFrameworksForResource } from '../utils/frameworkRelationships';
 
 interface ResourcesPageProps {
@@ -25,12 +35,24 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
     userProfile,
     isAdminAuthenticated,
     isBookmarked,
-    toggleBookmark
+    toggleBookmark,
+    hasPurchasedResource,
+    refreshStudentResourcePurchases,
+    fetchStudentPayments,
+    studentResourcePurchases
   } = useApp();
 
   const isAuthenticatedStudent = Boolean(currentUser && !isAdminAuthenticated);
 
   const [activeDownloadResource, setActiveDownloadResource] = useState<Resource | null>(null);
+  const [activePaidCheckoutResource, setActivePaidCheckoutResource] = useState<Resource | null>(null);
+  const [paidCheckoutName, setPaidCheckoutName] = useState('');
+  const [paidCheckoutEmail, setPaidCheckoutEmail] = useState('');
+  const [paidCheckoutPhone, setPaidCheckoutPhone] = useState('');
+  const [isProcessingPaidOrder, setIsProcessingPaidOrder] = useState(false);
+  const [paidCheckoutError, setPaidCheckoutError] = useState<string | null>(null);
+  const [downloadingResourceId, setDownloadingResourceId] = useState<string | null>(null);
+
   const [name, setName] = useState('');
   const [mobile, setMobile] = useState('');
   const [email, setEmail] = useState('');
@@ -112,6 +134,243 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
     setIsCompleted(false);
     setFormError(null);
     setDownloadError(null);
+  };
+
+  const resolvePaidResourcePrice = (res: Resource): number => {
+    const explicitPrice = Number((res as any).price || 0);
+    if (explicitPrice > 0) return explicitPrice;
+    if (isParentBundleResource(res.id) || isParentBundleResource(res.slug)) return 299;
+    const childMeta = findBundleChildMeta(res.id) || findBundleChildMeta(res.slug);
+    if (childMeta) return childMeta.price;
+    return 99;
+  };
+
+  const handleOpenPaidCheckout = (res: Resource) => {
+    if (isParentBundleResource(res.id) || isParentBundleResource(res.slug)) {
+      navigate(`/resources/bundle/${BUNDLE_SLUG}?checkout=true`);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    setPaidCheckoutName(userProfile?.fullName || '');
+    setPaidCheckoutEmail(currentUser?.email || '');
+    setPaidCheckoutPhone(userProfile?.phone || '');
+    setPaidCheckoutError(null);
+    setActivePaidCheckoutResource(res);
+  };
+
+  const handleClosePaidCheckoutModal = () => {
+    if (isProcessingPaidOrder) return;
+    setActivePaidCheckoutResource(null);
+    setPaidCheckoutError(null);
+  };
+
+  const handleDeliverPurchasedPaidResource = async (res: Resource) => {
+    if (isParentBundleResource(res.id) || isParentBundleResource(res.slug)) {
+      navigate(`/resources/bundle/${BUNDLE_SLUG}`);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+
+    setDownloadingResourceId(res.id);
+    try {
+      const matchingPurchase = (studentResourcePurchases || []).find((p) => {
+        const pStatus = String(p.status || '').trim().toLowerCase();
+        if (pStatus !== 'active') return false;
+        const pResId = String(p.resource_id || p.resourceId || '').trim().toLowerCase();
+        return (
+          pResId === String(res.id).trim().toLowerCase() ||
+          pResId === String(res.slug || '').trim().toLowerCase() ||
+          isParentBundleResource(pResId)
+        );
+      });
+
+      const orderId = matchingPurchase?.razorpay_order_id || matchingPurchase?.order_id || undefined;
+      const paymentId = matchingPurchase?.razorpay_payment_id || matchingPurchase?.payment_id || undefined;
+
+      const delivery = await resourceService.deliverResource(res, {
+        isAuthorized: true,
+        orderId,
+        paymentId
+      });
+
+      if (delivery.isBundle) {
+        navigate(delivery.bundleUrl || `/resources/bundle/${BUNDLE_SLUG}`);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+
+      if (delivery.success) {
+        notify(`Delivering ${res.title || res.name || 'resource'}...`, 'success');
+      } else {
+        notify(delivery.error || 'Unable to download paid resource. Please try again.', 'error');
+      }
+    } catch (err: any) {
+      notify(err?.message || 'Unable to download paid resource.', 'error');
+    } finally {
+      setDownloadingResourceId(null);
+    }
+  };
+
+  const handleStartIndividualPaidResourcePayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activePaidCheckoutResource || isProcessingPaidOrder) return;
+
+    const cleanName = paidCheckoutName.trim();
+    const cleanEmail = paidCheckoutEmail.trim();
+    const digitsOnly = paidCheckoutPhone.replace(/\D/g, '');
+    const cleanPhone = digitsOnly.length > 10 ? digitsOnly.slice(-10) : digitsOnly;
+
+    if (!cleanName) {
+      setPaidCheckoutError('Please enter your full name.');
+      return;
+    }
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setPaidCheckoutError('Please enter a valid email address for receipt delivery.');
+      return;
+    }
+    if (cleanPhone.length !== 10) {
+      setPaidCheckoutError('Please enter a valid 10-digit WhatsApp / mobile number.');
+      return;
+    }
+
+    setPaidCheckoutError(null);
+    setIsProcessingPaidOrder(true);
+
+    const targetRes = activePaidCheckoutResource;
+    const paidPrice = resolvePaidResourcePrice(targetRes);
+
+    try {
+      const scriptLoaded = await loadRazorpayCheckoutScript();
+      if (!scriptLoaded || typeof (window as any).Razorpay === 'undefined') {
+        setPaidCheckoutError('Payment gateway could not be loaded. Please check your connection and try again.');
+        setIsProcessingPaidOrder(false);
+        return;
+      }
+
+      const orderRes = await paymentService.createResourceOrder(
+        targetRes.id,
+        {
+          name: cleanName,
+          email: cleanEmail,
+          phone: cleanPhone
+        },
+        {
+          accessType: 'paid',
+          price: paidPrice
+        }
+      );
+
+      if (!orderRes.success || !orderRes.orderId) {
+        setPaidCheckoutError(orderRes.error || 'Could not initialize payment order. Please try again.');
+        setIsProcessingPaidOrder(false);
+        return;
+      }
+
+      const keyId = orderRes.keyId || getClientRazorpayKeyId();
+      if (!keyId) {
+        setPaidCheckoutError('Payment gateway configuration error.');
+        setIsProcessingPaidOrder(false);
+        return;
+      }
+
+      const rzpOptions = {
+        key: keyId,
+        amount: orderRes.amountInPaise ?? orderRes.amount,
+        currency: orderRes.currency || 'INR',
+        name: 'Digital Muid',
+        description: targetRes.title || targetRes.name || 'Premium Digital Resource',
+        order_id: orderRes.orderId,
+        prefill: {
+          name: cleanName,
+          email: cleanEmail,
+          contact: cleanPhone
+        },
+        theme: {
+          color: '#FF6B00'
+        },
+        modal: {
+          ondismiss: () => {
+            setIsProcessingPaidOrder(false);
+          }
+        },
+        handler: async (response: {
+          razorpay_order_id: string;
+          razorpay_payment_id: string;
+          razorpay_signature: string;
+        }) => {
+          try {
+            const verifyRes = await paymentService.verifyResourcePayment({
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature: response.razorpay_signature,
+              resourceId: targetRes.id,
+              customerDetails: {
+                name: cleanName,
+                email: cleanEmail,
+                phone: cleanPhone
+              }
+            });
+
+            if (!verifyRes.success || !verifyRes.verified) {
+              setPaidCheckoutError(
+                verifyRes.error || 'Payment verification failed. If amount was deducted, please contact support.'
+              );
+              setIsProcessingPaidOrder(false);
+              return;
+            }
+
+            const verifiedOrderId = verifyRes.orderId || response.razorpay_order_id;
+            const verifiedPaymentId = verifyRes.paymentId || response.razorpay_payment_id;
+            const verifiedToken = verifyRes.resourceAccessToken || null;
+
+            if (verifiedToken) {
+              saveStoredGuestResourceToken({
+                resourceId: targetRes.id,
+                orderId: verifiedOrderId,
+                paymentId: verifiedPaymentId,
+                token: verifiedToken
+              });
+            }
+
+            if (currentUser) {
+              await Promise.allSettled([
+                refreshStudentResourcePurchases?.(),
+                fetchStudentPayments?.()
+              ]);
+            }
+
+            setIsProcessingPaidOrder(false);
+            setActivePaidCheckoutResource(null);
+            notify(`Payment verified! Unlocking ${targetRes.title || 'your toolkit'}...`, 'success');
+
+            const tyParams = new URLSearchParams({
+              resourceId: targetRes.id,
+              orderId: verifiedOrderId,
+              paymentId: verifiedPaymentId,
+              amount: String(verifyRes.amount ?? paidPrice),
+              ...(verifiedToken ? { resourceAccessToken: verifiedToken } : {})
+            });
+            navigate(`/resources/thank-you/paid?${tyParams.toString()}`);
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          } catch (vErr: any) {
+            setPaidCheckoutError(vErr?.message || 'Error verifying payment with server.');
+            setIsProcessingPaidOrder(false);
+          }
+        }
+      };
+
+      const rzp = new (window as any).Razorpay(rzpOptions);
+      rzp.on('payment.failed', (failResp: any) => {
+        setPaidCheckoutError(
+          failResp?.error?.description || 'Payment transaction failed. Please try again.'
+        );
+        setIsProcessingPaidOrder(false);
+      });
+      rzp.open();
+    } catch (err: any) {
+      setPaidCheckoutError(err?.message || 'Unexpected error starting checkout.');
+      setIsProcessingPaidOrder(false);
+    }
   };
 
   const handleModalClose = () => {
@@ -271,6 +530,17 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
             const resType = res.resourceType || res.type || 'Guide';
             const fileMeta = res.fileSize || res.fileType || res.format || 'PDF Asset';
             const connectedFrameworks = findFrameworksForResource(res, frameworks, isAdminAuthenticated);
+            const isParentBundle = isParentBundleResource(res.id) || isParentBundleResource(res.slug);
+            const childMeta = findBundleChildMeta(res.id) || findBundleChildMeta(res.slug);
+            const isPaid =
+              (res as any).access_type === 'paid' ||
+              (res as any).accessType === 'paid' ||
+              isParentBundle ||
+              Boolean(childMeta) ||
+              Number((res as any).price || 0) > 0;
+            const paidPrice = resolvePaidResourcePrice(res);
+            const isAlreadyPurchased = hasPurchasedResource ? hasPurchasedResource(res.id) : false;
+            const isThisDownloading = downloadingResourceId === res.id;
 
             return (
               <div
@@ -297,9 +567,16 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
                   )}
 
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-mono font-bold text-amber-800 bg-amber-50 px-2.5 py-1 rounded border border-amber-200 uppercase tracking-wider">
-                      {resType}
-                    </span>
+                    {isPaid ? (
+                      <span className="text-xs font-mono font-bold text-amber-900 bg-amber-100 px-2.5 py-1 rounded border border-amber-300 uppercase tracking-wider flex items-center gap-1.5">
+                        <Lock className="w-3.5 h-3.5 text-amber-700" />
+                        {isParentBundle ? `Complete Bundle · ₹${paidPrice}` : `Premium Asset · ₹${paidPrice}`}
+                      </span>
+                    ) : (
+                      <span className="text-xs font-mono font-bold text-amber-800 bg-amber-50 px-2.5 py-1 rounded border border-amber-200 uppercase tracking-wider">
+                        {resType}
+                      </span>
+                    )}
                     <div className="flex items-center gap-2 text-xs text-slate-500 font-mono font-medium">
                       {res.readingTimeMinutes && (
                         <span className="flex items-center gap-1">
@@ -358,18 +635,53 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2 pt-1">
-                  <button
-                    id={`download-btn-${res.slug}`}
-                    onClick={() => handleDownloadClick(res)}
-                    className="flex-1 py-3 rounded-xl bg-slate-900 hover:bg-amber-600 text-white font-bold text-xs transition-all flex items-center justify-center gap-2 cursor-pointer shadow-xs"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>
-                      {isAuthenticatedStudent
-                        ? (res.externalUrl ? '1-Click Student Access' : `Instant Download (${fileMeta})`)
-                        : (res.externalUrl ? 'Access Toolkit' : `Download Free (${fileMeta})`)}
-                    </span>
-                  </button>
+                  {isAlreadyPurchased ? (
+                    <button
+                      id={`access-btn-${res.slug}`}
+                      disabled={isThisDownloading}
+                      onClick={() => handleDeliverPurchasedPaidResource(res)}
+                      className="flex-1 py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs transition-all flex items-center justify-center gap-2 cursor-pointer shadow-xs disabled:opacity-60"
+                    >
+                      {isThisDownloading ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin text-emerald-200" />
+                          <span>Preparing Asset...</span>
+                        </>
+                      ) : isParentBundle ? (
+                        <>
+                          <CheckCircle2 className="w-4 h-4 text-emerald-300" />
+                          <span>Purchased — Access 4 Bundle Files</span>
+                        </>
+                      ) : (
+                        <>
+                          <Download className="w-4 h-4 text-emerald-300" />
+                          <span>Purchased — Download Asset</span>
+                        </>
+                      )}
+                    </button>
+                  ) : isPaid ? (
+                    <button
+                      id={`unlock-btn-${res.slug}`}
+                      onClick={() => handleOpenPaidCheckout(res)}
+                      className="flex-1 py-3 rounded-xl bg-gradient-to-r from-[#FF6B00] to-[#E05300] hover:from-[#e66000] hover:to-[#c84800] text-white font-bold text-xs transition-all flex items-center justify-center gap-2 cursor-pointer shadow-xs"
+                    >
+                      <Lock className="w-4 h-4 text-white/90" />
+                      <span>{isParentBundle ? `Unlock 4-File Bundle — ₹${paidPrice}` : `Unlock Asset — ₹${paidPrice}`}</span>
+                    </button>
+                  ) : (
+                    <button
+                      id={`download-btn-${res.slug}`}
+                      onClick={() => handleDownloadClick(res)}
+                      className="flex-1 py-3 rounded-xl bg-slate-900 hover:bg-amber-600 text-white font-bold text-xs transition-all flex items-center justify-center gap-2 cursor-pointer shadow-xs"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>
+                        {isAuthenticatedStudent
+                          ? (res.externalUrl ? '1-Click Student Access' : `Instant Download (${fileMeta})`)
+                          : (res.externalUrl ? 'Access Toolkit' : `Download Free (${fileMeta})`)}
+                      </span>
+                    </button>
+                  )}
 
                   <button
                     id={`bookmark-resource-${res.id}`}
@@ -611,6 +923,136 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
                 </div>
               </form>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Individual Paid Resource Checkout Modal */}
+      {activePaidCheckoutResource && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-3xl p-6 sm:p-8 space-y-6 relative shadow-2xl animate-in fade-in zoom-in-95 duration-150">
+            <button
+              type="button"
+              onClick={handleClosePaidCheckoutModal}
+              disabled={isProcessingPaidOrder}
+              className="absolute top-5 right-5 text-slate-400 hover:text-slate-900 p-1 cursor-pointer disabled:opacity-40"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            <div className="space-y-2">
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-orange-50 border border-orange-200 text-[#FF6B00] text-[11px] font-mono font-bold uppercase tracking-wider">
+                <Lock className="w-3.5 h-3.5" />
+                <span>Individual Paid Asset · Instant Delivery</span>
+              </div>
+              <h3 className="text-2xl font-display font-bold text-slate-900">
+                {activePaidCheckoutResource.title || activePaidCheckoutResource.name}
+              </h3>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Complete secure Razorpay checkout to immediately download this asset and receive a permanent backup copy in your inbox.
+              </p>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex items-center justify-between">
+              <div>
+                <div className="text-[11px] font-mono uppercase text-slate-500 font-semibold">Single Asset License</div>
+                <div className="text-xs text-slate-600">
+                  {activePaidCheckoutResource.fileType || activePaidCheckoutResource.format || 'Digital Toolkit'}
+                </div>
+              </div>
+              <div className="text-right">
+                <div className="text-2xl font-display font-bold text-slate-900 font-mono">
+                  ₹{resolvePaidResourcePrice(activePaidCheckoutResource)}
+                </div>
+                <div className="text-[10px] text-emerald-700 font-semibold uppercase">One-Time Payment</div>
+              </div>
+            </div>
+
+            {paidCheckoutError && (
+              <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{paidCheckoutError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleStartIndividualPaidResourcePayment} className="space-y-4">
+              <div>
+                <label className="text-xs text-slate-700 font-semibold block">Full Name *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Aditi Sharma"
+                  value={paidCheckoutName}
+                  onChange={(e) => setPaidCheckoutName(e.target.value)}
+                  disabled={isProcessingPaidOrder}
+                  className="w-full mt-1 px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-300 text-slate-900 text-xs focus:outline-none focus:border-[#FF6B00]"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs text-slate-700 font-semibold block">Email Address (for Receipt) *</label>
+                  <input
+                    type="email"
+                    required
+                    placeholder="aditi@company.com"
+                    value={paidCheckoutEmail}
+                    onChange={(e) => setPaidCheckoutEmail(e.target.value)}
+                    disabled={isProcessingPaidOrder}
+                    className="w-full mt-1 px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-300 text-slate-900 text-xs focus:outline-none focus:border-[#FF6B00]"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs text-slate-700 font-semibold block">10-Digit Mobile / WhatsApp *</label>
+                  <input
+                    type="tel"
+                    required
+                    placeholder="9876543210"
+                    value={paidCheckoutPhone}
+                    onChange={(e) => setPaidCheckoutPhone(e.target.value)}
+                    disabled={isProcessingPaidOrder}
+                    className="w-full mt-1 px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-300 text-slate-900 text-xs focus:outline-none focus:border-[#FF6B00]"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-2 space-y-2.5">
+                <button
+                  type="submit"
+                  disabled={isProcessingPaidOrder}
+                  className="w-full py-3.5 rounded-xl bg-[#FF6B00] hover:bg-[#e66000] text-white font-bold text-xs uppercase tracking-wider shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                >
+                  {isProcessingPaidOrder ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Initializing Secure Checkout...</span>
+                    </>
+                  ) : (
+                    <>
+                      <CreditCard className="w-4 h-4" />
+                      <span>Pay ₹{resolvePaidResourcePrice(activePaidCheckoutResource)} & Download Now</span>
+                    </>
+                  )}
+                </button>
+                <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
+                  <span className="flex items-center gap-1">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                    256-Bit SSL · Razorpay Verified
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActivePaidCheckoutResource(null);
+                      navigate(`/resources/bundle/${BUNDLE_SLUG}`);
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    className="text-[#FF6B00] hover:underline font-semibold cursor-pointer"
+                  >
+                    Or get all 4 files in the ₹299 Bundle &rarr;
+                  </button>
+                </div>
+              </div>
+            </form>
           </div>
         </div>
       )}

@@ -118,6 +118,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
     cancelBooking,
     rescheduleBooking,
     deleteBooking,
+    provisionBookingMeetingLink,
     updateLeadStatus,
     deleteLead,
     deleteContactMessage,
@@ -205,6 +206,51 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
   const [rescheduleTime, setRescheduleTime] = useState('');
   const [cancellingBooking, setCancellingBooking] = useState<Booking | null>(null);
   const [cancelReason, setCancelReason] = useState('');
+  const [provisioningBooking, setProvisioningBooking] = useState<Booking | null>(null);
+  const [meetUrlInput, setMeetUrlInput] = useState('');
+  const [isProvisioningMeetUrl, setIsProvisioningMeetUrl] = useState(false);
+  const [provisionMeetError, setProvisionMeetError] = useState<string | null>(null);
+
+  const isBookingMeetUrlProvisioned = (url?: string | null): boolean => {
+    if (!url || typeof url !== 'string') return false;
+    const trimmed = url.trim();
+    if (!trimmed || /\s/.test(trimmed) || /pending/i.test(trimmed)) return false;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'meet.google.com') return false;
+      if (parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) return false;
+      return /^\/[a-z]{3}-[a-z]{4}-[a-z]{3}$/i.test(parsed.pathname);
+    } catch {
+      return false;
+    }
+  };
+
+  const handleConfirmProvisionMeetUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!provisioningBooking || isProvisioningMeetUrl) return;
+    const cleanUrl = meetUrlInput.trim();
+    if (!isBookingMeetUrlProvisioned(cleanUrl)) {
+      setProvisionMeetError(
+        'Please enter a valid HTTPS Google Meet room link (e.g. https://meet.google.com/abc-defg-hij).'
+      );
+      return;
+    }
+    setProvisionMeetError(null);
+    setIsProvisioningMeetUrl(true);
+    try {
+      const res = await provisionBookingMeetingLink(provisioningBooking.id, cleanUrl);
+      if (!res.success) {
+        setProvisionMeetError(res.error || 'Failed to provision Google Meet link.');
+      } else {
+        setProvisioningBooking(null);
+        setMeetUrlInput('');
+      }
+    } catch (err: any) {
+      setProvisionMeetError(err?.message || 'Unexpected error provisioning Google Meet link.');
+    } finally {
+      setIsProvisioningMeetUrl(false);
+    }
+  };
 
   // Leads Filter & Search State
   const [leadSearch, setLeadSearch] = useState('');
@@ -1285,6 +1331,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
                   <th className="p-4">Ref Code</th>
                   <th className="p-4">Client</th>
                   <th className="p-4">Schedule</th>
+                  <th className="p-4">Google Meet Room</th>
                   <th className="p-4">Challenge / Notes</th>
                   <th className="p-4">Amount</th>
                   <th className="p-4">Status</th>
@@ -1294,81 +1341,122 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
               <tbody className="divide-y divide-slate-800 text-slate-300">
                 {filteredBookings.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="p-8 text-center text-slate-500">
+                    <td colSpan={8} className="p-8 text-center text-slate-500">
                       No bookings match your search and filter criteria.
                     </td>
                   </tr>
                 ) : (
-                  filteredBookings.map((b) => (
-                    <tr key={b.id} className="hover:bg-slate-850 transition-colors">
-                      <td className="p-4 font-mono font-bold text-[#FF6B00]">{b.bookingCode}</td>
-                      <td className="p-4">
-                        <div className="font-bold text-white">{b.customerName}</div>
-                        <div className="text-slate-400 text-[11px]">{b.businessName}</div>
-                        <div className="text-slate-400 text-[10px]">{b.customerEmail} · {b.customerPhone}</div>
-                      </td>
-                      <td className="p-4">
-                        <div className="text-white font-medium">{b.date}</div>
-                        <div className="text-slate-400 font-mono text-[11px]">{b.time} IST</div>
-                      </td>
-                      <td className="p-4 max-w-xs">
-                        <p className="line-clamp-2 text-slate-300">{b.primaryChallenge || b.notes || 'Strategic consultation'}</p>
-                      </td>
-                      <td className="p-4 font-mono">
-                        <div className="font-bold text-white">₹{b.totalAmount}</div>
-                        <div className="text-[10px] text-slate-400">Base ₹{b.baseAmount ?? 499} + GST</div>
-                      </td>
-                      <td className="p-4">
-                        <select
-                          value={b.status}
-                          onChange={(e) => updateBookingStatus(b.id, e.target.value as any)}
-                          className="px-2 py-1 rounded bg-slate-950 border border-slate-700 text-[11px] text-white focus:outline-none"
-                        >
-                          <option value="confirmed">Confirmed</option>
-                          <option value="completed">Completed</option>
-                          <option value="rescheduled">Rescheduled</option>
-                          <option value="cancelled">Cancelled</option>
-                        </select>
-                      </td>
-                      <td className="p-4 text-right">
-                        <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setReschedulingBooking(b);
-                              setRescheduleDate(b.date);
-                              setRescheduleTime(b.time);
-                            }}
-                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-200 transition-colors"
+                  filteredBookings.map((b) => {
+                    const hasValidMeet = isBookingMeetUrlProvisioned(b.meetUrl);
+                    return (
+                      <tr key={b.id} className="hover:bg-slate-850 transition-colors">
+                        <td className="p-4 font-mono font-bold text-[#FF6B00]">{b.bookingCode}</td>
+                        <td className="p-4">
+                          <div className="font-bold text-white">{b.customerName}</div>
+                          <div className="text-slate-400 text-[11px]">{b.businessName}</div>
+                          <div className="text-slate-400 text-[10px]">{b.customerEmail} · {b.customerPhone}</div>
+                        </td>
+                        <td className="p-4">
+                          <div className="text-white font-medium">{b.date}</div>
+                          <div className="text-slate-400 font-mono text-[11px]">{b.time} IST</div>
+                        </td>
+                        <td className="p-4">
+                          {hasValidMeet ? (
+                            <div className="space-y-1">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-950/70 border border-emerald-700/60 text-emerald-300 text-[10px] font-mono font-bold uppercase">
+                                Meet Provisioned
+                              </span>
+                              <div>
+                                <a
+                                  href={b.meetUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="text-[11px] font-mono text-blue-400 hover:underline break-all"
+                                >
+                                  {b.meetUrl}
+                                </a>
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-950/70 border border-amber-700/60 text-amber-300 text-[10px] font-mono font-bold uppercase">
+                              Pending Provisioning
+                            </span>
+                          )}
+                        </td>
+                        <td className="p-4 max-w-xs">
+                          <p className="line-clamp-2 text-slate-300">{b.primaryChallenge || b.notes || 'Strategic consultation'}</p>
+                        </td>
+                        <td className="p-4 font-mono">
+                          <div className="font-bold text-white">₹{Number(b.totalAmount || 0).toFixed(2)}</div>
+                          <div className="text-[10px] text-slate-400">Base ₹{Number(b.baseAmount ?? 499).toFixed(2)} + GST</div>
+                        </td>
+                        <td className="p-4">
+                          <select
+                            value={b.status}
+                            onChange={(e) => updateBookingStatus(b.id, e.target.value as any)}
+                            className="px-2 py-1 rounded bg-slate-950 border border-slate-700 text-[11px] text-white focus:outline-none"
                           >
-                            Reschedule
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setCancellingBooking(b);
-                              setCancelReason('');
-                            }}
-                            className="px-2.5 py-1 rounded-lg bg-rose-950/60 hover:bg-rose-900/80 border border-rose-800 text-[11px] font-semibold text-rose-300 transition-colors"
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (window.confirm(`Delete booking record ${b.bookingCode} for ${b.customerName}?`)) {
-                                deleteBooking(b.id);
-                              }
-                            }}
-                            className="p-1.5 text-slate-500 hover:text-red-400 hover:bg-slate-800 rounded transition-colors"
-                            title="Delete booking"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))
+                            <option value="confirmed">Confirmed</option>
+                            <option value="completed">Completed</option>
+                            <option value="rescheduled">Rescheduled</option>
+                            <option value="cancelled">Cancelled</option>
+                          </select>
+                        </td>
+                        <td className="p-4 text-right">
+                          <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setProvisioningBooking(b);
+                                setMeetUrlInput(hasValidMeet ? b.meetUrl : '');
+                                setProvisionMeetError(null);
+                              }}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                                hasValidMeet
+                                  ? 'bg-blue-950/70 hover:bg-blue-900/80 border border-blue-700 text-blue-200'
+                                  : 'bg-[#FF6B00] hover:bg-[#e66000] text-white'
+                              }`}
+                            >
+                              {hasValidMeet ? 'Update Meet' : 'Provision Meet'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReschedulingBooking(b);
+                                setRescheduleDate(b.date);
+                                setRescheduleTime(b.time);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-200 transition-colors"
+                            >
+                              Reschedule
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCancellingBooking(b);
+                                setCancelReason('');
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-rose-950/60 hover:bg-rose-900/80 border border-rose-800 text-[11px] font-semibold text-rose-300 transition-colors"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (window.confirm(`Delete booking record ${b.bookingCode} for ${b.customerName}?`)) {
+                                  deleteBooking(b.id);
+                                }
+                              }}
+                              className="p-1.5 text-slate-500 hover:text-red-400 hover:bg-slate-800 rounded transition-colors"
+                              title="Delete booking"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -1481,6 +1569,78 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
                   className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold shadow-lg"
                 >
                   Confirm Cancellation
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Provision Google Meet Link Modal */}
+      {provisioningBooking && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-5 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-display font-bold text-white">Provision Google Meet Room Link</h3>
+              <button
+                type="button"
+                disabled={isProvisioningMeetUrl}
+                onClick={() => setProvisioningBooking(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-1">
+              <div className="font-bold text-white">
+                {provisioningBooking.customerName} ({provisioningBooking.bookingCode})
+              </div>
+              <div className="text-slate-400">
+                Scheduled: {provisioningBooking.date} at {provisioningBooking.time} IST · {provisioningBooking.customerEmail}
+              </div>
+            </div>
+
+            {provisionMeetError && (
+              <div className="p-3 rounded-xl bg-rose-950/70 border border-rose-800 text-rose-200 text-xs">
+                {provisionMeetError}
+              </div>
+            )}
+
+            <form onSubmit={handleConfirmProvisionMeetUrl} className="space-y-4 text-xs">
+              <div>
+                <label className="font-semibold text-slate-300 mb-1 block">
+                  Official Google Meet Room URL (HTTPS) *
+                </label>
+                <input
+                  type="url"
+                  required
+                  placeholder="https://meet.google.com/abc-defg-hij"
+                  value={meetUrlInput}
+                  onChange={(e) => setMeetUrlInput(e.target.value)}
+                  disabled={isProvisioningMeetUrl}
+                  className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono focus:outline-none focus:border-[#FF6B00]"
+                />
+                <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
+                  Saving this URL updates the booking record on the server and automatically dispatches a notification email with an updated calendar invite (.ics) to the client.
+                </p>
+              </div>
+
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  disabled={isProvisioningMeetUrl}
+                  onClick={() => setProvisioningBooking(null)}
+                  className="px-4 py-2 rounded-xl text-slate-400 hover:text-white disabled:opacity-40"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isProvisioningMeetUrl}
+                  className="px-5 py-2 rounded-xl bg-[#FF6B00] hover:bg-[#e66000] text-white font-semibold shadow-lg disabled:opacity-50"
+                >
+                  {isProvisioningMeetUrl ? 'Provisioning & Sending...' : 'Save & Notify Client'}
                 </button>
               </div>
             </form>

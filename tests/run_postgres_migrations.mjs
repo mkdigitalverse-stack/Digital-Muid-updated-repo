@@ -372,6 +372,59 @@ export function validateDockerBridgeEnv(env = process.env) {
   return { allowDockerBridge: true, dockerCidr: cidr, serverIp };
 }
 
+export function validatePostgresServerIp(actualServerAddr, dockerBridgeConfig) {
+  if (!dockerBridgeConfig || dockerBridgeConfig.allowDockerBridge !== true) {
+    return true;
+  }
+  if (typeof actualServerAddr !== "string" || actualServerAddr.trim() === "") {
+    throw new Error("SAFETY REJECTED: PostgreSQL server address is missing while local Docker bridge opt-in is enabled.");
+  }
+  if (actualServerAddr !== dockerBridgeConfig.serverIp) {
+    throw new Error(`SAFETY REJECTED: Connected PostgreSQL server address ("${actualServerAddr}") does not match expected Docker server IP ("${dockerBridgeConfig.serverIp}").`);
+  }
+  return true;
+}
+
+export function validateDockerNetworkInspection({
+  netName,
+  driver,
+  subnet,
+  containerIp,
+  pgServerAddr
+} = {}) {
+  if (typeof netName !== "string" || netName.trim() === "" || /\r|\n/.test(netName) || !/^[A-Za-z0-9_.-]+$/.test(netName)) {
+    throw new Error(`SAFETY REJECTED: Docker network name "${String(netName)}" failed single-line allowlist validation.`);
+  }
+  if (typeof driver !== "string" || driver !== "bridge" || /\r|\n/.test(driver)) {
+    throw new Error(`SAFETY REJECTED: Docker network "${netName}" driver is "${String(driver)}", expected "bridge".`);
+  }
+  if (typeof subnet !== "string" || subnet.trim() === "" || /\r|\n/.test(subnet)) {
+    throw new Error("SAFETY REJECTED: Docker network subnet is missing or contains invalid newline characters.");
+  }
+  if (typeof containerIp !== "string" || containerIp.trim() === "" || /\r|\n/.test(containerIp)) {
+    throw new Error("SAFETY REJECTED: Docker container IP is missing or contains invalid newline characters.");
+  }
+
+  const dockerBridgeConfig = validateDockerBridgeEnv({
+    DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true",
+    DIGITALMUID_LOCAL_DOCKER_CIDR: subnet,
+    DIGITALMUID_LOCAL_DOCKER_SERVER_IP: containerIp
+  });
+
+  if (pgServerAddr !== undefined && pgServerAddr !== null) {
+    if (typeof pgServerAddr !== "string" || /\r|\n/.test(pgServerAddr)) {
+      throw new Error("SAFETY REJECTED: PostgreSQL server address contains invalid characters.");
+    }
+    validatePostgresServerIp(pgServerAddr, dockerBridgeConfig);
+  }
+
+  return {
+    netName,
+    driver,
+    ...dockerBridgeConfig
+  };
+}
+
 export function validateStrictNonNegativeInteger(val, fieldName) {
   if (val === null || val === undefined) {
     throw new Error(`SAFETY REJECTED: Catalog query returned null/undefined for ${fieldName}.`);
@@ -564,10 +617,8 @@ export async function runMigrations() {
 
     const srvAddrRes = await client.query("SELECT COALESCE(host(pg_catalog.inet_server_addr()), 'unix-socket') AS srv_addr;");
     const actualSrvAddr = srvAddrRes.rows?.[0]?.srv_addr;
+    validatePostgresServerIp(actualSrvAddr, dockerBridgeConfig);
     if (dockerBridgeConfig.allowDockerBridge) {
-      if (actualSrvAddr !== dockerBridgeConfig.serverIp) {
-        throw new Error(`SAFETY REJECTED: Connected PostgreSQL server address ("${actualSrvAddr}") does not match expected Docker server IP ("${dockerBridgeConfig.serverIp}").`);
-      }
       console.log(`Verified PostgreSQL inet_server_addr() matches expected Docker container IP: ${actualSrvAddr}`);
     }
 

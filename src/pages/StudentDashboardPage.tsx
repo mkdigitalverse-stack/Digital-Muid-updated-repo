@@ -28,11 +28,14 @@ import {
   Award,
   CreditCard,
   Receipt,
-  Heart
+  Heart,
+  RotateCcw
 } from 'lucide-react';
 import { StudentEnrollmentWithCourse, LessonProgress, Resource, Framework, Course } from '../types';
 import { INITIAL_COURSES } from '../data/initialData';
 import { progressService, resourceService } from '../services';
+import { isValidProvisionedMeetUrl } from '../services/bookingService';
+import { isParentBundleResource, BUNDLE_SLUG } from '../services/resourceService';
 
 interface StudentDashboardPageProps {
   navigate: (path: string) => void;
@@ -66,6 +69,9 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
     studentCertificates,
     studentPayments,
     isPaymentsLoading,
+    studentResourcePurchases,
+    isResourcePurchasesLoading,
+    refreshStudentResourcePurchases,
     notify
   } = useApp();
 
@@ -831,8 +837,8 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
                 </p>
               </div>
 
-              <div className="flex items-center gap-3 shrink-0">
-                {nextUpcomingConsultation.meetUrl && (
+              <div className="flex items-center gap-3 shrink-0 flex-wrap">
+                {isValidProvisionedMeetUrl(nextUpcomingConsultation.meetUrl) ? (
                   <a
                     href={nextUpcomingConsultation.meetUrl}
                     target="_blank"
@@ -843,6 +849,11 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
                     <span>Join Google Meet</span>
                     <ExternalLink className="w-3.5 h-3.5 opacity-80" />
                   </a>
+                ) : (
+                  <span className="px-3.5 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-mono font-semibold flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-amber-600" />
+                    <span>Meeting Link Pending Provisioning</span>
+                  </span>
                 )}
                 <button
                   type="button"
@@ -1175,6 +1186,174 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
             </button>
           </div>
         </div>
+      </div>
+
+      {/* 3.8 Purchased Toolkits & Digital Resources */}
+      <div id="purchased-resources-section" className="space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="space-y-1">
+            <span className="text-xs font-bold uppercase tracking-widest text-[#FF6B00] font-mono flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-[#FF6B00]" />
+              <span>Purchased Digital Toolkits & Resources</span>
+            </span>
+            <h2 className="text-2xl font-display font-bold text-slate-900">
+              My Premium Toolkits
+            </h2>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => refreshStudentResourcePurchases()}
+              className="text-xs font-mono font-bold text-slate-500 hover:text-slate-800 uppercase tracking-wider flex items-center gap-1 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Refresh</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/resources')}
+              className="text-xs font-bold text-[#FF6B00] hover:text-[#e66000] uppercase tracking-wider flex items-center gap-1 cursor-pointer ml-2"
+            >
+              <span>Browse Catalog</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {isResourcePurchasesLoading && studentResourcePurchases.length === 0 ? (
+          <div className="p-8 rounded-3xl bg-white border border-slate-200 text-center space-y-3">
+            <Loader2 className="w-6 h-6 animate-spin text-[#FF6B00] mx-auto" />
+            <p className="text-xs font-mono uppercase tracking-widest text-slate-400">
+              Loading Purchased Resources...
+            </p>
+          </div>
+        ) : studentResourcePurchases.length === 0 ? (
+          <div className="p-8 rounded-3xl bg-white border border-dashed border-slate-200 text-center space-y-3">
+            <div className="w-12 h-12 rounded-2xl bg-orange-50 text-[#FF6B00] flex items-center justify-center mx-auto">
+              <Sparkles className="w-6 h-6" />
+            </div>
+            <h3 className="text-base font-bold text-slate-900 font-display">No Premium Toolkits Purchased Yet</h3>
+            <p className="text-xs text-slate-500 max-w-md mx-auto">
+              Unlock specialized Meta Ads campaign bundles, break-even budget calculators, and high-converting copy frameworks.
+            </p>
+            <div className="pt-2">
+              <button
+                type="button"
+                onClick={() => navigate('/resources')}
+                className="px-5 py-2.5 bg-slate-900 hover:bg-[#FF6B00] text-white rounded-xl text-xs font-bold uppercase tracking-wider transition-colors inline-flex items-center gap-2 cursor-pointer shadow-xs"
+              >
+                <span>Explore Premium Toolkits</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+            {studentResourcePurchases.map((purchase) => {
+              const matchedResource = (resources || []).find(
+                (r) => r.id === purchase.resource_id || r.slug === purchase.resource_id
+              );
+              const title = matchedResource?.title || purchase.resource?.title || 'Meta Ads Campaign Planner Bundle';
+              const description = matchedResource?.description || purchase.resource?.description || 'Complete multi-asset framework and operating toolkit.';
+              const slug = matchedResource?.slug || purchase.resource?.slug || 'meta-ads-campaign-planner-bundle';
+              const isBundlePurchase =
+                isParentBundleResource(purchase.resource_id) || isParentBundleResource(slug);
+              const purchaseDate = new Date(purchase.created_at).toLocaleDateString('en-IN', {
+                day: 'numeric',
+                month: 'short',
+                year: 'numeric'
+              });
+              const isRevoked = purchase.status === 'revoked';
+
+              return (
+                <div
+                  key={purchase.id}
+                  className="p-6 rounded-3xl bg-white border border-slate-200 hover:border-orange-300 shadow-xs hover:shadow-md transition-all flex flex-col justify-between space-y-4"
+                >
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-mono font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 flex items-center gap-1">
+                        <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                        <span>{isRevoked ? 'Access Revoked' : 'Verified Purchase'}</span>
+                      </span>
+                      <span className="text-[11px] font-mono text-slate-400">
+                        {purchaseDate}
+                      </span>
+                    </div>
+
+                    <h3 className="text-lg font-display font-bold text-slate-900">
+                      {title}
+                    </h3>
+                    <p className="text-xs text-slate-600 font-interface line-clamp-2">
+                      {description}
+                    </p>
+
+                    <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-100 text-[11px] font-mono text-slate-500 space-y-0.5">
+                      <div>Payment Ref: <span className="font-bold text-slate-700">{purchase.razorpay_payment_id || purchase.payment_id || 'Captured'}</span></div>
+                      {(purchase.razorpay_order_id || purchase.order_id) && (
+                        <div>Order Ref: <span className="font-bold text-slate-700">{purchase.razorpay_order_id || purchase.order_id}</span></div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      disabled={isRevoked}
+                      onClick={async () => {
+                        if (isBundlePurchase) {
+                          navigate(`/resources/bundle/${BUNDLE_SLUG}`);
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                          return;
+                        }
+                        const targetResource: Resource = matchedResource || {
+                          id: String(purchase.resource_id || ''),
+                          title,
+                          slug,
+                          description,
+                          resourceType: 'Toolkit',
+                          category: 'Digital Growth',
+                          status: 'published',
+                          accessType: 'paid'
+                        };
+                        const res = await resourceService.deliverResource(targetResource, {
+                          isAuthorized: true,
+                          orderId: purchase.razorpay_order_id || purchase.order_id || undefined,
+                          paymentId: purchase.razorpay_payment_id || purchase.payment_id || undefined
+                        });
+                        if (res.isBundle) {
+                          navigate(res.bundleUrl || `/resources/bundle/${BUNDLE_SLUG}`);
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                          return;
+                        }
+                        if (res.success) {
+                          notify(`Downloading ${title}...`, 'success');
+                        } else {
+                          notify(res.error || 'Unable to download resource. Please try again.', 'error');
+                        }
+                      }}
+                      className={`w-full py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                        isRevoked
+                          ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                          : 'bg-[#FF6B00] hover:bg-[#e66000] text-white shadow-xs'
+                      }`}
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>
+                        {isRevoked
+                          ? 'Access Inactive'
+                          : isBundlePurchase
+                          ? 'Access 4 Bundle Assets'
+                          : 'Download Purchased Asset'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* 3.9 Billing & Receipts Card (Phase 2J) */}

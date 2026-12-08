@@ -32,9 +32,10 @@ import {
   BookOpen,
   UserCheck
 } from 'lucide-react';
-import { Certificate, PaymentRecord } from '../types';
+import { Certificate, PaymentRecord, Resource } from '../types';
 import { CourseCertificateCelebrationModal } from '../components/CourseCertificateCelebrationModal';
 import { downloadCertificatePdf, downloadInvoicePdf } from '../utils/pdfGenerator';
+import { resourceService, isParentBundleResource, BUNDLE_SLUG } from '../services/resourceService';
 
 interface AccountPageProps {
   navigate: (path: string) => void;
@@ -56,7 +57,10 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
     studentPayments,
     isPaymentsLoading,
     paymentsError,
-    fetchStudentPayments
+    fetchStudentPayments,
+    studentResourcePurchases,
+    resources,
+    notify
   } = useApp();
 
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
@@ -394,7 +398,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
               }`}
             >
               <CreditCard className="w-4 h-4" />
-              <span>Billing & Invoices {studentPayments.length > 0 ? `(${studentPayments.length})` : ''}</span>
+              <span>Billing & Invoices {(studentPayments.length + studentResourcePurchases.length) > 0 ? `(${studentPayments.length + studentResourcePurchases.length})` : ''}</span>
             </button>
           </div>
         </div>
@@ -1069,7 +1073,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
                     Querying Payment Ledger...
                   </p>
                 </div>
-              ) : studentPayments.length === 0 ? (
+              ) : (studentPayments.length === 0 && studentResourcePurchases.length === 0) ? (
                 <div className="py-16 px-4 text-center rounded-2xl border border-dashed border-slate-200 bg-slate-50/50 space-y-4 max-w-lg mx-auto">
                   <div className="w-14 h-14 rounded-2xl bg-orange-50 border border-orange-100 text-[#FF6B00] flex items-center justify-center mx-auto">
                     <Receipt className="w-7 h-7" />
@@ -1434,6 +1438,108 @@ export const AccountPage: React.FC<AccountPageProps> = ({ navigate, initialTab }
                       </>
                     );
                   })()}
+                </div>
+              )}
+
+              {/* Purchased Toolkits & Digital Resources Section */}
+              {studentResourcePurchases.length > 0 && (
+                <div className="pt-8 border-t border-slate-200 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h3 className="text-base font-bold font-display text-slate-900 flex items-center gap-2">
+                        <Sparkles className="w-4 h-4 text-[#FF6B00]" />
+                        <span>Purchased Digital Toolkits & Resources ({studentResourcePurchases.length})</span>
+                      </h3>
+                      <p className="text-xs text-slate-500 font-interface">
+                        Direct access and download licenses for premium operating templates and asset bundles
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                    {studentResourcePurchases.map((purchase) => {
+                      const matchedRes = (resources || []).find(
+                        (r) => r.id === purchase.resource_id || r.slug === purchase.resource_id
+                      );
+                      const title = matchedRes?.title || purchase.resource?.title || 'Meta Ads Campaign Planner Bundle';
+                      const slug = matchedRes?.slug || purchase.resource?.slug || 'meta-ads-campaign-planner-bundle';
+                      const isBundlePurchase =
+                        isParentBundleResource(purchase.resource_id) || isParentBundleResource(slug);
+                      const purchaseDate = new Date(purchase.created_at).toLocaleDateString('en-IN', {
+                        day: 'numeric',
+                        month: 'short',
+                        year: 'numeric'
+                      });
+                      const isRevoked = purchase.status === 'revoked';
+
+                      return (
+                        <div
+                          key={purchase.id}
+                          className="p-5 rounded-2xl bg-white border border-slate-200 hover:border-orange-200 transition-all shadow-xs flex flex-col justify-between space-y-3"
+                        >
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between text-[11px] font-mono">
+                              <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold">
+                                {isRevoked ? 'Revoked' : 'Active License'}
+                              </span>
+                              <span className="text-slate-400">{purchaseDate}</span>
+                            </div>
+                            <h4 className="text-sm font-bold text-slate-900 font-display line-clamp-1">
+                              {title}
+                            </h4>
+                            <div className="text-[10px] font-mono text-slate-500 truncate">
+                              Ref: {purchase.razorpay_payment_id || purchase.payment_id || 'Captured'}
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={isRevoked}
+                            onClick={async () => {
+                              if (isBundlePurchase) {
+                                navigate(`/resources/bundle/${BUNDLE_SLUG}`);
+                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                                return;
+                              }
+                              const targetRes: Resource = matchedRes || {
+                                id: String(purchase.resource_id || ''),
+                                title,
+                                slug,
+                                description: purchase.resource?.description || '',
+                                resourceType: 'Toolkit',
+                                category: 'Digital Growth',
+                                status: 'published',
+                                accessType: 'paid'
+                              };
+                              const res = await resourceService.deliverResource(targetRes, {
+                                isAuthorized: true,
+                                orderId: purchase.razorpay_order_id || purchase.order_id || undefined,
+                                paymentId: purchase.razorpay_payment_id || purchase.payment_id || undefined
+                              });
+                              if (res.isBundle) {
+                                navigate(res.bundleUrl || `/resources/bundle/${BUNDLE_SLUG}`);
+                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                                return;
+                              }
+                              if (res.success) {
+                                notify(`Downloading ${title}...`, 'success');
+                              } else {
+                                notify(res.error || 'Unable to download resource. Please try again.', 'error');
+                              }
+                            }}
+                            className={`w-full py-2 rounded-xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                              isRevoked
+                                ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                                : 'bg-[#FF6B00] hover:bg-[#e66000] text-white shadow-2xs'
+                            }`}
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>{isBundlePurchase ? 'Access Bundle Assets' : 'Download Asset'}</span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>

@@ -84,8 +84,16 @@ export function captureAndScrubBundleAccessUrl(
   };
 }
 
-export const BundleAccessPage: React.FC<BundleAccessPageProps> = ({ navigate }) => {
-  const { resources, hasPurchasedResource, purchaseResource, notify, currentUser, userProfile } = useApp();
+export const BundleAccessPage: React.FC<BundleAccessPageProps> = ({ navigate, slug }) => {
+  const {
+    resources,
+    hasPurchasedResource,
+    refreshStudentResourcePurchases,
+    fetchStudentPayments,
+    notify,
+    currentUser,
+    userProfile
+  } = useApp();
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isAuthorized, setIsAuthorized] = useState<boolean | null>(null);
@@ -106,6 +114,7 @@ export const BundleAccessPage: React.FC<BundleAccessPageProps> = ({ navigate }) 
   const justVerifiedTxRef = useRef<string | null>(null);
 
   const BUNDLE_CANONICAL_ID = '2d50e5e3-711d-4461-a70d-0ed54dd29f17';
+  const BUNDLE_CANONICAL_SLUG = 'meta-ads-campaign-planner-bundle';
 
   // Parse query params (paymentId / orderId if redirected from checkout or emailed link)
   const [urlParams, setUrlParams] = useState<{ orderId: string | null; paymentId: string | null; checkout: boolean }>(() => {
@@ -118,6 +127,35 @@ export const BundleAccessPage: React.FC<BundleAccessPageProps> = ({ navigate }) 
       sessionTokenRef.current = null;
     };
   }, []);
+
+  // If navigated with a specific individual resource slug (not the parent bundle) and the user
+  // does not own the parent bundle, route to the individual paid resource delivery/thank-you view
+  useEffect(() => {
+    const cleanSlug = (slug || '').trim().toLowerCase();
+    if (!cleanSlug || cleanSlug === BUNDLE_CANONICAL_SLUG || cleanSlug === BUNDLE_CANONICAL_ID) {
+      return;
+    }
+    const ownsParentBundle = hasPurchasedResource ? hasPurchasedResource(BUNDLE_CANONICAL_ID) : false;
+    if (ownsParentBundle) {
+      return;
+    }
+    const matchedIndividual = resources.find(
+      (r) =>
+        String(r.slug || '').trim().toLowerCase() === cleanSlug ||
+        String(r.id || '').trim().toLowerCase() === cleanSlug ||
+        (cleanSlug === 'the-ad-budget-break-even-calculator' &&
+          String(r.slug || '').trim().toLowerCase() === 'the-ad-budget-breat-even-calculate')
+    );
+    const targetResId = matchedIndividual?.id || cleanSlug;
+    if ((hasPurchasedResource && hasPurchasedResource(targetResId)) || (urlParams.orderId && urlParams.paymentId)) {
+      const qs = new URLSearchParams({
+        resourceId: targetResId,
+        ...(urlParams.orderId ? { orderId: urlParams.orderId } : {}),
+        ...(urlParams.paymentId ? { paymentId: urlParams.paymentId } : {})
+      });
+      navigate(`/resources/thank-you/paid?${qs.toString()}`);
+    }
+  }, [slug, resources, hasPurchasedResource, urlParams.orderId, urlParams.paymentId, navigate]);
 
   const bundleResource = resources.find(
     (r) => r.id === BUNDLE_CANONICAL_ID || r.slug === 'meta-ads-campaign-planner-bundle'
@@ -383,15 +421,20 @@ export const BundleAccessPage: React.FC<BundleAccessPageProps> = ({ navigate }) 
               throw new Error(verifyResult.error || 'Cryptographic verification failed.');
             }
 
-            const targetBundle = bundleResource || {
-              id: '2d50e5e3-711d-4461-a70d-0ed54dd29f17',
-              slug: 'meta-ads-campaign-planner-bundle',
-              title: 'Meta Ads Campaign Planner Bundle',
-              accessType: 'paid',
-              price: 299,
-              currency: 'INR'
-            } as any;
-            await purchaseResource(targetBundle, response.razorpay_payment_id, response.razorpay_order_id);
+            if (verifyResult.resourceAccessToken) {
+              saveStoredGuestResourceToken({
+                resourceId: BUNDLE_CANONICAL_ID,
+                orderId: response.razorpay_order_id,
+                paymentId: response.razorpay_payment_id,
+                token: verifyResult.resourceAccessToken
+              });
+            }
+            if (currentUser) {
+              await Promise.allSettled([
+                refreshStudentResourcePurchases?.(),
+                fetchStudentPayments?.()
+              ]);
+            }
             clearSavedBundleCheckoutData();
 
             try {

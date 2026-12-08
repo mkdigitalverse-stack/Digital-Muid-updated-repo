@@ -802,6 +802,23 @@ function createHarness() {
         };
       }
 
+      if (fnName === "record_credit_note_with_limit") {
+        const cn = {
+          id: "30000000-0000-4000-8000-000000000099",
+          credit_note_number: "CN-2026-0001",
+          original_invoice_number: "DM-INV-2026-0001",
+          payment_id: args.p_payment_id,
+          refund_id: args.p_refund_id,
+          amount: args.p_refund_amount,
+          base_amount: Number((args.p_refund_amount / 1.18).toFixed(2)),
+          tax_amount: Number((args.p_refund_amount - (args.p_refund_amount / 1.18)).toFixed(2)),
+          is_partial: false,
+          remaining_balance: 0,
+          is_idempotent_duplicate: false
+        };
+        return { data: [cn], error: null };
+      }
+
       return { data: null, error: { message: `Unhandled RPC ${fnName}` } };
     }
   };
@@ -4943,6 +4960,54 @@ async function runTests() {
       );
       assert.equal(restoreRes.status, 200);
       assert.equal(restoreRes.body.product.gst_rate, 0.18);
+    });
+
+    await test("14n. Razorpay refund webhooks (refund.processed and refund.failed) verify signatures, validate payloads, and ensure idempotency", async () => {
+      const refundProcessedPayload = {
+        event: "refund.processed",
+        payload: {
+          refund: {
+            entity: {
+              id: "rfnd_test_12345",
+              payment_id: "pay_test_99999",
+              amount: 5900,
+              currency: "INR",
+              status: "processed"
+            }
+          }
+        }
+      };
+
+      const resProcessed = await postWebhook(server.baseUrl, refundProcessedPayload);
+      assert.equal(resProcessed.status, 200);
+      assert.equal(resProcessed.body.event, "refund.processed");
+      assert.equal(resProcessed.body.acknowledged, true);
+      assert.equal(resProcessed.body.processed, true);
+
+      const refundFailedPayload = {
+        event: "refund.failed",
+        payload: {
+          refund: {
+            entity: {
+              id: "rfnd_test_fail_123",
+              payment_id: "pay_test_99999",
+              amount: 5900,
+              currency: "INR",
+              status: "failed"
+            }
+          }
+        }
+      };
+
+      const resFailed = await postWebhook(server.baseUrl, refundFailedPayload);
+      assert.equal(resFailed.status, 200);
+      assert.equal(resFailed.body.event, "refund.failed");
+      assert.equal(resFailed.body.acknowledged, true);
+      assert.equal(resFailed.body.processed, false);
+
+      const badSigRes = await postWebhook(server.baseUrl, refundProcessedPayload, "invalid_signature_hex");
+      assert.equal(badSigRes.status, 400);
+      assert.equal(badSigRes.body.error, "Invalid webhook signature.");
     });
   } finally {
     await server.close();

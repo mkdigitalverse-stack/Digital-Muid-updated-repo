@@ -117,16 +117,25 @@ jobs:
             fi
             NET_NAME=""
             CONTAINER_IP=""
-            for net in $(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "${PG_CONTAINER_ID}"); do
+            while IFS= read -r net; do
+              [ -n "${net}" ] || continue
+              if ! [[ "${net}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+                echo "::error::Network name '${net}' failed allowlist validation before inspection. Failing closed."
+                exit 1
+              fi
               net_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"${net}\").IPAddress}}" "${PG_CONTAINER_ID}")
               if [ "${net_ip}" = "${PG_SRV_ADDR}" ]; then
                 NET_NAME="${net}"
                 CONTAINER_IP="${net_ip}"
                 break
               fi
-            done
+            done < <(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "${PG_CONTAINER_ID}")
             if [ -z "${NET_NAME}" ] || [ -z "${CONTAINER_IP}" ]; then
               echo "::error::Could not find network attached to container ${PG_CONTAINER_ID} with IP ${PG_SRV_ADDR}. Failing closed."
+              exit 1
+            fi
+            if ! [[ "${NET_NAME}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+              echo "::error::Network name '${NET_NAME}' failed allowlist validation. Failing closed."
               exit 1
             fi
             NET_DRIVER=$(docker network inspect -f '{{.Driver}}' "${NET_NAME}")
@@ -134,23 +143,26 @@ jobs:
               echo "::error::Network ${NET_NAME} driver is '${NET_DRIVER}', expected 'bridge'. Failing closed."
               exit 1
             fi
-            if ! [[ "${NET_NAME}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
-              echo "::error::Network name '${NET_NAME}' failed allowlist validation. Failing closed."
-              exit 1
-            fi
             DOCKER_SUBNET=$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "${NET_NAME}")
-            echo "Derived CI Docker bridge network: name=${NET_NAME}, subnet=${DOCKER_SUBNET}, container_ip=${CONTAINER_IP}"
+            echo "Derived CI Docker bridge network: name=${NET_NAME}, driver=${NET_DRIVER}, subnet=${DOCKER_SUBNET}, container_ip=${CONTAINER_IP}"
             if [ -z "${DOCKER_SUBNET}" ] || [ -z "${CONTAINER_IP}" ]; then
               echo "::error::Failed to derive Docker subnet or container IP. Failing closed."
               exit 1
             fi
-            if ! [[ "${DOCKER_SUBNET}" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/[0-9]{1,2}$ ]] || ! [[ "${CONTAINER_IP}" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
-              echo "::error::Invalid subnet or container IP format. Failing closed."
+            # Strictly validate canonical CIDR, leading zeros, RFC1918, bridge driver, and IP matching BEFORE writing $GITHUB_ENV
+            _CI_NET_NAME="${NET_NAME}" \
+            _CI_NET_DRIVER="${NET_DRIVER}" \
+            _CI_DOCKER_SUBNET="${DOCKER_SUBNET}" \
+            _CI_CONTAINER_IP="${CONTAINER_IP}" \
+            _CI_PG_SRV_ADDR="${PG_SRV_ADDR}" \
+            node --input-type=module -e "import { validateDockerNetworkInspection } from './tests/run_postgres_migrations.mjs'; validateDockerNetworkInspection({ netName: process.env._CI_NET_NAME, driver: process.env._CI_NET_DRIVER, subnet: process.env._CI_DOCKER_SUBNET, containerIp: process.env._CI_CONTAINER_IP, pgServerAddr: process.env._CI_PG_SRV_ADDR });"
+            if ! [[ "${DOCKER_SUBNET}" =~ ^([1-9][0-9]{0,2}|0)\.([1-9][0-9]{0,2}|0)\.([1-9][0-9]{0,2}|0)\.([1-9][0-9]{0,2}|0)/(1[6-9]|2[0-9]|3[0-2])$ ]] || ! [[ "${CONTAINER_IP}" =~ ^([1-9][0-9]{0,2}|0)\.([1-9][0-9]{0,2}|0)\.([1-9][0-9]{0,2}|0)\.([1-9][0-9]{0,2}|0)$ ]]; then
+              echo "::error::Invalid canonical subnet or container IP format. Failing closed."
               exit 1
             fi
-            echo "DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE=true" >> "$GITHUB_ENV"
-            echo "DIGITALMUID_LOCAL_DOCKER_CIDR=${DOCKER_SUBNET}" >> "$GITHUB_ENV"
-            echo "DIGITALMUID_LOCAL_DOCKER_SERVER_IP=${CONTAINER_IP}" >> "$GITHUB_ENV"
+            printf 'DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE=true\n' >> "$GITHUB_ENV"
+            printf 'DIGITALMUID_LOCAL_DOCKER_CIDR=%s\n' "${DOCKER_SUBNET}" >> "$GITHUB_ENV"
+            printf 'DIGITALMUID_LOCAL_DOCKER_SERVER_IP=%s\n' "${CONTAINER_IP}" >> "$GITHUB_ENV"
           fi
 
       - name: Orchestrate fixture, staged chronological migrations, and pre_a / post_a / post_b verifications

@@ -585,9 +585,14 @@ export function createJourneyHarness() {
           customer_phone: p_booking_details.customerPhone || p_booking_details.customer_phone,
           booking_date: p_booking_details.bookingDate || p_booking_details.booking_date || p_booking_details.date,
           booking_time: p_booking_details.bookingTime || p_booking_details.booking_time || p_booking_details.time,
+          duration_minutes: Number(p_booking_details.durationMinutes || p_booking_details.duration_minutes) || 30,
           total_amount: p_amount,
           status: "confirmed",
           payment_status: "paid",
+          payment_id: p_payment_id,
+          razorpay_order_id: p_order_id,
+          meeting_link: "PENDING_CALENDAR_PROVISIONING",
+          meet_url: "PENDING_CALENDAR_PROVISIONING",
           user_id: p_user_id
         });
         return {
@@ -596,6 +601,7 @@ export function createJourneyHarness() {
             already_fulfilled: false,
             payment_id: payId,
             booking_id: bkId,
+            booking_code: `DM-BK-${invoiceCounter}`,
             invoice_number: invNum
           },
           error: null
@@ -737,6 +743,36 @@ export function createJourneyHarness() {
   app.use("/api/auth", authRoutes);
   app.use("/api/web-enquiries", webEnquiryRoutes);
   app.use("/api/growth-audit", growthAuditRoutes);
+
+  // Intercept relative /api/... fetch calls in Node test runner and forward to in-memory Express app
+  const baseFetch = (globalThis as any).__baseNodeFetch || globalThis.fetch;
+  (globalThis as any).__baseNodeFetch = baseFetch;
+  globalThis.fetch = (async (input: any, init?: any) => {
+    const urlStr = typeof input === "string" ? input : input?.url || String(input);
+    if (urlStr.startsWith("/api/")) {
+      const method = (init?.method || "GET").toUpperCase();
+      const headers: Record<string, string> = {};
+      if (init?.headers && typeof init.headers === "object") {
+        for (const [k, v] of Object.entries(init.headers)) {
+          if (typeof v === "string") headers[k] = v;
+        }
+      }
+      let parsedBody: any = undefined;
+      if (typeof init?.body === "string") {
+        try {
+          parsedBody = JSON.parse(init.body);
+        } catch {
+          parsedBody = init.body;
+        }
+      }
+      const res = await makeRequest(app, method, urlStr, { headers, body: parsedBody });
+      return new Response(res.raw, {
+        status: res.status,
+        headers: { "content-type": String(res.headers["content-type"] || "application/json") }
+      });
+    }
+    return baseFetch(input, init);
+  }) as any;
 
   return {
     app,

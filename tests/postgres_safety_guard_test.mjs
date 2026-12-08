@@ -36,6 +36,8 @@ import {
   validateDatabaseIdentity,
   validateServerVersion17,
   validateDockerBridgeEnv,
+  validatePostgresServerIp,
+  validateDockerNetworkInspection,
   discoverAndValidateMigrations,
   partitionChronologicalMigrationStages,
   splitPhaseBStatements,
@@ -449,14 +451,14 @@ testCatalogSqlSyntaxAndRowShape();
 // 20. Chronological migration stage partitioning & Phase B non-transactional statement splitting
 function testMigrationOrchestrationPartitioningAndPhaseBSplit() {
   const migrations = discoverAndValidateMigrations();
-  assert.equal(migrations.length, 26, "Expected all 26 repository migrations to be discovered");
+  assert.equal(migrations.length, 27, "Expected all 27 repository migrations to be discovered");
   assert.equal(migrations[0], "20260826000001_prevent_duplicate_active_bookings.sql", "Earliest migration must be 20260826000001");
 
   const stages = partitionChronologicalMigrationStages(migrations);
   assert.equal(stages.prePhaseA.length, 18, "Expected 18 earlier migrations before Phase A");
   assert.equal(stages.phaseA, PHASE_A_MIGRATION);
   assert.equal(stages.phaseB, PHASE_B_MIGRATION);
-  assert.equal(stages.postPhaseB.length, 6, "Expected 6 later migrations after Phase B");
+  assert.equal(stages.postPhaseB.length, 7, "Expected 7 later migrations after Phase B");
   assert.equal(stages.prePhaseA.length + 1 + 1 + stages.postPhaseB.length, migrations.length);
 
   // Fail closed if Phase A or Phase B is skipped/missing
@@ -539,6 +541,8 @@ function testDockerBridgeEnvValidation() {
     { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true" }, // missing CIDR and server IP
     { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.18.0.0/16" }, // missing server IP
     { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.18.0.0/16", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "192.168.1.1" }, // server IP outside CIDR
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "192.168.1.42/24", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "192.168.1.42" }, // non-zero host bits in /24
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "010.001.000.000/16", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "10.1.0.2" }, // multi-octet leading zeros
     { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.18.0.5/16", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "172.18.0.5" }, // non-zero host bits in CIDR
     { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "010.0.0.0/16", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "10.0.0.1" }, // leading-zero octet in CIDR
     { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.18.0.0/016", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "172.18.0.1" }, // leading-zero prefix
@@ -547,7 +551,8 @@ function testDockerBridgeEnvValidation() {
     { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.16.0.0/12", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "172.16.0.1" }, // prefix < /16
     { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "8.8.8.0/24", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "8.8.8.8" }, // public IP
     { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.32.0.0/16", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "172.32.0.1" }, // non-RFC1918
-    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.18.0.0/16\n", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "172.18.0.2" } // newline injection
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.18.0.0/16\n", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "172.18.0.2" }, // newline injection in CIDR
+    { DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE: "true", DIGITALMUID_LOCAL_DOCKER_CIDR: "172.18.0.0/16", DIGITALMUID_LOCAL_DOCKER_SERVER_IP: "172.18.0.2\nINJECT=1" } // newline injection in server IP
   ];
   for (const badEnv of badEnvs) {
     assert.throws(() => validateDockerBridgeEnv(badEnv), /SAFETY REJECTED:/);
@@ -556,6 +561,106 @@ function testDockerBridgeEnvValidation() {
 }
 
 testDockerBridgeEnvValidation();
+
+// 23. Workflow Docker inspection & PostgreSQL server IP matching (fail-closed negative cases)
+function testDockerNetworkInspectionAndServerIpMatching() {
+  const validConfig = validateDockerNetworkInspection({
+    netName: "github_network_123",
+    driver: "bridge",
+    subnet: "172.18.0.0/16",
+    containerIp: "172.18.0.2",
+    pgServerAddr: "172.18.0.2"
+  });
+  assert.equal(validConfig.allowDockerBridge, true);
+  assert.equal(validConfig.serverIp, "172.18.0.2");
+  assert.equal(validatePostgresServerIp("172.18.0.2", validConfig), true);
+
+  // Reject 192.168.1.42/24 (non-canonical CIDR)
+  assert.throws(
+    () => validateDockerNetworkInspection({
+      netName: "bridge",
+      driver: "bridge",
+      subnet: "192.168.1.42/24",
+      containerIp: "192.168.1.42",
+      pgServerAddr: "192.168.1.42"
+    }),
+    /SAFETY REJECTED:/
+  );
+
+  // Reject 010.001.000.000/16 (leading zeros)
+  assert.throws(
+    () => validateDockerNetworkInspection({
+      netName: "bridge",
+      driver: "bridge",
+      subnet: "010.001.000.000/16",
+      containerIp: "10.1.0.2",
+      pgServerAddr: "10.1.0.2"
+    }),
+    /SAFETY REJECTED:/
+  );
+
+  // Reject missing containerIp
+  for (const missingIp of ["", "   ", null, undefined]) {
+    assert.throws(
+      () => validateDockerNetworkInspection({
+        netName: "bridge",
+        driver: "bridge",
+        subnet: "172.18.0.0/16",
+        containerIp: missingIp,
+        pgServerAddr: "172.18.0.2"
+      }),
+      /SAFETY REJECTED:/
+    );
+  }
+
+  // Reject mismatched PostgreSQL server IP
+  assert.throws(
+    () => validatePostgresServerIp("172.18.0.99", validConfig),
+    /SAFETY REJECTED: Connected PostgreSQL server address/
+  );
+  assert.throws(
+    () => validateDockerNetworkInspection({
+      netName: "bridge",
+      driver: "bridge",
+      subnet: "172.18.0.0/16",
+      containerIp: "172.18.0.2",
+      pgServerAddr: "172.18.0.99"
+    }),
+    /SAFETY REJECTED: Connected PostgreSQL server address/
+  );
+
+  // Reject non-bridge Docker networks
+  for (const badDriver of ["host", "overlay", "macvlan", "none", ""]) {
+    assert.throws(
+      () => validateDockerNetworkInspection({
+        netName: "custom_net",
+        driver: badDriver,
+        subnet: "172.18.0.0/16",
+        containerIp: "172.18.0.2",
+        pgServerAddr: "172.18.0.2"
+      }),
+      /SAFETY REJECTED: Docker network/
+    );
+  }
+
+  // Reject workflow env-file newline or shell-metacharacter injection
+  for (const badNetName of ["net\nEVIL=1", "net name", "net\"quote", "$(whoami)", ""]) {
+    assert.throws(
+      () => validateDockerNetworkInspection({
+        netName: badNetName,
+        driver: "bridge",
+        subnet: "172.18.0.0/16",
+        containerIp: "172.18.0.2",
+        pgServerAddr: "172.18.0.2"
+      }),
+      /SAFETY REJECTED:/
+    );
+  }
+
+  console.log("PASS: Docker network inspection, non-bridge rejection, server-IP matching & env injection guards verified fail-closed.");
+}
+
+testDockerNetworkInspectionAndServerIpMatching();
 
 console.log("\n========================================================");
 console.log("SUCCESS: ALL POSTGRESQL SAFETY GUARD REGRESSION TESTS PASSED");

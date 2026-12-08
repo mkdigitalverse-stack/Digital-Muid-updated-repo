@@ -184,6 +184,11 @@ export interface Resource {
   createdAt?: string;
   updatedAt?: string;
   downloadUrl?: string; // alias for UI compatibility
+  accessType?: 'free' | 'paid';
+  price?: number;
+  originalPrice?: number;
+  currency?: string;
+  paymentDescription?: string;
 }
 
 export interface CourseLesson {
@@ -519,6 +524,7 @@ export interface CreateResourceOrderResult {
   success: boolean;
   orderId?: string;
   amount?: number;
+  amountInPaise?: number;
   currency?: string;
   keyId?: string;
   resourceId?: string;

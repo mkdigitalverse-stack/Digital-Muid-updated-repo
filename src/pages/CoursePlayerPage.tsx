@@ -364,7 +364,8 @@ export const CoursePlayerPage: React.FC<CoursePlayerPageProps> = ({ slug, naviga
 
         if (authResult.authorized && authResult.assetId) {
           setPlaybackAuth(authResult);
-        } else {
+        } else if (authResult.authorized) {
+          // Authorized by server RPC, assetId resolved via lesson media fallback
           const fallback = resolveDirectMediaFallback();
           if (fallback) {
             setPlaybackAuth(fallback);
@@ -372,17 +373,32 @@ export const CoursePlayerPage: React.FC<CoursePlayerPageProps> = ({ slug, naviga
             setPlaybackAuth(null);
             setPlaybackError(null);
           } else {
-            setPlaybackError(authResult.error || 'Video playback is not configured for this lesson yet.');
+            setPlaybackError('Video stream asset is being provisioned.');
           }
+        } else if (activeLesson.isPreview) {
+          // Intentional public preview lesson
+          const fallback = resolveDirectMediaFallback();
+          if (fallback) {
+            setPlaybackAuth({ ...fallback, playbackType: 'preview' });
+          } else {
+            setPlaybackError('Preview video is not available.');
+          }
+        } else {
+          // Access Denied: strictly block unverified / unauthorized playback
+          setPlaybackAuth(null);
+          setPlaybackError(authResult.error || 'Access to this lesson requires an active verified enrollment.');
         }
       } catch (err: any) {
         if (!isMounted) return;
-        const fallback = resolveDirectMediaFallback();
-        if (fallback) {
-          setPlaybackAuth(fallback);
-        } else {
-          setPlaybackError(err?.message || 'Failed to authenticate secure playback stream.');
+        if (activeLesson.isPreview) {
+          const fallback = resolveDirectMediaFallback();
+          if (fallback) {
+            setPlaybackAuth({ ...fallback, playbackType: 'preview' });
+            return;
+          }
         }
+        setPlaybackAuth(null);
+        setPlaybackError(err?.message || 'Failed to authenticate secure playback stream.');
       } finally {
         if (isMounted) {
           setIsAuthorizingPlayback(false);

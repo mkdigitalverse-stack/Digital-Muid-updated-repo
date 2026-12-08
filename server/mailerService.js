@@ -10,10 +10,11 @@
  * 5. Fails gracefully without throwing uncaught exceptions or breaking payment responses.
  */
 
+import crypto from "crypto";
 import { Resend } from "resend";
 import { getSupabaseServerClient } from "./supabaseServer.js";
 import { generateAuthoritativeInvoicePdf } from "./invoiceService.js";
-import { generateConsultationIcsBuffer } from "./calendarService.js";
+import { generateConsultationIcsBuffer, isValidProvisionedMeetUrl } from "./calendarService.js";
 import { assertSideEffectAllowed } from "./developmentSafetyGate.js";
 import { tryGenerateSignedInvoiceToken, buildSignedInvoiceUrl } from "./invoiceToken.js";
 import { tryGenerateGuestResourceToken } from "./resourceToken.js";
@@ -23,6 +24,14 @@ const RESOURCE_BUNDLE_SLUG = "meta-ads-campaign-planner-bundle";
 
 // In-memory deduplication set to block concurrent duplicate requests (e.g. concurrent webhook + client verify)
 const inMemorySentCache = new Map();
+const inFlightEmailLocks = new Map();
+const EMAIL_DISPATCH_LEASE_TTL_SECONDS = 300;
+const EMAIL_DISPATCH_LEASE_TTL_MS = EMAIL_DISPATCH_LEASE_TTL_SECONDS * 1000;
+
+export function resetEmailDedupCache() {
+  inMemorySentCache.clear();
+  inFlightEmailLocks.clear();
+}
 
 /**
  * Checks whether Resend credentials are configured.
@@ -72,7 +81,7 @@ function getResendClient() {
 }
 
 /**
- * Checks if an email has already been dispatched for this payment and template type.
+ * Checks if an email has already been dispatched or is actively leased for this payment and template type.
  *
  * @param {string} paymentId
  * @param {string} templateType
@@ -86,21 +95,39 @@ export async function hasAlreadySent(paymentId, templateType) {
     return true;
   }
 
+  const activeLock = inFlightEmailLocks.get(cacheKey);
+  if (activeLock) {
+    if (activeLock.expiresAt > Date.now()) {
+      return true;
+    }
+    inFlightEmailLocks.delete(cacheKey);
+  }
+
   const supabase = getSupabaseServerClient();
   if (!supabase) return false;
 
   try {
     const { data } = await supabase
       .from("email_logs")
-      .select("id, status")
+      .select("id, status, lease_expires_at, updated_at")
       .eq("payment_id", paymentId)
       .eq("template_type", templateType)
-      .eq("status", "sent")
       .maybeSingle();
 
     if (data && data.status === "sent") {
       inMemorySentCache.set(cacheKey, { timestamp: Date.now(), id: data.id });
       return true;
+    }
+
+    if (data && data.status === "pending") {
+      const leaseExp = data.lease_expires_at
+        ? new Date(data.lease_expires_at).getTime()
+        : data.updated_at
+        ? new Date(data.updated_at).getTime() + EMAIL_DISPATCH_LEASE_TTL_MS
+        : 0;
+      if (Number.isFinite(leaseExp) && leaseExp > Date.now()) {
+        return true;
+      }
     }
   } catch (dbErr) {
     // If table doesn't exist yet, fallback gracefully
@@ -110,6 +137,118 @@ export async function hasAlreadySent(paymentId, templateType) {
   }
 
   return false;
+}
+
+/**
+ * Synchronously claims an in-process dispatch lock before the first await, and attempts
+ * an atomic persistent lease claim via public.claim_email_dispatch_lease when available.
+ *
+ * @param {string} paymentId
+ * @param {string} templateType
+ * @param {object} [meta]
+ * @returns {Promise<{ acquired: boolean, claimToken?: string, reason?: string }>}
+ */
+export async function acquireEmailDispatchClaim(
+  paymentId,
+  templateType,
+  { orderId = null, recipientEmail = "unknown" } = {}
+) {
+  if (!paymentId) {
+    return { acquired: true, claimToken: null };
+  }
+
+  const cacheKey = `${paymentId}_${templateType}`;
+  const now = Date.now();
+
+  if (inMemorySentCache.has(cacheKey)) {
+    return { acquired: false, reason: "ALREADY_SENT" };
+  }
+
+  const existingLock = inFlightEmailLocks.get(cacheKey);
+  if (existingLock) {
+    if (existingLock.expiresAt > now) {
+      return { acquired: false, reason: "IN_FLIGHT_LEASE_HELD" };
+    }
+    inFlightEmailLocks.delete(cacheKey);
+  }
+
+  const claimToken = crypto.randomUUID();
+  const expiresAt = now + EMAIL_DISPATCH_LEASE_TTL_MS;
+  // Synchronously acquire in-memory lock before any await to prevent concurrent intra-process race conditions
+  inFlightEmailLocks.set(cacheKey, {
+    claimToken,
+    expiresAt
+  });
+
+  const supabase = getSupabaseServerClient();
+  if (!supabase) {
+    return { acquired: true, claimToken };
+  }
+
+  try {
+    const { data: existingRow } = await supabase
+      .from("email_logs")
+      .select("id, status, lease_expires_at, updated_at")
+      .eq("payment_id", paymentId)
+      .eq("template_type", templateType)
+      .maybeSingle();
+
+    if (existingRow && existingRow.status === "sent") {
+      inMemorySentCache.set(cacheKey, { timestamp: Date.now(), id: existingRow.id });
+      inFlightEmailLocks.delete(cacheKey);
+      return { acquired: false, reason: "ALREADY_SENT" };
+    }
+
+    if (existingRow && existingRow.status === "pending") {
+      const leaseExp = existingRow.lease_expires_at
+        ? new Date(existingRow.lease_expires_at).getTime()
+        : existingRow.updated_at
+        ? new Date(existingRow.updated_at).getTime() + EMAIL_DISPATCH_LEASE_TTL_MS
+        : 0;
+      if (Number.isFinite(leaseExp) && leaseExp > Date.now()) {
+        inFlightEmailLocks.delete(cacheKey);
+        return { acquired: false, reason: "IN_FLIGHT_LEASE_HELD" };
+      }
+    }
+
+    const sideEffectCheck = assertSideEffectAllowed("database_mutation");
+    const shouldCallLeaseRpc =
+      Boolean(supabase.enableEmailLeaseRpc) ||
+      process.env.ENABLE_EMAIL_LEASE_RPC === "true";
+    if (sideEffectCheck.allowed && shouldCallLeaseRpc && typeof supabase.rpc === "function") {
+      const { data: rpcResult, error: rpcErr } = await supabase.rpc("claim_email_dispatch_lease", {
+        p_payment_id: paymentId,
+        p_template_type: templateType,
+        p_recipient_email: String(recipientEmail || "unknown").trim().toLowerCase(),
+        p_order_id: orderId || null,
+        p_claim_token: claimToken,
+        p_lease_seconds: EMAIL_DISPATCH_LEASE_TTL_SECONDS
+      });
+
+      if (!rpcErr && rpcResult && typeof rpcResult === "object" && rpcResult.claimed === false) {
+        if (rpcResult.status === "sent") {
+          inMemorySentCache.set(cacheKey, { timestamp: Date.now() });
+        }
+        inFlightEmailLocks.delete(cacheKey);
+        return {
+          acquired: false,
+          reason: rpcResult.reason || (rpcResult.status === "sent" ? "ALREADY_SENT" : "IN_FLIGHT_LEASE_HELD")
+        };
+      }
+    }
+  } catch (err) {
+    if (err?.code !== "PGRST205" && err?.code !== "PGRST202") {
+      console.warn("[Mailer Service] Notice checking/claiming email dispatch lease:", err?.message || err);
+    }
+  }
+
+  return { acquired: true, claimToken };
+}
+
+export function releaseEmailDispatchClaim(paymentId, templateType) {
+  if (!paymentId) return;
+  const cacheKey = `${paymentId}_${templateType}`;
+  inFlightEmailLocks.delete(cacheKey);
 }
 
 /**
@@ -141,6 +280,9 @@ async function recordEmailLog({
       timestamp: Date.now(),
       providerMessageId
     });
+  }
+  if (status !== "pending") {
+    inFlightEmailLocks.delete(cacheKey);
   }
 
   const sideEffectCheck = assertSideEffectAllowed("database_mutation");
@@ -339,11 +481,17 @@ export async function sendCourseAccessEmail({
     };
   }
 
-  // Idempotency Check
-  if (await hasAlreadySent(paymentId, templateType)) {
-    console.log(`[Mailer Service] Deduplicated: Course access email already sent for payment ${paymentId}.`);
-    return { success: true, skipped: true, reason: "ALREADY_SENT" };
+  // Atomic Idempotency & In-Flight Lease Claim
+  const claim = await acquireEmailDispatchClaim(paymentId, templateType, {
+    orderId,
+    recipientEmail: recipient
+  });
+  if (!claim.acquired) {
+    console.log(`[Mailer Service] Deduplicated: Course access email already sent or in flight for payment ${paymentId} (${claim.reason || "ALREADY_SENT"}).`);
+    return { success: true, skipped: true, reason: claim.reason || "ALREADY_SENT" };
   }
+
+  try {
 
   // Generate authoritative tax invoice PDF buffer
   let invoiceBuffer = null;
@@ -554,14 +702,17 @@ export async function sendCourseAccessEmail({
         errorCode: classified.errorCode
       }
     });
-    return {
-      success: false,
-      retryable: classified.retryable,
-      permanentFailure: !classified.retryable,
-      recoveryRecorded: Boolean(logRes?.recorded),
-      code: classified.errorCode,
-      error: err?.message
-    };
+      return {
+        success: false,
+        retryable: classified.retryable,
+        permanentFailure: !classified.retryable,
+        recoveryRecorded: Boolean(logRes?.recorded),
+        code: classified.errorCode,
+        error: err?.message
+      };
+    }
+  } finally {
+    releaseEmailDispatchClaim(paymentId, templateType);
   }
 }
 
@@ -591,7 +742,7 @@ export function buildConsultationConfirmationEmailHtml({
   bookingDate,
   bookingTime,
   durationMinutes = 30,
-  meetUrl = "https://meet.google.com",
+  meetUrl = "",
   primaryChallenge = "Business Growth Strategy",
   amount,
   currency = "INR",
@@ -602,6 +753,8 @@ export function buildConsultationConfirmationEmailHtml({
   const signedInvoiceUrl = effectiveToken
     ? buildSignedInvoiceUrl(paymentId, effectiveToken, "https://digitalmuid.in")
     : null;
+  const hasValidMeetUrl = isValidProvisionedMeetUrl(meetUrl);
+  const cleanMeetUrl = hasValidMeetUrl ? String(meetUrl).trim() : null;
 
   return `
 <!DOCTYPE html>
@@ -660,18 +813,31 @@ export function buildConsultationConfirmationEmailHtml({
                 </tr>
               </table>
 
-              <!-- Google Meet CTA -->
-              ${meetUrl ? `
+              <!-- Google Meet CTA or Pending Provisioning Notice -->
+              ${cleanMeetUrl ? `
               <table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 20px;">
                 <tr>
                   <td align="center">
-                    <a href="${meetUrl}" style="display: inline-block; padding: 14px 32px; background-color: #1877f2; color: #ffffff; text-decoration: none; font-size: 15px; font-weight: 700; border-radius: 10px; box-shadow: 0 4px 6px -1px rgba(24,119,242,0.3);">
+                    <a href="${cleanMeetUrl}" style="display: inline-block; padding: 14px 32px; background-color: #1877f2; color: #ffffff; text-decoration: none; font-size: 15px; font-weight: 700; border-radius: 10px; box-shadow: 0 4px 6px -1px rgba(24,119,242,0.3);">
                       Open Google Meet Room &rarr;
                     </a>
                   </td>
                 </tr>
               </table>
-              ` : ""}
+              ` : `
+              <table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 20px;">
+                <tr>
+                  <td style="background-color: #fffbeb; border: 1px solid #fde68a; border-radius: 10px; padding: 14px 18px; text-align: center;">
+                    <div style="font-size: 12px; font-weight: 800; color: #b45309; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 4px;">
+                      Meeting Link Pending Provisioning
+                    </div>
+                    <div style="font-size: 13px; color: #92400e; line-height: 1.5;">
+                      Your private Google Meet room link will be sent to your email prior to your scheduled session.
+                    </div>
+                  </td>
+                </tr>
+              </table>
+              `}
 
               ${signedInvoiceUrl ? `
               <table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 28px;">
@@ -721,7 +887,7 @@ export async function sendConsultationConfirmationEmail({
   bookingDate,
   bookingTime,
   durationMinutes = 30,
-  meetUrl = "https://meet.google.com",
+  meetUrl = "",
   primaryChallenge = "Business Growth Strategy",
   amount,
   currency = "INR",
@@ -764,49 +930,55 @@ export async function sendConsultationConfirmationEmail({
     };
   }
 
-  // Idempotency Check
-  if (await hasAlreadySent(paymentId, templateType)) {
-    console.log(`[Mailer Service] Deduplicated: Consultation confirmation already sent for payment ${paymentId}.`);
-    return { success: true, skipped: true, reason: "ALREADY_SENT" };
-  }
-
-  // Generate authoritative attachments: PDF Invoice & Calendar .ICS file
-  let invoiceBuffer = null;
-  let icsBuffer = null;
-
-  try {
-    invoiceBuffer = generateAuthoritativeInvoicePdf({
-      paymentId,
-      orderId,
-      customerName,
-      customerEmail: recipient,
-      customerState,
-      customerStateCode,
-      itemTitle: "Strategic Business Growth & Scaling Consultation",
-      itemType: "consultation",
-      amount,
-      currency,
-      baseAmount,
-      gstAmount
-    });
-  } catch (pdfErr) {
-    console.error("[Mailer Service] Failed to generate consultation invoice PDF:", pdfErr);
+  // Atomic Idempotency & In-Flight Lease Claim
+  const claim = await acquireEmailDispatchClaim(paymentId, templateType, {
+    orderId,
+    recipientEmail: recipient
+  });
+  if (!claim.acquired) {
+    console.log(`[Mailer Service] Deduplicated: Consultation confirmation already sent or in flight for payment ${paymentId} (${claim.reason || "ALREADY_SENT"}).`);
+    return { success: true, skipped: true, reason: claim.reason || "ALREADY_SENT" };
   }
 
   try {
-    icsBuffer = generateConsultationIcsBuffer({
-      bookingCode,
-      bookingDate,
-      bookingTime,
-      durationMinutes,
-      customerName,
-      customerEmail: recipient,
-      meetUrl,
-      primaryChallenge
-    });
-  } catch (icsErr) {
-    console.error("[Mailer Service] Failed to generate consultation .ics calendar buffer:", icsErr);
-  }
+    // Generate authoritative attachments: PDF Invoice & Calendar .ICS file
+    let invoiceBuffer = null;
+    let icsBuffer = null;
+
+    try {
+      invoiceBuffer = generateAuthoritativeInvoicePdf({
+        paymentId,
+        orderId,
+        customerName,
+        customerEmail: recipient,
+        customerState,
+        customerStateCode,
+        itemTitle: "Strategic Business Growth & Scaling Consultation",
+        itemType: "consultation",
+        amount,
+        currency,
+        baseAmount,
+        gstAmount
+      });
+    } catch (pdfErr) {
+      console.error("[Mailer Service] Failed to generate consultation invoice PDF:", pdfErr);
+    }
+
+    try {
+      icsBuffer = generateConsultationIcsBuffer({
+        bookingCode,
+        bookingDate,
+        bookingTime,
+        durationMinutes,
+        customerName,
+        customerEmail: recipient,
+        meetUrl,
+        primaryChallenge,
+        sequence: 0
+      });
+    } catch (icsErr) {
+      console.error("[Mailer Service] Failed to generate consultation .ics calendar buffer:", icsErr);
+    }
 
   const emailHtml = buildConsultationConfirmationEmailHtml({
     customerName,
@@ -928,14 +1100,256 @@ export async function sendConsultationConfirmationEmail({
         errorCode: classified.errorCode
       }
     });
+      return {
+        success: false,
+        retryable: classified.retryable,
+        permanentFailure: !classified.retryable,
+        recoveryRecorded: Boolean(logRes?.recorded),
+        code: classified.errorCode,
+        error: err?.message
+      };
+    }
+  } finally {
+    releaseEmailDispatchClaim(paymentId, templateType);
+  }
+}
+
+/**
+ * Builds the HTML email dispatched when an administrator provisions or updates
+ * a Google Meet link for an existing confirmed consultation booking.
+ */
+export function buildConsultationMeetingLinkEmailHtml({
+  customerName = "Valued Client",
+  bookingCode,
+  bookingDate,
+  bookingTime,
+  durationMinutes = 30,
+  meetUrl,
+  primaryChallenge = "Business Growth Strategy"
+}) {
+  const cleanMeetUrl = isValidProvisionedMeetUrl(meetUrl) ? String(meetUrl).trim() : "";
+
+  return `
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Your Google Meet Link is Ready</title>
+</head>
+<body style="margin: 0; padding: 0; background-color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #1e293b;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="background-color: #f8fafc; padding: 32px 16px;">
+    <tr>
+      <td align="center">
+        <table width="600" cellpadding="0" cellspacing="0" style="background-color: #ffffff; border-radius: 16px; border: 1px solid #e2e8f0; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.05);">
+          <tr>
+            <td style="background-color: #0b132b; padding: 32px; text-align: left; border-bottom: 3px solid #ff6b00;">
+              <span style="color: #ffffff; font-size: 24px; font-weight: 800; letter-spacing: -0.5px;">DIGITAL<span style="color: #ff6b00;">MUID</span></span>
+              <p style="margin: 4px 0 0 0; color: #94a3b8; font-size: 12px; text-transform: uppercase; letter-spacing: 1px;">Strategic Growth Advisory · Meeting Room Ready</p>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding: 36px 32px;">
+              <div style="display: inline-block; padding: 4px 12px; background-color: #eff6ff; border: 1px solid #bfdbfe; border-radius: 9999px; color: #1d4ed8; font-size: 12px; font-weight: 700; text-transform: uppercase; margin-bottom: 16px;">
+                Google Meet Room Provisioned
+              </div>
+              <h1 style="margin: 0 0 16px 0; font-size: 24px; font-weight: 800; color: #0f172a; line-height: 1.3;">
+                Your Google Meet Link is Ready, ${customerName}!
+              </h1>
+              <p style="margin: 0 0 24px 0; font-size: 15px; line-height: 1.6; color: #475569;">
+                Your private Google Meet video room has been provisioned for your upcoming 1-on-1 strategy session. Use the button below to join at your scheduled time. An updated calendar invite (.ics) with your live meeting link is also attached.
+              </p>
+
+              <table width="100%" cellpadding="0" cellspacing="0" style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; margin-bottom: 24px; padding: 20px;">
+                <tr>
+                  <td style="padding: 8px 12px; font-size: 13px; color: #64748b;">Booking Reference:</td>
+                  <td style="padding: 8px 12px; font-size: 14px; font-weight: 800; color: #ff6b00; text-align: right; font-family: monospace;">${bookingCode}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 8px 12px; font-size: 13px; color: #64748b;">Date:</td>
+                  <td style="padding: 8px 12px; font-size: 14px; font-weight: 700; color: #0f172a; text-align: right;">${bookingDate}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 8px 12px; font-size: 13px; color: #64748b;">Time:</td>
+                  <td style="padding: 8px 12px; font-size: 14px; font-weight: 700; color: #0f172a; text-align: right;">${bookingTime} IST (${durationMinutes} Minutes)</td>
+                </tr>
+                <tr>
+                  <td style="padding: 8px 12px; font-size: 13px; color: #64748b;">Google Meet URL:</td>
+                  <td style="padding: 8px 12px; font-size: 13px; font-weight: 700; color: #1877f2; text-align: right; font-family: monospace;">${cleanMeetUrl}</td>
+                </tr>
+              </table>
+
+              <table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 24px;">
+                <tr>
+                  <td align="center">
+                    <a href="${cleanMeetUrl}" style="display: inline-block; padding: 14px 32px; background-color: #1877f2; color: #ffffff; text-decoration: none; font-size: 15px; font-weight: 700; border-radius: 10px;">
+                      Join Google Meet Session &rarr;
+                    </a>
+                  </td>
+                </tr>
+              </table>
+
+              <p style="margin: 0; font-size: 13px; color: #64748b; line-height: 1.5;">
+                <strong>Primary Focus:</strong> <em>"${primaryChallenge}"</em>
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>
+`;
+}
+
+/**
+ * Dispatches an idempotent Google Meet link notification email to the customer
+ * after an administrator provisions a valid Google Meet link on a confirmed booking.
+ */
+export async function sendConsultationMeetingLinkEmail({
+  to,
+  customerName = "Valued Client",
+  bookingId,
+  bookingCode,
+  bookingDate,
+  bookingTime,
+  durationMinutes = 30,
+  meetUrl,
+  primaryChallenge = "Business Growth Strategy",
+  orderId = null,
+  paymentId = null
+}) {
+  const recipient = String(to || "").trim();
+  if (!recipient || !recipient.includes("@")) {
     return {
       success: false,
-      retryable: classified.retryable,
-      permanentFailure: !classified.retryable,
-      recoveryRecorded: Boolean(logRes?.recorded),
-      code: classified.errorCode,
-      error: err?.message
+      code: "INVALID_RECIPIENT_EMAIL",
+      error: "Invalid recipient email address."
     };
+  }
+
+  if (!isValidProvisionedMeetUrl(meetUrl)) {
+    return {
+      success: false,
+      code: "INVALID_MEET_URL",
+      error: "A valid HTTPS Google Meet room link is required."
+    };
+  }
+
+  const cleanMeetUrl = String(meetUrl).trim();
+  const urlHash = crypto.createHash("sha256").update(cleanMeetUrl).digest("hex").slice(0, 12);
+  const templateType = `consultation_meet_link_${urlHash}`;
+  const dedupKey = paymentId || bookingId || bookingCode;
+
+  if (dedupKey) {
+    const claim = await acquireEmailDispatchClaim(dedupKey, templateType, {
+      orderId,
+      recipientEmail: recipient
+    });
+    if (!claim.acquired) {
+      return { success: true, skipped: true, reason: claim.reason || "ALREADY_SENT" };
+    }
+  }
+
+  try {
+    let icsBuffer = null;
+    try {
+      icsBuffer = generateConsultationIcsBuffer({
+        bookingCode,
+        bookingDate,
+        bookingTime,
+        durationMinutes,
+        customerName,
+        customerEmail: recipient,
+        meetUrl: cleanMeetUrl,
+        primaryChallenge,
+        sequence: 1
+      });
+    } catch (icsErr) {
+      console.warn("[Mailer Service] Failed to generate updated .ics for meeting link email:", icsErr?.message);
+    }
+
+    const emailHtml = buildConsultationMeetingLinkEmailHtml({
+      customerName,
+      bookingCode,
+      bookingDate,
+      bookingTime,
+      durationMinutes,
+      meetUrl: cleanMeetUrl,
+      primaryChallenge
+    });
+
+    const attachments = [];
+    if (icsBuffer) {
+      attachments.push({
+        filename: `DigitalMUID-Consultation-${bookingCode || "Invite"}.ics`,
+        content: icsBuffer
+      });
+    }
+
+    const resend = getResendClient();
+    if (!resend) {
+      await recordEmailLog({
+        paymentId: dedupKey,
+        orderId,
+        recipientEmail: recipient,
+        templateType,
+        status: "skipped",
+        errorMessage: "RESEND_API_KEY is not configured on the server.",
+        metadata: { bookingId, bookingCode, meetUrl: cleanMeetUrl }
+      });
+      return { success: true, skipped: true, reason: "PROVIDER_NOT_CONFIGURED" };
+    }
+
+    try {
+      const { data, error } = await resend.emails.send({
+        from: getSenderEmail(),
+        to: [recipient],
+        subject: `Google Meet Link Ready: Consultation on ${bookingDate} at ${bookingTime} IST [Ref: ${bookingCode}]`,
+        html: emailHtml,
+        attachments
+      });
+
+      if (error) {
+        await recordEmailLog({
+          paymentId: dedupKey,
+          orderId,
+          recipientEmail: recipient,
+          templateType,
+          status: "failed",
+          errorMessage: error.message || JSON.stringify(error),
+          metadata: { bookingId, bookingCode, meetUrl: cleanMeetUrl }
+        });
+        return { success: false, error: error.message || "Failed to send meeting link email." };
+      }
+
+      await recordEmailLog({
+        paymentId: dedupKey,
+        orderId,
+        recipientEmail: recipient,
+        templateType,
+        status: "sent",
+        providerMessageId: data?.id,
+        metadata: { bookingId, bookingCode, meetUrl: cleanMeetUrl }
+      });
+      return { success: true, messageId: data?.id };
+    } catch (err) {
+      await recordEmailLog({
+        paymentId: dedupKey,
+        orderId,
+        recipientEmail: recipient,
+        templateType,
+        status: "failed",
+        errorMessage: err?.message || "Unexpected exception sending meeting link email.",
+        metadata: { bookingId, bookingCode, meetUrl: cleanMeetUrl }
+      });
+      return { success: false, error: err?.message || "Unexpected exception sending meeting link email." };
+    }
+  } finally {
+    if (dedupKey) {
+      releaseEmailDispatchClaim(dedupKey, templateType);
+    }
   }
 }
 
@@ -1147,11 +1561,17 @@ export async function sendResourceDeliveryEmail({
     };
   }
 
-  // Idempotency Check
-  if (await hasAlreadySent(paymentId, templateType)) {
-    console.log(`[Mailer Service] Deduplicated: Resource delivery email already sent for payment ${paymentId}.`);
-    return { success: true, skipped: true, reason: "ALREADY_SENT" };
+  // Atomic Idempotency & In-Flight Lease Claim
+  const claim = await acquireEmailDispatchClaim(paymentId, templateType, {
+    orderId,
+    recipientEmail: recipient
+  });
+  if (!claim.acquired) {
+    console.log(`[Mailer Service] Deduplicated: Resource delivery email already sent or in flight for payment ${paymentId} (${claim.reason || "ALREADY_SENT"}).`);
+    return { success: true, skipped: true, reason: claim.reason || "ALREADY_SENT" };
   }
+
+  try {
 
   // Generate authoritative tax invoice PDF buffer
   let invoiceBuffer = null;
@@ -1383,14 +1803,17 @@ export async function sendResourceDeliveryEmail({
         errorCode: classified.errorCode
       }
     });
-    return {
-      success: false,
-      retryable: classified.retryable,
-      permanentFailure: !classified.retryable,
-      recoveryRecorded: Boolean(logRes?.recorded),
-      code: classified.errorCode,
-      error: err?.message
-    };
+      return {
+        success: false,
+        retryable: classified.retryable,
+        permanentFailure: !classified.retryable,
+        recoveryRecorded: Boolean(logRes?.recorded),
+        code: classified.errorCode,
+        error: err?.message
+      };
+    }
+  } finally {
+    releaseEmailDispatchClaim(paymentId, templateType);
   }
 }
 
@@ -1681,11 +2104,16 @@ export async function sendWelcomeRegistrationEmail({
 
   const trackingKey = `welcome_${recipient.toLowerCase()}`;
 
-  // Idempotency check: prevent duplicate welcome emails
-  if (await hasAlreadySent(trackingKey, templateType)) {
-    console.log(`[Mailer Service] Deduplicated: Welcome email already sent to ${recipient}.`);
-    return { success: true, skipped: true, reason: "ALREADY_SENT" };
+  // Atomic Idempotency & In-Flight Lease Claim: prevent duplicate welcome emails
+  const claim = await acquireEmailDispatchClaim(trackingKey, templateType, {
+    recipientEmail: recipient
+  });
+  if (!claim.acquired) {
+    console.log(`[Mailer Service] Deduplicated: Welcome email already sent or in flight to ${recipient}.`);
+    return { success: true, skipped: true, reason: claim.reason || "ALREADY_SENT" };
   }
+
+  try {
 
   const resend = getResendClient();
   if (!resend) {
@@ -1798,7 +2226,10 @@ export async function sendWelcomeRegistrationEmail({
       errorMessage: err?.message || "Unexpected exception during send.",
       metadata: { customerName }
     });
-    return { success: false, error: err?.message };
+      return { success: false, error: err?.message };
+    }
+  } finally {
+    releaseEmailDispatchClaim(trackingKey, templateType);
   }
 }
 

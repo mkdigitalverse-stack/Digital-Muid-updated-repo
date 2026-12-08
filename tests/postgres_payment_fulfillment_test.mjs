@@ -35,14 +35,59 @@
 
 import pg from "pg";
 import assert from "node:assert/strict";
-import { validateSafetyGuards } from "./run_postgres_migrations.mjs";
+import {
+  validateSafetyGuards,
+  validateDatabaseIdentity,
+  validateServerVersion17,
+  validateDockerBridgeEnv,
+  validatePostgresServerIp
+} from "./run_postgres_migrations.mjs";
 
 const { Client } = pg;
 
+function createBarrier(parties, timeoutMs = 15000) {
+  let count = 0;
+  let settled = false;
+  let resolveBarrier;
+  let rejectBarrier;
+  const promise = new Promise((resolve, reject) => {
+    resolveBarrier = resolve;
+    rejectBarrier = reject;
+  });
+  const timer = setTimeout(() => {
+    if (!settled) {
+      settled = true;
+      rejectBarrier(new Error(`Synchronization barrier timed out after ${timeoutMs}ms (${count}/${parties} workers arrived)`));
+    }
+  }, timeoutMs);
+  if (typeof timer.unref === "function") timer.unref();
+
+  return {
+    wait: async () => {
+      count += 1;
+      if (count === parties && !settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolveBarrier();
+      }
+      await promise;
+    },
+    abort: (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        rejectBarrier(err instanceof Error ? err : new Error(String(err || "Barrier aborted")));
+      }
+    }
+  };
+}
+
 async function runRealPaymentTests() {
   let safety;
+  let dockerBridgeConfig;
   try {
     safety = validateSafetyGuards(process.env);
+    dockerBridgeConfig = validateDockerBridgeEnv(process.env);
   } catch (err) {
     console.error("❌ SAFETY GUARD FAILURE:", err.message);
     process.exitCode = 1;
@@ -66,7 +111,18 @@ async function runRealPaymentTests() {
     await client2.connect();
 
     const dbCheckResult = await setupClient.query("SELECT current_database() AS db_name;");
-    assert.equal(dbCheckResult.rows[0].db_name, safety.expectedDbName, "Database identity mismatch");
+    validateDatabaseIdentity(dbCheckResult.rows[0]?.db_name, safety.expectedDbName);
+
+    const verRes = await setupClient.query(`
+      SELECT
+        pg_catalog.version() AS full_version,
+        pg_catalog.current_setting('server_version') AS server_version,
+        (pg_catalog.current_setting('server_version_num')::integer / 10000) AS major_version;
+    `);
+    validateServerVersion17(verRes.rows?.[0]);
+
+    const srvAddrRes = await setupClient.query("SELECT COALESCE(host(pg_catalog.inet_server_addr()), 'unix-socket') AS srv_addr;");
+    validatePostgresServerIp(srvAddrRes.rows?.[0]?.srv_addr, dockerBridgeConfig);
 
     console.log("=== STARTING PAYMENT FULFILLMENT, CONCURRENCY, CREDIT NOTE & REFUND TESTS ===");
 
@@ -222,12 +278,8 @@ async function runRealPaymentTests() {
     assert.equal(c1Vis.rows.length, 1, "Client 1 must see committed concurrency course seed");
     assert.equal(c2Vis.rows.length, 1, "Client 2 must see committed concurrency course seed");
 
-    // Genuine synchronization barrier coordinating two independent PostgreSQL clients
-    let readyCount = 0;
-    let releaseBarrier;
-    const barrierPromise = new Promise(resolve => {
-      releaseBarrier = resolve;
-    });
+    // Genuine synchronization barrier with timeout & failure abort coordinating two independent PostgreSQL clients
+    const barrier = createBarrier(2, 15000);
 
     const runConcurrentWorker = async (pgClient) => {
       await pgClient.query("BEGIN;");
@@ -236,11 +288,7 @@ async function runRealPaymentTests() {
         const cuRes = await pgClient.query("SELECT current_user AS cu;");
         assert.equal(cuRes.rows[0].cu, "service_role");
 
-        readyCount += 1;
-        if (readyCount === 2) {
-          releaseBarrier();
-        }
-        await barrierPromise;
+        await barrier.wait();
 
         const rpcRes = await pgClient.query(`
           SELECT public.fulfill_course_enrollment($1::uuid, $2::uuid, 500.00, 'INR', $3, $4) AS payload;
@@ -249,6 +297,7 @@ async function runRealPaymentTests() {
         await pgClient.query("COMMIT;");
         return rpcRes.rows[0].payload;
       } catch (err) {
+        barrier.abort(err);
         await pgClient.query("ROLLBACK;").catch(() => {});
         throw err;
       }
@@ -367,6 +416,7 @@ async function runRealPaymentTests() {
       `, [testResourceId]);
 
       await setupClient.query("SET LOCAL ROLE service_role;");
+      assert.equal((await setupClient.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       const resourceRes = await setupClient.query(`
         SELECT public.fulfill_resource_purchase($1::uuid, $2::uuid, 236.00, 'INR', $3, $4, 'Aarav Sharma', 'student1.synthetic@example.test', '9999999999', 'Test Resource V43') AS payload;
       `, [testUserId, testResourceId, resourceOrderId, resourcePayId]);
@@ -574,6 +624,8 @@ async function runRealPaymentTests() {
         await setupClient.query("DELETE FROM public.course_enrollments WHERE user_id = $1 OR course_id = $2;", [CONCURRENCY_USER_ID, CONCURRENCY_COURSE_ID]);
         await setupClient.query("DELETE FROM public.payments WHERE razorpay_payment_id = $1 OR razorpay_order_id = $2;", [CONCURRENCY_PAY_ID, CONCURRENCY_ORDER_ID]);
         await setupClient.query("DELETE FROM public.courses WHERE id = $1;", [CONCURRENCY_COURSE_ID]);
+        await setupClient.query("DELETE FROM public.profiles WHERE id = $1;", [CONCURRENCY_USER_ID]);
+        await setupClient.query("DELETE FROM auth.users WHERE id = $1;", [CONCURRENCY_USER_ID]);
         await setupClient.query("COMMIT;");
       } catch {}
     }
