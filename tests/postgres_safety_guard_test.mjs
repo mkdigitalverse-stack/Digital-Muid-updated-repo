@@ -451,7 +451,7 @@ testCatalogSqlSyntaxAndRowShape();
 // 20. Chronological migration stage partitioning & Phase B non-transactional statement splitting
 function testMigrationOrchestrationPartitioningAndPhaseBSplit() {
   const migrations = discoverAndValidateMigrations();
-  assert.equal(migrations.length, 27, "Expected all 27 repository migrations to be discovered");
+  assert.equal(migrations.length, 29, "Expected all 27 repository migrations to be discovered");
   assert.equal(migrations[0], "20260826000001_prevent_duplicate_active_bookings.sql", "Earliest migration must be 20260826000001");
 
   const stages = partitionChronologicalMigrationStages(migrations);

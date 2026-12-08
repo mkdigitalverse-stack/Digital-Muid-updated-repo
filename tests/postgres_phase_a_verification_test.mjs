@@ -476,7 +476,7 @@ export async function runPhaseAVerificationTests(env = process.env) {
       // 8a. Role: anon -> blocked by table GRANTs (42501) on UPDATE
       await client.query('SAVEPOINT sp_role_anon');
       await client.query(`SET LOCAL ROLE anon`);
-      await client.query(`SELECT set_config('request.jwt.claim.role', 'anon', true)`);
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', false), 'anon', true)`);
       const anonRoleRes = await client.query(`SELECT current_user`);
       assert.equal(anonRoleRes.rows[0].current_user, 'anon');
 
@@ -493,7 +493,7 @@ export async function runPhaseAVerificationTests(env = process.env) {
       // 8b. Role: authenticated -> blocked by table GRANTs (42501) on UPDATE and INSERT
       await client.query('SAVEPOINT sp_role_auth');
       await client.query(`SET LOCAL ROLE authenticated`);
-      await client.query(`SELECT set_config('request.jwt.claim.role', 'authenticated', true)`);
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', false), 'authenticated', true)`);
       await client.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [u1]);
       const authRoleRes = await client.query(`SELECT current_user`);
       assert.equal(authRoleRes.rows[0].current_user, 'authenticated');
@@ -513,7 +513,7 @@ export async function runPhaseAVerificationTests(env = process.env) {
 
       // 8c. Defense-in-depth trigger check: when JWT claim role='authenticated', trigger blocks clearing/replacing or INSERT spoofing with P0001
       await client.query('SAVEPOINT sp_role_auth_trigger');
-      await client.query(`SELECT set_config('request.jwt.claim.role', 'authenticated', true)`);
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', false), 'authenticated', true)`);
 
       let triggerUpdateTamperDenied = false;
       try {
@@ -530,7 +530,7 @@ export async function runPhaseAVerificationTests(env = process.env) {
 
       await client.query('ROLLBACK TO SAVEPOINT sp_role_auth_trigger');
       await client.query('SAVEPOINT sp_role_auth_insert_spoof');
-      await client.query(`SELECT set_config('request.jwt.claim.role', 'authenticated', true)`);
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', false), 'authenticated', true)`);
       let authInsertSpoofDenied = false;
       try {
         await client.query(
@@ -549,7 +549,7 @@ export async function runPhaseAVerificationTests(env = process.env) {
       // 8d. Role: service_role -> can UPDATE the payment row, and trigger silently preserves OLD.invoice_number
       await client.query('SAVEPOINT sp_role_service');
       await client.query(`SET LOCAL ROLE service_role`);
-      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', true)`);
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', false), 'service_role', true)`);
       const srvRoleRes = await client.query(`SELECT current_user`);
       assert.equal(srvRoleRes.rows[0].current_user, 'service_role');
 

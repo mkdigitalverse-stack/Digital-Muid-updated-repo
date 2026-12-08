@@ -454,11 +454,11 @@ BEGIN
             AND (
               (v_clean_order_id IS NOT NULL AND ce.order_id IS NOT NULL AND pg_catalog.btrim(ce.order_id, E' \t\n\r\f\v') = v_clean_order_id)
               OR
-              (v_canonical_pay_id IS NOT NULL AND ce.payment_id IS NOT NULL AND pg_catalog.btrim(ce.payment_id, E' \t\n\r\f\v') IN (v_canonical_pay_id, v_payment_uuid_text))
+              (v_canonical_pay_id IS NOT NULL AND ce.order_id IS NOT NULL AND pg_catalog.btrim(ce.order_id, E' \t\n\r\f\v') IN (v_canonical_pay_id, v_payment_uuid_text))
               OR
               (
                 (v_clean_order_id IS NULL AND ce.order_id IS NULL)
-                AND (v_canonical_pay_id IS NULL OR ce.payment_id IS NULL)
+                AND (v_canonical_pay_id IS NULL OR ce.order_id IS NULL)
                 AND v_clean_item_type = 'course'
                 AND v_clean_item_uuid IS NOT NULL
                 AND (ce.course_id = v_clean_item_uuid OR ce.id = v_clean_item_uuid)
