@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useApp } from '../context/AppContext';
+import { isEnrollmentActive } from '../services/enrollmentService';
 import { GraduationCap, Sparkles, Clock, Users, CheckCircle2, ArrowRight, BookOpen, ShieldCheck, Heart } from 'lucide-react';
 import { evaluateCoursePricing, formatCoursePriceDisplay } from '../utils/coursePricing';
 
@@ -90,7 +91,9 @@ export const LearnPage: React.FC<LearnPageProps> = ({ navigate }) => {
                   </div>
 
                   <div className="absolute top-3 right-3 z-10">
-                    {studentEnrollments.some((e) => e.courseId === course.id) ? (
+                    {studentEnrollments.some(
+                      (e) => (e.courseId === course.id || e.course?.slug === course.slug) && isEnrollmentActive(e)
+                    ) ? (
                       <span className="px-2.5 py-1 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold uppercase tracking-wider shadow-sm">
                         Enrolled
                       </span>

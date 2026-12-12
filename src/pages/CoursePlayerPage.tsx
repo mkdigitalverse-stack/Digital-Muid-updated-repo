@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { useApp } from '../context/AppContext';
 import { courseService, normalizeCourseCurriculum } from '../services/courseService';
 import { progressService, extractAllLessons, FlattenedLesson } from '../services/progressService';
-import { enrollmentService } from '../services/enrollmentService';
+import { enrollmentService, isEnrollmentActive } from '../services/enrollmentService';
 import { resourceService } from '../services/resourceService';
 import { Course, CourseModule, CourseLesson, PlaybackAuthorization, Resource, Framework } from '../types';
 import {
@@ -190,7 +190,7 @@ export const CoursePlayerPage: React.FC<CoursePlayerPageProps> = ({ slug, naviga
 
       // Check context enrollments first
       const hasContextEnrollment = studentEnrollments.some(
-        (e) => (e.courseId === course.id || e.course?.slug === course.slug) && e.status === 'active'
+        (e) => (e.courseId === course.id || e.course?.slug === course.slug) && isEnrollmentActive(e)
       );
 
       if (hasContextEnrollment) {
@@ -256,7 +256,7 @@ export const CoursePlayerPage: React.FC<CoursePlayerPageProps> = ({ slug, naviga
 
     // Check last accessed lesson from enrollment
     const enrollment = studentEnrollments.find(
-      (e) => e.courseId === course.id || e.course?.slug === course.slug
+      (e) => (e.courseId === course.id || e.course?.slug === course.slug) && isEnrollmentActive(e)
     );
     if (enrollment?.lastLessonId && allLessons.some((l) => l.id === enrollment.lastLessonId)) {
       setActiveLessonId(enrollment.lastLessonId);

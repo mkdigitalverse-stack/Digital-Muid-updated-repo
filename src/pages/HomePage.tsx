@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import heroPortrait from '../assets/images/regenerated_image_1788770375948.jpg';
 import { useApp } from '../context/AppContext';
+import { isEnrollmentActive } from '../services/enrollmentService';
 import { INITIAL_FRAMEWORKS, INITIAL_RESOURCES } from '../data/initialData';
 import {
   ArrowRight,
@@ -834,7 +835,9 @@ export const HomePage: React.FC<HomePageProps> = ({ navigate, onOpenResourceModa
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
           {courses.map((course) => {
-            const isEnrolled = studentEnrollments.some((e) => e.courseId === course.id);
+            const isEnrolled = studentEnrollments.some(
+              (e) => (e.courseId === course.id || e.course?.slug === course.slug) && isEnrollmentActive(e)
+            );
             const isWishlisted = isCourseWishlisted(course.id);
 
             return (

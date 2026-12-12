@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useApp } from '../context/AppContext';
+import { isEnrollmentActive } from '../services/enrollmentService';
 import {
   GraduationCap,
   BookOpen,
@@ -80,12 +81,16 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
   const [feedLimit, setFeedLimit] = useState<number>(8);
   const [deliveringResourceId, setDeliveringResourceId] = useState<string | null>(null);
 
+  const activeEnrollments = useMemo(() => {
+    return studentEnrollments.filter(isEnrollmentActive);
+  }, [studentEnrollments]);
+
   // Derive relevant toolkits and frameworks linked to the student's enrolled courses
   const enrolledMaterials = useMemo(() => {
     const resourceIdSet = new Set<string>();
     const frameworkIdSet = new Set<string>();
 
-    studentEnrollments.forEach((e) => {
+    activeEnrollments.forEach((e) => {
       const c = e.course;
       if (c) {
         (c.relatedResources || (c as any).related_resources || []).forEach((id: string) => resourceIdSet.add(id));
@@ -115,7 +120,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
       hasDirectLinks: matchedResources.length > 0 || matchedFrameworks.length > 0,
       totalCount: displayResources.length + displayFrameworks.length
     };
-  }, [studentEnrollments, resources, frameworks]);
+  }, [activeEnrollments, resources, frameworks]);
 
   const handleDeliverToolkit = async (res: Resource) => {
     setDeliveringResourceId(res.id);
@@ -146,7 +151,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
     // Step 2: Remove courses already enrolled by the current student
     const enrolledIds = new Set<string>();
     const enrolledSlugs = new Set<string>();
-    studentEnrollments.forEach((e) => {
+    activeEnrollments.forEach((e) => {
       enrolledIds.add(e.courseId);
       if (e.course?.id) enrolledIds.add(e.course.id);
       if (e.course?.slug) enrolledSlugs.add(e.course.slug);
@@ -160,7 +165,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
 
     // Step 3: New Student Fallback
     // If the student has no enrolled courses: published courses -> enrolledCount DESC -> top 3
-    if (studentEnrollments.length === 0) {
+    if (activeEnrollments.length === 0) {
       return [...unenrolled]
         .sort((a, b) => {
           const countA = a.enrolledCount ?? (a as any).enrolled_count ?? 0;
@@ -180,7 +185,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
       const candidateCategory = ((candidate as any).category || (candidate as any).category_name || '').toLowerCase().trim();
       const candidateTags = (candidate.tags || []).map((t) => t.toLowerCase().trim());
 
-      studentEnrollments.forEach((enrollment) => {
+      activeEnrollments.forEach((enrollment) => {
         const enrolledCourse = enrollment.course;
         if (!enrolledCourse) return;
 
@@ -215,7 +220,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
 
     // Step 6: Return at most 3 courses
     return scoredCandidates.slice(0, 3).map((item) => item.course);
-  }, [courses, studentEnrollments]);
+  }, [courses, activeEnrollments]);
 
   // Redirect unauthenticated visitors to login
   useEffect(() => {
@@ -254,13 +259,13 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
 
   // Computed summary statistics across active enrollments
   const summary = useMemo(() => {
-    const totalEnrolled = studentEnrollments.length;
+    const totalEnrolled = activeEnrollments.length;
     let completedCourses = 0;
     let inProgressCourses = 0;
     let notStartedCourses = 0;
     let totalProgressSum = 0;
 
-    studentEnrollments.forEach((item) => {
+    activeEnrollments.forEach((item) => {
       const pct = Math.min(100, Math.max(0, item.progressPercent || 0));
       totalProgressSum += pct;
       if (pct >= 100) {
@@ -281,19 +286,19 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
       notStartedCourses,
       overallProgress
     };
-  }, [studentEnrollments]);
+  }, [activeEnrollments]);
 
   // Determine Continue Learning list (courses not yet 100% completed)
   // Sorted by most recent activity/access timestamp descending
   const continueLearningList = useMemo(() => {
-    const active = studentEnrollments.filter((item) => (item.progressPercent || 0) < 100);
+    const active = activeEnrollments.filter((item) => (item.progressPercent || 0) < 100);
 
     return [...active].sort((a, b) => {
       const timeA = a.lastAccessedAt ? new Date(a.lastAccessedAt).getTime() : 0;
       const timeB = b.lastAccessedAt ? new Date(b.lastAccessedAt).getTime() : 0;
       return timeB - timeA;
     });
-  }, [studentEnrollments]);
+  }, [activeEnrollments]);
 
   // Most prominent course to resume
   const featuredResumeCourse = continueLearningList[0] || null;
@@ -1596,20 +1601,20 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
             </h2>
           </div>
 
-          {studentEnrollments.length > 0 && (
+          {activeEnrollments.length > 0 && (
             <button
               type="button"
               onClick={() => navigate('/my-courses')}
               className="text-xs font-bold text-[#FF6B00] hover:text-[#e66000] uppercase tracking-wider flex items-center gap-1 cursor-pointer"
             >
-              <span>View All ({studentEnrollments.length})</span>
+              <span>View All ({activeEnrollments.length})</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           )}
         </div>
 
         {/* 5. Empty State: No Courses Enrolled */}
-        {studentEnrollments.length === 0 ? (
+        {activeEnrollments.length === 0 ? (
           <div className="p-8 sm:p-12 rounded-3xl bg-white border border-slate-200 text-center space-y-5 shadow-sm max-w-2xl mx-auto">
             <div className="w-16 h-16 rounded-2xl bg-orange-50 border border-orange-100 text-[#FF6B00] flex items-center justify-center mx-auto">
               <GraduationCap className="w-8 h-8" />
@@ -1637,7 +1642,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
         ) : (
           /* Enrolled Grid (showing up to 3 on the dashboard preview) */
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-            {studentEnrollments.slice(0, 3).map((item) => {
+            {activeEnrollments.slice(0, 3).map((item) => {
               const course = item.course;
               const thumbnail = course?.thumbnail || course?.thumbnailUrl || course?.coverImage;
               const pct = Math.min(100, Math.max(0, item.progressPercent || 0));

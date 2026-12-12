@@ -1468,6 +1468,19 @@ export function createStagingApiRouter() {
     return res.status(200).json({ data: { user: verified.user }, error: null });
   });
 
+  // POST /api/staging/auth/reset-password — Fail closed until Supabase Auth recovery is configured
+  router.post("/auth/reset-password", (_req, res) => {
+    return res.status(501).json({
+      data: null,
+      error: {
+        status: 501,
+        code: "STAGING_RECOVERY_UNSUPPORTED",
+        message:
+          "Password reset email delivery is unavailable in the local PostgreSQL staging adapter. Configure Supabase Auth to issue and verify recovery links."
+      }
+    });
+  });
+
   // POST /api/staging/auth/update-user
   router.post("/auth/update-user", async (req, res) => {
     const authHeader = req.headers.authorization || "";
@@ -1483,6 +1496,14 @@ export function createStagingApiRouter() {
 
     const newPassword = req.body?.password;
     const newData = req.body?.data;
+
+    if (newPassword !== undefined && (typeof newPassword !== "string" || newPassword.length < 6)) {
+      return res.status(400).json({
+        data: { user: null },
+        error: { message: "Password must be at least 6 characters long." }
+      });
+    }
+
     try {
       await runInServiceRoleTransaction(pool, async (client) => {
         if (typeof newPassword === "string" && newPassword.length >= 6) {

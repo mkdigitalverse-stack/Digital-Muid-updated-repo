@@ -42,7 +42,7 @@ const MainApp: React.FC = () => {
     return window.location.pathname || '/';
   });
 
-  const { isSearchOpen, setIsSearchOpen } = useApp();
+  const { isSearchOpen, setIsSearchOpen, isPasswordRecovery } = useApp();
   const [selectedResourceIdForModal, setSelectedResourceIdForModal] = useState<string | null>(null);
   const [lastConfirmedBooking, setLastConfirmedBooking] = useState<Booking | null>(null);
 
@@ -60,6 +60,14 @@ const MainApp: React.FC = () => {
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
+
+  useEffect(() => {
+    const normalized = currentPath.split('?')[0].split('#')[0].replace(/\/+$/, '') || '/';
+    const isAdminRoute = normalized === '/admin' || normalized.startsWith('/admin/');
+    if (isPasswordRecovery && normalized !== '/reset-password' && !isAdminRoute) {
+      navigate('/reset-password');
+    }
+  }, [isPasswordRecovery, currentPath]);
 
   // Simple Router Matching
   const renderCurrentPage = () => {
@@ -192,6 +200,12 @@ const MainApp: React.FC = () => {
     }
     if (path === '/register' || path === '/signup') {
       return <AuthPage initialMode="register" navigate={navigate} />;
+    }
+    if (path === '/forgot-password') {
+      return <AuthPage initialMode="forgot" navigate={navigate} />;
+    }
+    if (path === '/reset-password') {
+      return <AuthPage initialMode="reset" navigate={navigate} />;
     }
     if (path === '/account' || path === '/profile' || path === '/billing' || path === '/invoices') {
       return <AccountPage navigate={navigate} initialTab={path === '/billing' || path === '/invoices' ? 'billing' : undefined} />;

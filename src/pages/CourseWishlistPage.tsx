@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
+import { isEnrollmentActive } from '../services/enrollmentService';
 import {
   Heart,
   BookOpen,
@@ -40,7 +41,7 @@ export const CourseWishlistPage: React.FC<CourseWishlistPageProps> = ({ navigate
 
   // Set of enrolled course IDs to detect if student already enrolled in any wishlisted course
   const enrolledCourseIds = useMemo(() => {
-    return new Set(studentEnrollments.map((e) => e.courseId));
+    return new Set(studentEnrollments.filter(isEnrollmentActive).map((e) => e.courseId));
   }, [studentEnrollments]);
 
   // Resolve full Course objects for wishlisted IDs

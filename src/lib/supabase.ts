@@ -6,6 +6,119 @@ const UNCONFIGURED_PLACEHOLDER_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.e30.u
 
 const STAGING_AUTH_STORAGE_KEY = 'digital_muid_supabase_auth_token';
 
+export type RecoveryUrlErrorKind = 'expired' | 'reused' | 'invalid';
+
+export interface InitialRecoveryUrlState {
+  hasRecoveryToken: boolean;
+  hasRecoveryCode: boolean;
+  hasTokenHash: boolean;
+  hasError: boolean;
+  errorKind: RecoveryUrlErrorKind | null;
+  errorMessage: string | null;
+}
+
+function classifyUrlRecoveryError(errorCode: string, errorDescription: string): {
+  errorKind: RecoveryUrlErrorKind;
+  errorMessage: string;
+} {
+  const combined = `${errorCode} ${errorDescription}`.toLowerCase();
+  if (
+    combined.includes('already been used') ||
+    combined.includes('already used') ||
+    combined.includes('reused') ||
+    combined.includes('consumed')
+  ) {
+    return {
+      errorKind: 'reused',
+      errorMessage: 'This password reset link has already been used. Please request a new reset link.'
+    };
+  }
+  if (
+    errorCode.toLowerCase() === 'otp_expired' ||
+    combined.includes('expired')
+  ) {
+    return {
+      errorKind: 'expired',
+      errorMessage: 'This password reset link is invalid or has expired. Please request a new password reset link.'
+    };
+  }
+  return {
+    errorKind: 'invalid',
+    errorMessage: 'This password reset link is invalid. Please request a new password reset link.'
+  };
+}
+
+export function inspectRecoveryUrlState(
+  loc?: { pathname?: string; search?: string; hash?: string } | null
+): InitialRecoveryUrlState {
+  const empty: InitialRecoveryUrlState = {
+    hasRecoveryToken: false,
+    hasRecoveryCode: false,
+    hasTokenHash: false,
+    hasError: false,
+    errorKind: null,
+    errorMessage: null
+  };
+
+  if (!loc) return empty;
+
+  try {
+    const pathname = String(loc.pathname || '').split('?')[0].replace(/\/+$/, '') || '/';
+    const searchStr = String(loc.search || '');
+    const hashStr = String(loc.hash || '');
+
+    const searchParams = new URLSearchParams(searchStr.startsWith('?') ? searchStr.slice(1) : searchStr);
+    const rawHashBody = hashStr.startsWith('#') ? hashStr.slice(1) : hashStr;
+    const hashParams = new URLSearchParams(rawHashBody.includes('=') ? rawHashBody : '');
+
+    const errorVal = (hashParams.get('error') || searchParams.get('error') || '').trim();
+    const errorCode = (hashParams.get('error_code') || searchParams.get('error_code') || '').trim();
+    const errorDesc = (hashParams.get('error_description') || searchParams.get('error_description') || '').trim();
+
+    if (errorVal || errorCode || errorDesc) {
+      const classified = classifyUrlRecoveryError(errorCode, errorDesc || errorVal);
+      return {
+        hasRecoveryToken: false,
+        hasRecoveryCode: false,
+        hasTokenHash: false,
+        hasError: true,
+        errorKind: classified.errorKind,
+        errorMessage: classified.errorMessage
+      };
+    }
+
+    const hashType = (hashParams.get('type') || '').trim().toLowerCase();
+    const searchType = (searchParams.get('type') || '').trim().toLowerCase();
+    const hasAccessToken = Boolean((hashParams.get('access_token') || '').trim());
+    const hasTokenHash = Boolean((searchParams.get('token_hash') || '').trim()) && searchType === 'recovery';
+    const hasCodeOnReset =
+      Boolean((searchParams.get('code') || '').trim()) &&
+      (pathname === '/reset-password' || searchType === 'recovery');
+
+    const hasHashRecovery = hasAccessToken && hashType === 'recovery';
+
+    return {
+      hasRecoveryToken: hasHashRecovery || hasTokenHash || hasCodeOnReset,
+      hasRecoveryCode: hasCodeOnReset,
+      hasTokenHash,
+      hasError: false,
+      errorKind: null,
+      errorMessage: null
+    };
+  } catch {
+    return empty;
+  }
+}
+
+const capturedInitialRecoveryUrlState: InitialRecoveryUrlState =
+  typeof window !== 'undefined' && window.location
+    ? inspectRecoveryUrlState(window.location)
+    : inspectRecoveryUrlState(null);
+
+export function getInitialRecoveryUrlState(): InitialRecoveryUrlState {
+  return { ...capturedInitialRecoveryUrlState };
+}
+
 /**
  * Checks whether the Option C staging backend adapter is enabled in the browser runtime.
  */
@@ -261,7 +374,26 @@ function createStagingFrontendTransport() {
         return { error: null };
       },
       async resetPasswordForEmail(_email: string, _options?: any) {
-        return { data: {}, error: null };
+        return {
+          data: null,
+          error: {
+            status: 501,
+            code: 'STAGING_RECOVERY_UNSUPPORTED',
+            message:
+              'Password reset email delivery is unavailable in the local PostgreSQL staging adapter. Configure Supabase Auth to issue and verify recovery links.'
+          }
+        };
+      },
+      async verifyOtp(_params: any) {
+        return {
+          data: { user: null, session: null },
+          error: {
+            status: 501,
+            code: 'STAGING_RECOVERY_UNSUPPORTED',
+            message:
+              'Password recovery token verification is unavailable in the local PostgreSQL staging adapter.'
+          }
+        };
       },
       async updateUser(attributes: any) {
         try {

@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import { User, Session } from '@supabase/supabase-js';
-import { supabase, isSupabaseConfigured, getSupabaseConfigStatus } from '../lib/supabase';
+import { supabase, isSupabaseConfigured, getSupabaseConfigStatus, getInitialRecoveryUrlState } from '../lib/supabase';
 import {
   bookingService,
   leadService,
@@ -219,7 +219,8 @@ interface AppContextType {
   isAuthLoading: boolean;
   adminLogin: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
   adminLogout: () => Promise<void>;
-  requestPasswordReset: (email: string) => Promise<{ success: boolean; error?: string }>;
+  requestPasswordReset: (email: string, redirectPath?: string) => Promise<{ success: boolean; message?: string; error?: string }>;
+  requestStudentPasswordReset: (email: string) => Promise<{ success: boolean; message?: string; error?: string }>;
 
   // Student & User Authentication (Phase 1B)
   currentUser: User | null;
@@ -227,12 +228,16 @@ interface AppContextType {
   userProfile: UserProfile | null;
   isStudentAuthenticated: boolean;
   authRole: AuthRole;
+  isPasswordRecovery: boolean;
+  passwordRecoveryError: string | null;
+  clearPasswordRecoveryState: () => void;
   studentLogin: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
   studentRegister: (email: string, password: string, fullName: string) => Promise<{ success: boolean; error?: string }>;
   studentLogout: () => Promise<void>;
   refreshUserProfile: () => Promise<void>;
   updateStudentProfile: (updates: Partial<UserProfile>) => Promise<{ success: boolean; error?: string }>;
   updatePassword: (newPassword: string) => Promise<{ success: boolean; error?: string }>;
+  completePasswordRecovery: (newPassword: string) => Promise<{ success: boolean; error?: string }>;
 
   // Student Course Enrollments & Learning Progress (Phase 2A)
   studentEnrollments: StudentEnrollmentWithCourse[];
@@ -307,7 +312,7 @@ interface AppContextType {
   notify: (message: string, type?: 'success' | 'error' | 'info') => void;
 }
 
-const AppContext = createContext<AppContextType | undefined>(undefined);
+export const AppContext = createContext<AppContextType | undefined>(undefined);
 
 const STORAGE_PREFIX = 'digital_muid_v1_';
 
@@ -326,6 +331,57 @@ function setStoredItem<T>(key: string, value: T): void {
   } catch (e) {
     console.error('Failed saving to localStorage', e);
   }
+}
+
+const RECOVERY_MARKER_STORAGE_KEY = 'dm_password_recovery_session';
+const RECOVERY_MARKER_TTL_MS = 30 * 60 * 1000;
+
+interface RecoverySessionMarker {
+  active: boolean;
+  userId: string;
+  expiresAt: number;
+}
+
+function readRecoveryMarker(): RecoverySessionMarker | null {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return null;
+    const raw = window.sessionStorage.getItem(RECOVERY_MARKER_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      !parsed ||
+      parsed.active !== true ||
+      typeof parsed.userId !== 'string' ||
+      !parsed.userId.trim() ||
+      typeof parsed.expiresAt !== 'number' ||
+      parsed.expiresAt <= Date.now()
+    ) {
+      window.sessionStorage.removeItem(RECOVERY_MARKER_STORAGE_KEY);
+      return null;
+    }
+    return parsed as RecoverySessionMarker;
+  } catch {
+    return null;
+  }
+}
+
+function writeRecoveryMarker(userId: string): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage || !userId) return;
+    const payload: RecoverySessionMarker = {
+      active: true,
+      userId,
+      expiresAt: Date.now() + RECOVERY_MARKER_TTL_MS
+    };
+    window.sessionStorage.setItem(RECOVERY_MARKER_STORAGE_KEY, JSON.stringify(payload));
+  } catch {}
+}
+
+function clearRecoveryMarker(): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    window.sessionStorage.removeItem(RECOVERY_MARKER_STORAGE_KEY);
+  } catch {}
 }
 
 // RFC4122 v4 UUID generator compatible with PostgreSQL UUID and TEXT primary keys
@@ -406,6 +462,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [adminSession, setAdminSession] = useState<Session | null>(null);
   const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(false);
   const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState<boolean>(false);
+  const [passwordRecoveryError, setPasswordRecoveryError] = useState<string | null>(null);
+
+  const clearPasswordRecoveryState = useCallback(() => {
+    clearRecoveryMarker();
+    setIsPasswordRecovery(false);
+    setPasswordRecoveryError(null);
+  }, []);
 
   // Student Course Enrollments & Learning Progress (Phase 2A)
   const [studentEnrollments, setStudentEnrollments] = useState<StudentEnrollmentWithCourse[]>([]);
@@ -1025,6 +1089,61 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {}
 
     let isMounted = true;
+    const initialUrlState = getInitialRecoveryUrlState();
+    let recoveryEventSeen = initialUrlState.hasRecoveryToken;
+    let resolvingTokenHash = false;
+
+    const scrubAuthParamsFromUrl = () => {
+      try {
+        if (typeof window === 'undefined' || !window.history?.replaceState || !window.location) return;
+        const cleanPathname = window.location.pathname || '/';
+        const searchParams = new URLSearchParams(window.location.search || '');
+        const hashParams = new URLSearchParams(
+          window.location.hash && window.location.hash.startsWith('#')
+            ? window.location.hash.slice(1)
+            : ''
+        );
+        const sensitiveKeys = [
+          'token_hash',
+          'type',
+          'code',
+          'access_token',
+          'refresh_token',
+          'expires_at',
+          'expires_in',
+          'token_type',
+          'error',
+          'error_code',
+          'error_description'
+        ];
+        let modified = false;
+        for (const key of sensitiveKeys) {
+          if (searchParams.has(key)) {
+            searchParams.delete(key);
+            modified = true;
+          }
+          if (hashParams.has(key)) {
+            hashParams.delete(key);
+            modified = true;
+          }
+        }
+        if (modified) {
+          const nextSearch = searchParams.toString();
+          const nextUrl = nextSearch ? `${cleanPathname}?${nextSearch}` : cleanPathname;
+          window.history.replaceState({}, document.title || 'Digital Muid', nextUrl);
+        }
+      } catch {}
+    };
+
+    if (initialUrlState.hasError) {
+      clearRecoveryMarker();
+      setIsPasswordRecovery(false);
+      setPasswordRecoveryError(
+        initialUrlState.errorMessage ||
+          'This password reset link is invalid, expired, or has already been used. Please request a new reset link.'
+      );
+      scrubAuthParamsFromUrl();
+    }
 
     // 1. If Supabase is not configured, complete auth loading safely without making network calls
     if (!isSupabaseConfigured()) {
@@ -1032,21 +1151,139 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
-    // 2. Check existing active Supabase session
-    supabase.auth.getSession().then(async ({ data: { session }, error }) => {
-      if (!isMounted) return;
-      if (error) {
-        console.warn('[Supabase Auth] Session fetch error:', error.message);
+    const initializeAuthSession = async () => {
+      try {
+        // Handle explicit ?token_hash=...&type=recovery links
+        if (initialUrlState.hasTokenHash && typeof window !== 'undefined' && window.location) {
+          const searchParams = new URLSearchParams(window.location.search || '');
+          const tokenHash = (searchParams.get('token_hash') || '').trim();
+          const linkType = (searchParams.get('type') || '').trim().toLowerCase();
+          scrubAuthParamsFromUrl();
+
+          if (tokenHash && linkType === 'recovery') {
+            resolvingTokenHash = true;
+            const verifyRes = await authService.verifyRecoveryTokenHash(tokenHash);
+            resolvingTokenHash = false;
+            if (!isMounted) return;
+
+            if (verifyRes.success) {
+              const verifiedUserId = verifyRes.user?.id || verifyRes.session?.user?.id;
+              if (verifiedUserId) {
+                writeRecoveryMarker(verifiedUserId);
+              }
+              recoveryEventSeen = true;
+              setIsPasswordRecovery(true);
+              setPasswordRecoveryError(null);
+              const { data: sessionRes } = await supabase.auth.getSession();
+              await handleSessionResolution(verifyRes.session || sessionRes?.session || null);
+            } else {
+              clearRecoveryMarker();
+              setIsPasswordRecovery(false);
+              setPasswordRecoveryError(
+                verifyRes.error ||
+                  'This password reset link is invalid, expired, or has already been used. Please request a new reset link.'
+              );
+              await handleSessionResolution(null);
+            }
+            if (isMounted) setIsAuthLoading(false);
+            return;
+          }
+        }
+
+        // 2. Check existing active Supabase session (including hash/code recovery sessions)
+        const {
+          data: { session },
+          error
+        } = await supabase.auth.getSession();
+        if (!isMounted) return;
+
+        if (error) {
+          console.warn('[Supabase Auth] Session fetch error:', error.message);
+        }
+
+        if (initialUrlState.hasRecoveryToken || recoveryEventSeen) {
+          if (session?.user?.id && !error) {
+            writeRecoveryMarker(session.user.id);
+            setIsPasswordRecovery(true);
+            setPasswordRecoveryError(null);
+          } else if (!initialUrlState.hasError) {
+            clearRecoveryMarker();
+            setIsPasswordRecovery(false);
+            setPasswordRecoveryError(
+              error
+                ? authService.classifyRecoveryError(error).message
+                : 'This password reset link is invalid, expired, or has already been used. Please request a new password reset link.'
+            );
+          }
+          scrubAuthParamsFromUrl();
+        } else if (!initialUrlState.hasError) {
+          const marker = readRecoveryMarker();
+          if (session?.user?.id && marker && marker.active && marker.userId === session.user.id) {
+            setIsPasswordRecovery(true);
+          } else {
+            if (!session?.user?.id && marker) {
+              clearRecoveryMarker();
+            }
+            setIsPasswordRecovery(false);
+          }
+        }
+
+        await handleSessionResolution(session || null);
+      } catch (err: any) {
+        if (!isMounted) return;
+        if (initialUrlState.hasRecoveryToken) {
+          clearRecoveryMarker();
+          setIsPasswordRecovery(false);
+          setPasswordRecoveryError(
+            authService.classifyRecoveryError(err).message ||
+              'This password reset link is invalid, expired, or has already been used.'
+          );
+        }
+      } finally {
+        if (isMounted) setIsAuthLoading(false);
       }
-      await handleSessionResolution(session);
-      if (isMounted) setIsAuthLoading(false);
-    }).catch(() => {
-      if (isMounted) setIsAuthLoading(false);
-    });
+    };
+
+    initializeAuthSession();
 
     // 3. Listen for auth state changes across tabs/sessions
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_event, session) => {
+    const {
+      data: { subscription }
+    } = supabase.auth.onAuthStateChange(async (event: string, session: Session | null) => {
       if (!isMounted) return;
+
+      if (event === 'PASSWORD_RECOVERY') {
+        recoveryEventSeen = true;
+        if (session?.user?.id) {
+          writeRecoveryMarker(session.user.id);
+          setIsPasswordRecovery(true);
+          setPasswordRecoveryError(null);
+        } else {
+          clearRecoveryMarker();
+          setIsPasswordRecovery(false);
+          setPasswordRecoveryError(
+            'This password reset link is invalid, expired, or has already been used. Please request a new password reset link.'
+          );
+        }
+      } else if (event === 'SIGNED_OUT') {
+        recoveryEventSeen = false;
+        clearRecoveryMarker();
+        setIsPasswordRecovery(false);
+      } else if (!resolvingTokenHash && (event === 'INITIAL_SESSION' || event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED')) {
+        const marker = readRecoveryMarker();
+        const isMatchingMarker = Boolean(
+          marker && marker.active && session?.user?.id && marker.userId === session.user.id
+        );
+        if (session?.user?.id && (recoveryEventSeen || isMatchingMarker)) {
+          writeRecoveryMarker(session.user.id);
+          setIsPasswordRecovery(true);
+          setPasswordRecoveryError(null);
+        } else if (event === 'SIGNED_IN') {
+          clearRecoveryMarker();
+          setIsPasswordRecovery(false);
+        }
+      }
+
       await handleSessionResolution(session);
       if (isMounted) setIsAuthLoading(false);
     });
@@ -1382,6 +1619,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { success: false, error: errorMsg };
       }
 
+      clearRecoveryMarker();
+      setIsPasswordRecovery(false);
+      setPasswordRecoveryError(null);
+
       const { data, error } = await supabase.auth.signInWithPassword({
         email: email.trim(),
         password
@@ -1408,6 +1649,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return { success: false, error: errorMsg };
         }
 
+        clearRecoveryMarker();
+        setIsPasswordRecovery(false);
         await handleSessionResolution(data.session);
         // Immediately synchronize all live Supabase collections with the authenticated session
         try {
@@ -1429,6 +1672,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const adminLogout = async (): Promise<void> => {
     try {
+      clearRecoveryMarker();
+      setIsPasswordRecovery(false);
+      setPasswordRecoveryError(null);
       if (isSupabaseConfigured()) {
         await supabase.auth.signOut();
       }
@@ -1443,12 +1689,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Student Authentication Handlers (Phase 1B)
   const studentLogin = async (email: string, password: string): Promise<{ success: boolean; error?: string }> => {
     try {
+      clearRecoveryMarker();
+      setIsPasswordRecovery(false);
+      setPasswordRecoveryError(null);
       const res = await authService.login(email, password);
       if (!res.success) {
         notify(res.error || 'Authentication failed.', 'error');
         return { success: false, error: res.error };
       }
       if (res.session && res.user) {
+        clearRecoveryMarker();
+        setIsPasswordRecovery(false);
         await handleSessionResolution(res.session);
         const displayName = res.profile?.fullName || res.user.email || 'Student';
         notify(`Welcome back, ${displayName}!`, 'success');
@@ -1464,12 +1715,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const studentRegister = async (email: string, password: string, fullName: string): Promise<{ success: boolean; error?: string }> => {
     try {
+      clearRecoveryMarker();
+      setIsPasswordRecovery(false);
+      setPasswordRecoveryError(null);
       const res = await authService.registerStudent(email, password, fullName);
       if (!res.success) {
         notify(res.error || 'Registration failed.', 'error');
         return { success: false, error: res.error };
       }
       if (res.session && res.user) {
+        clearRecoveryMarker();
+        setIsPasswordRecovery(false);
         await handleSessionResolution(res.session);
         notify(`Account created successfully! Welcome, ${fullName}!`, 'success');
         return { success: true };
@@ -1487,6 +1743,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const studentLogout = async (): Promise<void> => {
     try {
+      clearRecoveryMarker();
+      setIsPasswordRecovery(false);
+      setPasswordRecoveryError(null);
       await authService.logout();
     } catch (err) {
       console.error('[Student Logout] Error:', err);
@@ -1675,35 +1934,85 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [courseProgressMap]
   );
 
-  const requestPasswordReset = async (email: string): Promise<{ success: boolean; error?: string }> => {
+  const requestPasswordReset = async (
+    email: string,
+    redirectPath = '/reset-password'
+  ): Promise<{ success: boolean; message?: string; error?: string }> => {
     try {
-      const configStatus = getSupabaseConfigStatus();
-      if (!configStatus.isConfigured) {
-        const errorMsg = configStatus.error || 'Supabase configuration is missing or invalid in environment variables.';
-        notify(errorMsg, 'error');
-        return { success: false, error: errorMsg };
+      const res = await authService.requestPasswordReset(email, redirectPath);
+      if (res.success) {
+        const msg =
+          res.message ||
+          'If an account exists for that email address, password reset instructions have been sent.';
+        notify(msg, 'success');
+        return { success: true, message: msg };
       }
-
-      if (!email.trim()) {
-        const errorMsg = 'Please provide an administrator email address.';
-        notify(errorMsg, 'error');
-        return { success: false, error: errorMsg };
-      }
-
-      const redirectUrl = typeof window !== 'undefined' ? `${window.location.origin}/admin` : undefined;
-      const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
-        redirectTo: redirectUrl
-      });
-
-      if (error) {
-        notify(error.message, 'error');
-        return { success: false, error: error.message };
-      }
-
-      notify('Password reset link sent! Check your email inbox.', 'success');
-      return { success: true };
+      const errMsg = res.error || 'Failed to send password reset email.';
+      notify(errMsg, 'error');
+      return { success: false, error: errMsg };
     } catch (err: any) {
       const errMsg = err?.message || 'Failed to send password reset email.';
+      notify(errMsg, 'error');
+      return { success: false, error: errMsg };
+    }
+  };
+
+  const requestStudentPasswordReset = async (
+    email: string
+  ): Promise<{ success: boolean; message?: string; error?: string }> => {
+    return requestPasswordReset(email, '/reset-password');
+  };
+
+  const completePasswordRecovery = async (
+    newPassword: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    if (!isPasswordRecovery) {
+      return {
+        success: false,
+        error: 'A valid password recovery session is required to reset your password.'
+      };
+    }
+
+    if (!newPassword || newPassword.length < 8) {
+      return {
+        success: false,
+        error: 'New password must be at least 8 characters long.'
+      };
+    }
+
+    try {
+      const res = await authService.updatePassword(newPassword);
+      if (!res.success) {
+        if (
+          res.errorKind === 'expired' ||
+          res.errorKind === 'reused' ||
+          res.errorKind === 'invalid' ||
+          res.errorKind === 'missing'
+        ) {
+          clearRecoveryMarker();
+          setIsPasswordRecovery(false);
+          setPasswordRecoveryError(
+            res.error || 'This password reset link is invalid, expired, or has already been used.'
+          );
+        }
+        const errMsg = res.error || 'Failed to update password.';
+        notify(errMsg, 'error');
+        return { success: false, error: errMsg };
+      }
+
+      clearRecoveryMarker();
+      setIsPasswordRecovery(false);
+      setPasswordRecoveryError(null);
+
+      try {
+        await authService.logout();
+      } catch {}
+      await handleSessionResolution(null);
+
+      notify('Password updated successfully! Please sign in with your new password.', 'success');
+      return { success: true };
+    } catch (err: any) {
+      const errMsg = err?.message || 'Failed to update password.';
       notify(errMsg, 'error');
       return { success: false, error: errMsg };
     }
@@ -3549,17 +3858,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         adminLogin,
         adminLogout,
         requestPasswordReset,
+        requestStudentPasswordReset,
         currentUser,
         currentSession,
         userProfile,
         isStudentAuthenticated,
         authRole,
+        isPasswordRecovery,
+        passwordRecoveryError,
+        clearPasswordRecoveryState,
         studentLogin,
         studentRegister,
         studentLogout,
         refreshUserProfile,
         updateStudentProfile,
         updatePassword,
+        completePasswordRecovery,
         studentEnrollments,
         isEnrollmentsLoading,
         enrollmentsError,

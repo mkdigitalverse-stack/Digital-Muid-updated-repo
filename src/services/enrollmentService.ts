@@ -19,7 +19,7 @@ export const mapDbRowToEnrollment = (row: any): CourseEnrollment => ({
   id: row.id,
   userId: row.user_id,
   courseId: row.course_id,
-  status: (row.status as 'active' | 'expired' | 'revoked') || 'active',
+  status: (row?.status ? String(row.status).trim().toLowerCase() : 'expired') as any,
   enrolledAt: row.enrolled_at || row.created_at,
   expiresAt: row.expires_at || null,
   source: (row.source as 'purchase' | 'admin_grant' | 'cohort') || 'purchase',
@@ -27,6 +27,17 @@ export const mapDbRowToEnrollment = (row: any): CourseEnrollment => ({
   createdAt: row.created_at,
   updatedAt: row.updated_at
 });
+
+export const isEnrollmentActive = (enrollment: any): boolean => {
+  if (!enrollment) return false;
+  const status = String(enrollment.status || '').trim().toLowerCase();
+  if (status !== 'active') return false;
+  const expiresAt = enrollment.expiresAt || enrollment.expires_at;
+  if (!expiresAt) return true;
+  const expTime = new Date(expiresAt).getTime();
+  if (Number.isNaN(expTime)) return false;
+  return expTime > Date.now();
+};
 
 export const enrollmentService = {
   /**

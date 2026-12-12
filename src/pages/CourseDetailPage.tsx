@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
+import { isEnrollmentActive } from '../services/enrollmentService';
 import {
   ArrowLeft,
   GraduationCap,
@@ -229,7 +230,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
   const isEnrolled = Boolean(
     currentUser &&
     studentEnrollments.some(
-      (e) => (e.courseId === course.id || e.course?.slug === course.slug) && e.status === 'active'
+      (e) => (e.courseId === course.id || e.course?.slug === course.slug) && isEnrollmentActive(e)
     )
   );
 
