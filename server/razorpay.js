@@ -18,7 +18,8 @@ export function _resetRazorpayInstanceForTesting() {
 
 /**
  * Detects whether the current execution context is an explicitly configured staging environment.
- * Consistent with project architecture, checks APP_ENV, STAGING flag, or ALLOW_STAGING_TEST_WRITES.
+ * Automatically activates whenever STAGING_PG_ADAPTER=true, APP_ENV=staging (or contains staging),
+ * STAGING=true, or ALLOW_STAGING_TEST_WRITES=true.
  * Cannot be bypassed merely by setting NODE_ENV=production.
  *
  * @param {Record<string, string|undefined>} env
@@ -28,13 +29,20 @@ export function isStagingEnvironment(env = process.env) {
   const appEnv = (env.APP_ENV || "").trim().toLowerCase();
   const stagingFlag = (env.STAGING || "").trim().toLowerCase();
   const allowStagingWrites = (env.ALLOW_STAGING_TEST_WRITES || "").trim().toLowerCase();
-  return appEnv === "staging" || stagingFlag === "true" || allowStagingWrites === "true";
+  const stagingPgAdapter = (env.STAGING_PG_ADAPTER || "").trim().toLowerCase();
+  return (
+    appEnv === "staging" ||
+    appEnv.includes("staging") ||
+    stagingFlag === "true" ||
+    allowStagingWrites === "true" ||
+    stagingPgAdapter === "true"
+  );
 }
 
 /**
  * Validates Razorpay credentials specifically for staging environments.
- * Enforces test-only keys (rzp_test_*), presence of credentials, and consistency
- * between frontend and backend key IDs. Never logs secret values.
+ * Enforces test-only keys (rzp_test_*), presence of credentials, rejection of live/placeholder keys,
+ * and consistency between frontend and backend key IDs. Never logs secret values.
  *
  * @param {Record<string, string|undefined>} env
  * @returns {{ valid: boolean, isStaging: boolean, reason?: string, message?: string }}
@@ -59,12 +67,37 @@ export function validateStagingRazorpayConfig(env = process.env) {
   }
 
   // Reject non-test keys (e.g. rzp_live_ or invalid prefixes)
-  if (!backendKeyId.startsWith("rzp_test_")) {
+  if (!backendKeyId.startsWith("rzp_test_") || backendKeyId.toLowerCase().includes("rzp_live_")) {
     return {
       valid: false,
       isStaging: true,
       reason: "NON_TEST_KEY_REJECTED",
       message: "Staging safety violation: RAZORPAY_KEY_ID does not start with 'rzp_test_'. Live credentials strictly rejected in staging."
+    };
+  }
+
+  if (
+    backendKeyId.length <= "rzp_test_".length ||
+    backendKeyId.toLowerCase().includes("placeholder")
+  ) {
+    return {
+      valid: false,
+      isStaging: true,
+      reason: "INVALID_STAGING_KEY",
+      message: "Staging safety violation: RAZORPAY_KEY_ID is a placeholder or incomplete test key."
+    };
+  }
+
+  if (
+    keySecret.toLowerCase().includes("rzp_live_") ||
+    keySecret.toLowerCase().includes("placeholder") ||
+    keySecret.toLowerCase().includes("your_razorpay_key_secret")
+  ) {
+    return {
+      valid: false,
+      isStaging: true,
+      reason: "INVALID_STAGING_SECRET",
+      message: "Staging safety violation: RAZORPAY_KEY_SECRET is invalid or a placeholder value."
     };
   }
 
@@ -78,12 +111,24 @@ export function validateStagingRazorpayConfig(env = process.env) {
     };
   }
 
-  if (!frontendKeyId.startsWith("rzp_test_")) {
+  if (!frontendKeyId.startsWith("rzp_test_") || frontendKeyId.toLowerCase().includes("rzp_live_")) {
     return {
       valid: false,
       isStaging: true,
       reason: "NON_TEST_KEY_REJECTED",
       message: "Staging safety violation: VITE_RAZORPAY_KEY_ID does not start with 'rzp_test_'. Live credentials strictly rejected in staging."
+    };
+  }
+
+  if (
+    frontendKeyId.length <= "rzp_test_".length ||
+    frontendKeyId.toLowerCase().includes("placeholder")
+  ) {
+    return {
+      valid: false,
+      isStaging: true,
+      reason: "INVALID_STAGING_KEY",
+      message: "Staging safety violation: VITE_RAZORPAY_KEY_ID is a placeholder or incomplete test key."
     };
   }
 
@@ -130,8 +175,8 @@ export function isRazorpayConfigured() {
       return false;
     }
   }
-  const keyId = process.env.RAZORPAY_KEY_ID;
-  const keySecret = process.env.RAZORPAY_KEY_SECRET;
+  const keyId = (process.env.RAZORPAY_KEY_ID || "").trim();
+  const keySecret = (process.env.RAZORPAY_KEY_SECRET || "").trim();
   return Boolean(keyId && keySecret);
 }
 
@@ -140,7 +185,7 @@ export function isRazorpayConfigured() {
  * @returns {boolean}
  */
 export function isWebhookConfigured() {
-  return Boolean(process.env.RAZORPAY_WEBHOOK_SECRET);
+  return Boolean((process.env.RAZORPAY_WEBHOOK_SECRET || "").trim());
 }
 
 /**
@@ -160,8 +205,8 @@ export function getRazorpayClient() {
     }
   }
 
-  const key_id = process.env.RAZORPAY_KEY_ID;
-  const key_secret = process.env.RAZORPAY_KEY_SECRET;
+  const key_id = (process.env.RAZORPAY_KEY_ID || "").trim();
+  const key_secret = (process.env.RAZORPAY_KEY_SECRET || "").trim();
 
   if (!key_id || !key_secret) {
     return null;
@@ -212,6 +257,7 @@ export function verifyWebhookSignature(rawBody, signature) {
 
 /**
  * Cryptographically verifies a Razorpay payment signature from client checkout.
+ * In staging, fails closed if staging Razorpay configuration is invalid (e.g. live key configured).
  *
  * @param {string} orderId - The razorpay_order_id
  * @param {string} paymentId - The razorpay_payment_id
@@ -219,6 +265,14 @@ export function verifyWebhookSignature(rawBody, signature) {
  * @returns {boolean}
  */
 export function verifyPaymentSignature(orderId, paymentId, signature) {
+  if (!mockRazorpayClient && isStagingEnvironment()) {
+    const stagingCheck = validateStagingRazorpayConfig();
+    if (!stagingCheck.valid) {
+      console.error(`[Razorpay Staging Safeguard] Refusing payment signature verification: ${stagingCheck.message}`);
+      return false;
+    }
+  }
+
   const secret = process.env.RAZORPAY_KEY_SECRET;
   if (!secret || !orderId || !paymentId || !signature) {
     return false;

@@ -17,6 +17,7 @@ import {
   Filter
 } from 'lucide-react';
 import { Course } from '../types';
+import { evaluateCoursePricing, formatCoursePriceDisplay } from '../utils/coursePricing';
 
 interface CourseWishlistPageProps {
   navigate: (path: string) => void;
@@ -379,16 +380,21 @@ export const CourseWishlistPage: React.FC<CourseWishlistPageProps> = ({ navigate
                   {/* Pricing & CTA */}
                   <div className="pt-4 border-t border-slate-100 space-y-3">
                     <div className="flex items-baseline justify-between">
-                      <div className="flex items-baseline gap-2">
-                        <span className="text-xl font-bold text-slate-900 font-mono">
-                          {course.priceFormatted || (course.price ? `₹${course.offerPrice || course.price}` : 'Enquire')}
-                        </span>
-                        {course.offerPrice && course.price && (
-                          <span className="text-xs text-slate-400 line-through font-mono">
-                            ₹{course.price}
-                          </span>
-                        )}
-                      </div>
+                      {(() => {
+                        const pricing = evaluateCoursePricing(course);
+                        return (
+                          <div className="flex items-baseline gap-2">
+                            <span className="text-xl font-bold text-slate-900 font-mono">
+                              {course.priceFormatted || formatCoursePriceDisplay(pricing.effectivePrice)}
+                            </span>
+                            {pricing.hasActiveDiscount && (
+                              <span className="text-xs text-slate-400 line-through font-mono">
+                                {formatCoursePriceDisplay(pricing.basePrice)}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       {isEnrolled && (
                         <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">

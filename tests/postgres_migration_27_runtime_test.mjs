@@ -200,12 +200,16 @@ async function runMigration27RuntimeTests() {
       const orderB = "ord_m27_course_b_01";
       const payB = "pay_m27_course_b_01";
 
+      await client.query("SET LOCAL ROLE service_role;");
+      await client.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
       await client.query(`
         INSERT INTO public.payments (user_id, item_type, item_id, item_title, amount, currency, razorpay_order_id, razorpay_payment_id, status)
         VALUES
           ($1, 'course', $3, 'M27 Course Main', 1000.00, 'INR', $4, $5, 'captured'),
           ($2, 'course', $3, 'M27 Course Main', 1000.00, 'INR', $6, $7, 'captured');
       `, [USER_A, USER_B, COURSE_MAIN, orderA, payA, orderB, payB]);
+      await client.query("RESET ROLE;");
+      await client.query("SELECT set_config('request.jwt.claim.role', '', true);");
 
       await client.query(`
         INSERT INTO public.course_enrollments (user_id, course_id, status, source, order_id)
@@ -220,6 +224,7 @@ async function runMigration27RuntimeTests() {
 
       // A1. Partial refund (400.00 of 1000.00) must NOT revoke enrollment or decrement enrolled_count
       await client.query("SET LOCAL ROLE service_role;");
+      await client.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
       assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       const partRes = await client.query(`
         SELECT * FROM public.record_credit_note_with_limit($1, 'rfnd_m27_course_part_01', 400.00, 'Partial course refund', $2::uuid, 'INR', NOW());
@@ -227,6 +232,7 @@ async function runMigration27RuntimeTests() {
       assert.equal(partRes.rows[0].is_partial, true);
       assert.equal(Number(partRes.rows[0].remaining_balance), 600.00);
       await client.query("RESET ROLE;");
+      await client.query("SELECT set_config('request.jwt.claim.role', '', true);");
 
       let enrA = await client.query("SELECT status FROM public.course_enrollments WHERE user_id = $1 AND course_id = $2;", [USER_A, COURSE_MAIN]);
       let cntMain = await client.query("SELECT enrolled_count FROM public.courses WHERE id = $1;", [COURSE_MAIN]);
@@ -235,6 +241,7 @@ async function runMigration27RuntimeTests() {
 
       // A2. Full remaining refund (600.00 of remaining 600.00) revokes ONLY User A's purchase & decrements enrolled_count once (4 -> 3)
       await client.query("SET LOCAL ROLE service_role;");
+      await client.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
       assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       const fullRes = await client.query(`
         SELECT * FROM public.record_credit_note_with_limit($1, 'rfnd_m27_course_full_02', 600.00, 'Final course refund', $2::uuid, 'INR', NOW());
@@ -243,6 +250,7 @@ async function runMigration27RuntimeTests() {
       assert.equal(Number(fullRes.rows[0].remaining_balance), 0.00);
       assert.equal(fullRes.rows[0].is_idempotent_duplicate, false);
       await client.query("RESET ROLE;");
+      await client.query("SELECT set_config('request.jwt.claim.role', '', true);");
 
       enrA = await client.query("SELECT status FROM public.course_enrollments WHERE user_id = $1 AND course_id = $2;", [USER_A, COURSE_MAIN]);
       const enrB = await client.query("SELECT status FROM public.course_enrollments WHERE user_id = $1 AND course_id = $2;", [USER_B, COURSE_MAIN]);
@@ -266,6 +274,7 @@ async function runMigration27RuntimeTests() {
 
       // A3. Replaying the same full refund_id is idempotent (no new credit note, no double decrement)
       await client.query("SET LOCAL ROLE service_role;");
+      await client.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
       assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       const replayRes = await client.query(`
         SELECT * FROM public.record_credit_note_with_limit($1, 'rfnd_m27_course_full_02', 600.00, 'Final course refund', $2::uuid, 'INR', NOW());
@@ -274,6 +283,7 @@ async function runMigration27RuntimeTests() {
       assert.equal(replayRes.rows[0].credit_note_number, fullRes.rows[0].credit_note_number);
       assert.equal(Number(replayRes.rows[0].remaining_balance), 0.00);
       await client.query("RESET ROLE;");
+      await client.query("SELECT set_config('request.jwt.claim.role', '', true);");
 
       const cnCnt = await client.query("SELECT COUNT(*)::int AS cnt FROM public.credit_notes WHERE payment_id = $1;", [payA]);
       cntMain = await client.query("SELECT enrolled_count FROM public.courses WHERE id = $1;", [COURSE_MAIN]);
@@ -285,6 +295,7 @@ async function runMigration27RuntimeTests() {
       let extraRejected = false;
       try {
         await client.query("SET LOCAL ROLE service_role;");
+        await client.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
         assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
         await client.query(`
           SELECT * FROM public.record_credit_note_with_limit($1, 'rfnd_m27_course_extra_03', 1.00, 'Extra post-full refund', $2::uuid, 'INR', NOW());
@@ -329,6 +340,7 @@ async function runMigration27RuntimeTests() {
 
       // Fulfill via real RPC as service_role for User A (RES_1, RES_2) and User B (RES_1)
       await client.query("SET LOCAL ROLE service_role;");
+      await client.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
       assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       await client.query(
         "SELECT public.fulfill_resource_purchase($1::uuid, $2::uuid, 200.00, 'INR', 'ord_m27_res_a1', 'pay_m27_res_a1', 'User A', 'm27_user_a@example.test', '9999999901', 'M27 Resource 1');",
@@ -349,18 +361,21 @@ async function runMigration27RuntimeTests() {
         [USER_A]
       );
       await client.query("RESET ROLE;");
+      await client.query("SELECT set_config('request.jwt.claim.role', '', true);");
 
       let rpA1 = await client.query("SELECT status FROM public.resource_purchases WHERE razorpay_payment_id = 'pay_m27_res_a1';");
       assert.equal(rpA1.rows[0].status, "active", "B1: Partial refund must preserve active resource purchase");
 
       // B2-B4. Full remaining refund (100.00) revokes ONLY User A's RES_1; User A's RES_2 & User B's RES_1 remain active
       await client.query("SET LOCAL ROLE service_role;");
+      await client.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
       assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       await client.query(
         "SELECT * FROM public.record_credit_note_with_limit('pay_m27_res_a1', 'rfnd_m27_res_full_02', 100.00, 'Full resource refund', $1::uuid, 'INR', NOW());",
         [USER_A]
       );
       await client.query("RESET ROLE;");
+      await client.query("SELECT set_config('request.jwt.claim.role', '', true);");
 
       rpA1 = await client.query("SELECT status FROM public.resource_purchases WHERE razorpay_payment_id = 'pay_m27_res_a1';");
       const rpA2 = await client.query("SELECT status FROM public.resource_purchases WHERE razorpay_payment_id = 'pay_m27_res_a2';");
@@ -370,12 +385,16 @@ async function runMigration27RuntimeTests() {
       assert.equal(rpB1.rows[0].status, "active", "B3: User B's purchase of the same resource must remain active");
 
       // B5. Regression test: refund invoked with payments.id UUID when razorpay_order_id and item_id are NULL
+      await client.query("SET LOCAL ROLE service_role;");
+      await client.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
       const uuidPayRow = await client.query(`
         INSERT INTO public.payments (user_id, item_type, item_id, item_title, amount, currency, razorpay_order_id, razorpay_payment_id, status)
         VALUES ($1, 'resource', NULL, 'Legacy Resource Payment', 250.00, 'INR', NULL, 'pay_m27_res_uuid_reg', 'captured')
         RETURNING id;
       `, [USER_A]);
       const uuidPayId = uuidPayRow.rows[0].id;
+      await client.query("RESET ROLE;");
+      await client.query("SELECT set_config('request.jwt.claim.role', '', true);");
 
       await client.query(`
         INSERT INTO public.resource_purchases (user_id, resource_id, razorpay_order_id, razorpay_payment_id, amount, currency, status)
@@ -383,12 +402,14 @@ async function runMigration27RuntimeTests() {
       `, [USER_A, RES_UUID_REG]);
 
       await client.query("SET LOCAL ROLE service_role;");
+      await client.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
       assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       await client.query(
         "SELECT * FROM public.record_credit_note_with_limit($1, 'rfnd_m27_res_uuid_01', 250.00, 'UUID-invoked resource refund', $2::uuid, 'INR', NOW());",
         [uuidPayId, USER_A]
       );
       await client.query("RESET ROLE;");
+      await client.query("SELECT set_config('request.jwt.claim.role', '', true);");
 
       const rpUuid = await client.query("SELECT status FROM public.resource_purchases WHERE razorpay_payment_id = 'pay_m27_res_uuid_reg';");
       assert.equal(rpUuid.rows[0].status, "revoked", "B5: UUID-invoked full refund must revoke resource_purchases via canonical razorpay_payment_id");
@@ -417,38 +438,48 @@ async function runMigration27RuntimeTests() {
       ];
 
       for (const b of bookingCases) {
+        await client.query("SET LOCAL ROLE service_role;");
+        await client.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
         await client.query(`
           INSERT INTO public.payments (user_id, item_type, item_id, item_title, amount, currency, razorpay_order_id, razorpay_payment_id, status)
           VALUES ($1, 'consultation', NULL, 'Consultation Booking', 588.82, 'INR', $2, $3, 'captured');
         `, [b.user, b.ord, b.pay]);
+        await client.query("RESET ROLE;");
+        await client.query("SELECT set_config('request.jwt.claim.role', '', true);");
 
         await client.query(`
           INSERT INTO public.bookings (
             booking_code, customer_name, customer_email, customer_phone,
             booking_date, booking_time, base_amount, gst_rate, gst_amount, total_amount,
-            currency, payment_id, razorpay_order_id, status, user_id
+            currency, payment_id, razorpay_order_id, status, user_id,
+            slot_start, slot_end
           ) VALUES (
             $1, 'Test Customer', 'm27_user@example.test', '9999999999',
             $2::date, $3, 499.00, 0.18, 89.82, 588.82,
-            'INR', $4, $5, $6, $7
+            'INR', $4, $5, $6, $7,
+            (($2::text || ' 10:00:00')::timestamp AT TIME ZONE 'Asia/Kolkata'),
+            (($2::text || ' 10:30:00')::timestamp AT TIME ZONE 'Asia/Kolkata')
           );
         `, [b.code, b.date, b.time, b.pay, b.ord, b.status, b.user]);
       }
 
       // C1. Partial refund on confirmed booking leaves status = 'confirmed'
       await client.query("SET LOCAL ROLE service_role;");
+      await client.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
       assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       await client.query(
         "SELECT * FROM public.record_credit_note_with_limit('pay_m27_bk_conf', 'rfnd_m27_bk_conf_part', 200.00, 'Partial consultation refund', $1::uuid, 'INR', NOW());",
         [USER_A]
       );
       await client.query("RESET ROLE;");
+      await client.query("SELECT set_config('request.jwt.claim.role', '', true);");
 
       let bkConf = await client.query("SELECT status FROM public.bookings WHERE booking_code = 'BK-M27-CONF';");
       assert.equal(bkConf.rows[0].status, "confirmed", "C1: Partial refund must NOT cancel confirmed booking");
 
       // C2. Full refunds cancel confirmed, rescheduled, and reschedule_pending bookings
       await client.query("SET LOCAL ROLE service_role;");
+      await client.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
       assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       await client.query(
         "SELECT * FROM public.record_credit_note_with_limit('pay_m27_bk_conf', 'rfnd_m27_bk_conf_full', 388.82, 'Full refund confirmed', $1::uuid, 'INR', NOW());",
@@ -468,6 +499,7 @@ async function runMigration27RuntimeTests() {
         [USER_A]
       );
       await client.query("RESET ROLE;");
+      await client.query("SELECT set_config('request.jwt.claim.role', '', true);");
 
       const statusRes = await client.query(
         "SELECT booking_code, status FROM public.bookings WHERE booking_code IN ('BK-M27-CONF', 'BK-M27-RESC', 'BK-M27-RPND', 'BK-M27-COMP', 'BK-M27-OTHR');"
@@ -507,6 +539,8 @@ async function runMigration27RuntimeTests() {
       );
 
       // Seed User B's course, resource, and consultation payments & entitlements
+      await client.query("SET LOCAL ROLE service_role;");
+      await client.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
       await client.query(`
         INSERT INTO public.payments (user_id, item_type, item_id, item_title, amount, currency, razorpay_order_id, razorpay_payment_id, status)
         VALUES
@@ -514,6 +548,8 @@ async function runMigration27RuntimeTests() {
           ($1, 'resource',     $3, 'M27 Cross Res',          300.00, 'INR', 'ord_x_b_res',    'pay_x_b_res',    'captured'),
           ($1, 'consultation', NULL, 'M27 Cross Consult',    588.82, 'INR', 'ord_x_b_bk',     'pay_x_b_bk',     'captured');
       `, [USER_B, X_COURSE, X_RES]);
+      await client.query("RESET ROLE;");
+      await client.query("SELECT set_config('request.jwt.claim.role', '', true);");
 
       await client.query(
         "INSERT INTO public.course_enrollments (user_id, course_id, status, source, order_id) VALUES ($1, $2, 'active', 'purchase', 'ord_x_b_course');",
@@ -527,11 +563,14 @@ async function runMigration27RuntimeTests() {
         INSERT INTO public.bookings (
           booking_code, customer_name, customer_email, customer_phone,
           booking_date, booking_time, base_amount, gst_rate, gst_amount, total_amount,
-          currency, payment_id, razorpay_order_id, status, user_id
+          currency, payment_id, razorpay_order_id, status, user_id,
+          slot_start, slot_end
         ) VALUES (
           'BK-M27-XB', 'User B', 'm27_user_b@example.test', '9999999902',
           '2026-12-28', '11:00 AM', 499.00, 0.18, 89.82, 588.82,
-          'INR', 'pay_x_b_bk', 'ord_x_b_bk', 'confirmed', $1
+          'INR', 'pay_x_b_bk', 'ord_x_b_bk', 'confirmed', $1,
+          ('2026-12-28 11:00:00'::timestamp AT TIME ZONE 'Asia/Kolkata'),
+          ('2026-12-28 11:30:00'::timestamp AT TIME ZONE 'Asia/Kolkata')
         );
       `, [USER_B]);
 
@@ -544,6 +583,7 @@ async function runMigration27RuntimeTests() {
         let hijackRejected = false;
         try {
           await client.query("SET LOCAL ROLE service_role;");
+          await client.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
           assert.equal((await client.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
           await client.query(
             "SELECT * FROM public.record_credit_note_with_limit($1, $2, $3, 'Unauthorized hijack', $4::uuid, 'INR', NOW());",
@@ -584,6 +624,10 @@ async function runMigration27RuntimeTests() {
     // =========================================================================
     console.log("\n--- Section E: Multi-client refund concurrency (same refund_id, over-limit partials, competing full refunds) ---");
     await client.query("BEGIN;");
+    await client.query("DELETE FROM public.credit_notes WHERE payment_id = ANY($1::text[]);", [CONC_PAY_IDS]);
+    await client.query("DELETE FROM public.course_enrollments WHERE course_id = ANY($1::uuid[]);", [CONC_COURSES]);
+    await client.query("DELETE FROM public.payments WHERE razorpay_payment_id = ANY($1::text[]);", [CONC_PAY_IDS]);
+    await client.query("DELETE FROM public.courses WHERE id = ANY($1::uuid[]);", [CONC_COURSES]);
     await seedUsers(client, [
       [CONC_USER_1, "m27_conc_1@example.test", "M27 Conc Student"],
       [CONC_USER_COHORT, "m27_conc_cohort@example.test", "M27 Conc Cohort"]
@@ -595,11 +639,15 @@ async function runMigration27RuntimeTests() {
          VALUES ($1, $2, $3, 'published', 1000.00, 'INR', 2);`,
         [CONC_COURSES[i], `m27-conc-course-${i + 1}`, `M27 Concurrency Course ${i + 1}`]
       );
+      await client.query("SET LOCAL ROLE service_role;");
+      await client.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
       await client.query(
         `INSERT INTO public.payments (user_id, item_type, item_id, item_title, amount, currency, razorpay_order_id, razorpay_payment_id, status)
          VALUES ($1, 'course', $2, $3, 1000.00, 'INR', $4, $5, 'captured');`,
         [CONC_USER_1, CONC_COURSES[i], `M27 Concurrency Course ${i + 1}`, CONC_ORD_IDS[i], CONC_PAY_IDS[i]]
       );
+      await client.query("RESET ROLE;");
+      await client.query("SELECT set_config('request.jwt.claim.role', '', true);");
       await client.query(
         `INSERT INTO public.course_enrollments (user_id, course_id, status, source, order_id)
          VALUES
@@ -615,6 +663,7 @@ async function runMigration27RuntimeTests() {
       await pgClient.query("BEGIN;");
       try {
         await pgClient.query("SET LOCAL ROLE service_role;");
+        await pgClient.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
         assert.equal((await pgClient.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
         await barrier.wait();
         const res = await pgClient.query(

@@ -14,8 +14,15 @@
 | `RAZORPAY_KEY_SECRET` | Server | Razorpay Merchant Key Secret | `secret_...` (Secret) |
 | `RAZORPAY_WEBHOOK_SECRET` | Server | Razorpay Webhook Signing Secret | `whsec_...` (Secret) |
 | `RESEND_API_KEY` | Server | Resend transactional email API key | `re_...` (Secret) |
-| `RESEND_FROM_EMAIL` | Server | Authorized sender email address | `noreply@digitalmuid.com` |
+| `RESEND_FROM_EMAIL` | Server | Authorized sender email address (fallback) | `noreply@digitalmuid.com` |
+| `TRANSACTIONAL_SENDER_EMAIL` | Server | Primary authorized transactional sender email | `DigitalMuid Support <support@digitalmuid.in>` |
+| `ASSET_TOKEN_HMAC_SECRET` | Server | Dedicated HMAC secret (>= 32 bytes) for paid assets | `random_secret_string_32_bytes_min...` (Secret) |
+| `RESOURCE_TOKEN_HMAC_SECRET` | Server | Dedicated HMAC secret (>= 32 bytes) for guest resource tokens | `random_secret_string_32_bytes_min...` (Secret) |
+| `INVOICE_TOKEN_HMAC_SECRET` | Server | Dedicated HMAC secret (>= 32 bytes) for invoice PDF tokens | `random_secret_string_32_bytes_min...` (Secret) |
+| `SUPPLIER_GSTIN` | Server | Legal 15-character registered supplier GSTIN | `09ABCDE1234F1Z5` |
+| `SUPPLIER_GSTIN_UP` | Server | Uttar Pradesh establishment GSTIN | `09ABCDE1234F1Z5` |
 
 ## Security Rules
 - Never commit `.env` or secrets to version control.
-- `SUPABASE_SERVICE_ROLE_KEY`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, and `RESEND_API_KEY` must remain strictly server-side (`process.env`).
+- `SUPABASE_SERVICE_ROLE_KEY`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `RESEND_API_KEY`, and all `*_TOKEN_HMAC_SECRET` variables must remain strictly server-side (`process.env`).
+

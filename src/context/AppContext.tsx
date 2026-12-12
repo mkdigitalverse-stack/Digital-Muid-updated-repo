@@ -1270,8 +1270,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         if (pubArticlesRes.status === 'fulfilled') {
           if (pubArticlesRes.value.data !== null && !pubArticlesRes.value.error) {
-            setArticles(pubArticlesRes.value.data);
-            console.info(`[Public Sync] Published articles hydrated from Supabase: ${pubArticlesRes.value.data.length} records`);
+            if (pubArticlesRes.value.data.length > 0) {
+              setArticles(pubArticlesRes.value.data);
+              console.info(`[Public Sync] Published articles hydrated from Supabase: ${pubArticlesRes.value.data.length} records`);
+            } else {
+              console.info('[Public Sync] Supabase articles returned 0 records; preserving local/fallback repository.');
+            }
           } else if (pubArticlesRes.value.error) {
             console.warn('[Public Sync] Notice: Error fetching published articles from Supabase, preserving local cache:', pubArticlesRes.value.error);
           }
@@ -1279,8 +1283,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         if (pubVideosRes.status === 'fulfilled') {
           if (pubVideosRes.value.data !== null && !pubVideosRes.value.error) {
-            setVideos(pubVideosRes.value.data);
-            console.info(`[Public Sync] Published videos hydrated from Supabase: ${pubVideosRes.value.data.length} records`);
+            if (pubVideosRes.value.data.length > 0) {
+              setVideos(pubVideosRes.value.data);
+              console.info(`[Public Sync] Published videos hydrated from Supabase: ${pubVideosRes.value.data.length} records`);
+            } else {
+              console.info('[Public Sync] Supabase videos returned 0 records; preserving local/fallback repository.');
+            }
           } else if (pubVideosRes.value.error) {
             console.warn('[Public Sync] Notice: Error fetching published videos from Supabase, preserving local cache:', pubVideosRes.value.error);
           }
@@ -1288,8 +1296,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         if (pubResourcesRes.status === 'fulfilled') {
           if (pubResourcesRes.value.data !== null && !pubResourcesRes.value.error) {
-            setResources(pubResourcesRes.value.data);
-            console.info(`[Public Sync] Published resources hydrated from Supabase: ${pubResourcesRes.value.data.length} records`);
+            if (pubResourcesRes.value.data.length > 0) {
+              setResources(pubResourcesRes.value.data);
+              console.info(`[Public Sync] Published resources hydrated from Supabase: ${pubResourcesRes.value.data.length} records`);
+            } else {
+              console.info('[Public Sync] Supabase resources returned 0 records; preserving local/fallback repository.');
+            }
           } else if (pubResourcesRes.value.error) {
             if (pubResourcesRes.value.error.code !== 'PGRST205') {
               console.warn('[Public Sync] Notice: Error fetching published resources from Supabase, preserving local cache:', pubResourcesRes.value.error);

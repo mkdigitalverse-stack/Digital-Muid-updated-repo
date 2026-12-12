@@ -30,6 +30,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import os from "node:os";
 import {
   validateSafetyGuards,
@@ -451,14 +452,15 @@ testCatalogSqlSyntaxAndRowShape();
 // 20. Chronological migration stage partitioning & Phase B non-transactional statement splitting
 function testMigrationOrchestrationPartitioningAndPhaseBSplit() {
   const migrations = discoverAndValidateMigrations();
-  assert.equal(migrations.length, 29, "Expected all 27 repository migrations to be discovered");
+  assert.equal(migrations.length, 34, "Expected all 34 repository migrations to be discovered");
   assert.equal(migrations[0], "20260826000001_prevent_duplicate_active_bookings.sql", "Earliest migration must be 20260826000001");
+  assert.equal(migrations[migrations.length - 1], "20261210000001_remediate_subscribers_attribution_and_lead_rls.sql", "Latest migration must be 20261210000001");
 
   const stages = partitionChronologicalMigrationStages(migrations);
   assert.equal(stages.prePhaseA.length, 18, "Expected 18 earlier migrations before Phase A");
   assert.equal(stages.phaseA, PHASE_A_MIGRATION);
   assert.equal(stages.phaseB, PHASE_B_MIGRATION);
-  assert.equal(stages.postPhaseB.length, 7, "Expected 7 later migrations after Phase B");
+  assert.equal(stages.postPhaseB.length, 14, "Expected 14 later migrations after Phase B");
   assert.equal(stages.prePhaseA.length + 1 + 1 + stages.postPhaseB.length, migrations.length);
 
   // Fail closed if Phase A or Phase B is skipped/missing
@@ -472,7 +474,7 @@ function testMigrationOrchestrationPartitioningAndPhaseBSplit() {
   );
 
   // Verify Phase B statement splitter extracts 8 standalone CREATE INDEX CONCURRENTLY statements outside transactions
-  const phaseBSql = fs.readFileSync(path.resolve(process.cwd(), "supabase/migrations", PHASE_B_MIGRATION), "utf8");
+  const phaseBSql = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../supabase/migrations", PHASE_B_MIGRATION), "utf8");
   const stmts = splitPhaseBStatements(phaseBSql);
   const concurrentStmts = stmts.filter(s => /CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY/i.test(s));
   assert.equal(concurrentStmts.length, 8, "Phase B must split into 8 standalone CREATE INDEX CONCURRENTLY statements");

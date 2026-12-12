@@ -733,6 +733,8 @@ DECLARE
   v_sqlstate TEXT := NULL;
   v_errm TEXT := NULL;
 BEGIN
+  SET LOCAL ROLE service_role;
+  PERFORM pg_catalog.set_config('request.jwt.claim.role', 'service_role', true);
   BEGIN
     PERFORM * FROM public.record_credit_note_with_limit(v_target_pay_id, 'rfnd_pre_phase_b', 100.00);
   EXCEPTION WHEN OTHERS THEN
@@ -740,6 +742,8 @@ BEGIN
     v_sqlstate := SQLSTATE;
     v_errm := SQLERRM;
   END;
+  RESET ROLE;
+  PERFORM pg_catalog.set_config('request.jwt.claim.role', '', true);
 
   IF NOT v_threw THEN
     RAISE EXCEPTION '2D TEST FAILURE: Phase A->B gate unexpectedly allowed credit note issuance before Phase B indexes existed.';
@@ -1074,6 +1078,8 @@ DECLARE
   v_sqlstate TEXT;
   v_errm TEXT;
 BEGIN
+  SET LOCAL ROLE service_role;
+  PERFORM pg_catalog.set_config('request.jwt.claim.role', 'service_role', true);
   v_exp_part_tax := v_part_amt - v_exp_part_base;
   SELECT invoice_number INTO v_orig_inv FROM public.payments WHERE razorpay_payment_id = v_pay1;
 
@@ -1234,6 +1240,9 @@ BEGIN
 
   RAISE NOTICE 'PASS [4C FULL REFUND]: Credit note % cleared balance cleanly without SQLSTATE 42702 (invoice % preserved).',
     v_res.credit_note_number, v_pay_after.invoice_number;
+
+  RESET ROLE;
+  PERFORM pg_catalog.set_config('request.jwt.claim.role', '', true);
 END $$;
 
 -- ------------------------------------------------------------------------------

@@ -156,6 +156,7 @@ export async function runPhaseAVerificationTests(env = process.env) {
     console.log('[Scenario 1/12] Testing Student ID generation (DM-STU-######) and uniqueness...');
     await client.query('BEGIN');
     try {
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', true)`);
       const genRes = await client.query(`
         SELECT public.generate_student_id() AS id1,
                public.generate_student_id() AS id2,
@@ -205,6 +206,7 @@ export async function runPhaseAVerificationTests(env = process.env) {
     console.log('[Scenario 2/12] Testing Enrollment ID generation (DM-ENR-######) and uniqueness...');
     await client.query('BEGIN');
     try {
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', true)`);
       const e1Res = await client.query(
         `INSERT INTO public.course_enrollments (user_id, course_id, enrollment_id)
          VALUES ($1, $2, NULL)
@@ -308,17 +310,27 @@ export async function runPhaseAVerificationTests(env = process.env) {
     await clientA.connect();
     await clientB.connect();
     try {
+      const insertConcurrentPayment = async (pgClient, userId, title, orderId, payId) => {
+        await pgClient.query('BEGIN');
+        try {
+          await pgClient.query('SET LOCAL ROLE service_role');
+          await pgClient.query(`SELECT set_config('request.jwt.claim.role', 'service_role', true)`);
+          const res = await pgClient.query(`
+            INSERT INTO public.payments (user_id, item_type, item_id, item_title, amount, currency, status, razorpay_order_id, razorpay_payment_id)
+            VALUES ($1, 'course', $2, $3, 1000, 'INR', 'captured', $4, $5)
+            RETURNING id, invoice_number
+          `, [userId, courseId, title, orderId, payId]);
+          await pgClient.query('COMMIT');
+          return res;
+        } catch (err) {
+          await pgClient.query('ROLLBACK').catch(() => {});
+          throw err;
+        }
+      };
+
       const [resA, resB] = await Promise.all([
-        clientA.query(`
-          INSERT INTO public.payments (user_id, item_type, item_id, item_title, amount, currency, status, razorpay_order_id, razorpay_payment_id)
-          VALUES ($1, 'course', $2, 'Concurrent Invoice Course 1', 1000, 'INR', 'captured', 'order_phase_a_conc_1', 'pay_phase_a_conc_1')
-          RETURNING id, invoice_number
-        `, [u1, courseId]),
-        clientB.query(`
-          INSERT INTO public.payments (user_id, item_type, item_id, item_title, amount, currency, status, razorpay_order_id, razorpay_payment_id)
-          VALUES ($1, 'course', $2, 'Concurrent Invoice Course 2', 1000, 'INR', 'captured', 'order_phase_a_conc_2', 'pay_phase_a_conc_2')
-          RETURNING id, invoice_number
-        `, [u2, courseId])
+        insertConcurrentPayment(clientA, u1, 'Concurrent Invoice Course 1', 'order_phase_a_conc_1', 'pay_phase_a_conc_1'),
+        insertConcurrentPayment(clientB, u2, 'Concurrent Invoice Course 2', 'order_phase_a_conc_2', 'pay_phase_a_conc_2')
       ]);
 
       const invA = resA.rows[0].invoice_number;
@@ -348,6 +360,8 @@ export async function runPhaseAVerificationTests(env = process.env) {
     console.log('[Scenario 5/12] Testing Invoice creation for captured, paid, and completed payments...');
     await client.query('BEGIN');
     try {
+      await client.query('SET LOCAL ROLE service_role');
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', true)`);
       const successStatuses = ['captured', 'paid', 'completed'];
       const issuedInvoices = new Set();
 
@@ -375,6 +389,8 @@ export async function runPhaseAVerificationTests(env = process.env) {
     console.log('[Scenario 6/12] Testing NO invoice creation for non-settled payment statuses...');
     await client.query('BEGIN');
     try {
+      await client.query('SET LOCAL ROLE service_role');
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', true)`);
       const nonInvoiceStatuses = ['pending', 'created', 'authorized', 'failed', 'cancelled', 'refunded'];
 
       for (const st of nonInvoiceStatuses) {
@@ -403,6 +419,8 @@ export async function runPhaseAVerificationTests(env = process.env) {
     console.log('[Scenario 7/12] Testing Invoice number preservation after issuance...');
     await client.query('BEGIN');
     try {
+      await client.query('SET LOCAL ROLE service_role');
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', true)`);
       const createdPay = await client.query(
         `INSERT INTO public.payments (user_id, item_type, item_id, item_title, amount, currency, status, razorpay_order_id)
          VALUES ($1, 'course', $2, 'Invoice Preservation Test', 3500, 'INR', 'captured', 'order_phase_a_preserve')
@@ -464,19 +482,23 @@ export async function runPhaseAVerificationTests(env = process.env) {
     console.log('[Scenario 8/12] Testing role guards (authenticated, anon, service_role) on issued invoices...');
     await client.query('BEGIN');
     try {
+      await client.query('SET LOCAL ROLE service_role');
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', true)`);
       const seedPay = await client.query(
         `INSERT INTO public.payments (user_id, item_type, item_id, item_title, amount, currency, status, razorpay_order_id)
          VALUES ($1, 'course', $2, 'Role Guard Payment Test', 4200, 'INR', 'captured', 'order_phase_a_roles')
          RETURNING id, invoice_number`,
         [u1, courseId]
       );
+      await client.query('RESET ROLE');
+      await client.query(`SELECT set_config('request.jwt.claim.role', '', true)`);
       const payId = seedPay.rows[0].id;
       const issuedInv = seedPay.rows[0].invoice_number;
 
       // 8a. Role: anon -> blocked by table GRANTs (42501) on UPDATE
       await client.query('SAVEPOINT sp_role_anon');
       await client.query(`SET LOCAL ROLE anon`);
-      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', false), 'anon', true)`);
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'anon', true)`);
       const anonRoleRes = await client.query(`SELECT current_user`);
       assert.equal(anonRoleRes.rows[0].current_user, 'anon');
 
@@ -493,7 +515,7 @@ export async function runPhaseAVerificationTests(env = process.env) {
       // 8b. Role: authenticated -> blocked by table GRANTs (42501) on UPDATE and INSERT
       await client.query('SAVEPOINT sp_role_auth');
       await client.query(`SET LOCAL ROLE authenticated`);
-      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', false), 'authenticated', true)`);
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'authenticated', true)`);
       await client.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [u1]);
       const authRoleRes = await client.query(`SELECT current_user`);
       assert.equal(authRoleRes.rows[0].current_user, 'authenticated');
@@ -513,7 +535,7 @@ export async function runPhaseAVerificationTests(env = process.env) {
 
       // 8c. Defense-in-depth trigger check: when JWT claim role='authenticated', trigger blocks clearing/replacing or INSERT spoofing with P0001
       await client.query('SAVEPOINT sp_role_auth_trigger');
-      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', false), 'authenticated', true)`);
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'authenticated', true)`);
 
       let triggerUpdateTamperDenied = false;
       try {
@@ -530,7 +552,7 @@ export async function runPhaseAVerificationTests(env = process.env) {
 
       await client.query('ROLLBACK TO SAVEPOINT sp_role_auth_trigger');
       await client.query('SAVEPOINT sp_role_auth_insert_spoof');
-      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', false), 'authenticated', true)`);
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'authenticated', true)`);
       let authInsertSpoofDenied = false;
       try {
         await client.query(
@@ -549,7 +571,7 @@ export async function runPhaseAVerificationTests(env = process.env) {
       // 8d. Role: service_role -> can UPDATE the payment row, and trigger silently preserves OLD.invoice_number
       await client.query('SAVEPOINT sp_role_service');
       await client.query(`SET LOCAL ROLE service_role`);
-      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', false), 'service_role', true)`);
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', true)`);
       const srvRoleRes = await client.query(`SELECT current_user`);
       assert.equal(srvRoleRes.rows[0].current_user, 'service_role');
 
@@ -640,6 +662,7 @@ export async function runPhaseAVerificationTests(env = process.env) {
       assert.equal(byPayId.pay_legacy_failed_01.invoice_number, null);
 
       // 10b. Verify live trigger normalization of uppercase/padded status strings
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', true)`);
       const normRes = await client.query(
         `INSERT INTO public.payments (user_id, item_type, item_id, item_title, amount, currency, status, razorpay_order_id)
          VALUES
@@ -670,6 +693,7 @@ export async function runPhaseAVerificationTests(env = process.env) {
     console.log('[Scenario 11/12] Testing Trigger behavior on INSERT and UPDATE...');
     await client.query('BEGIN');
     try {
+      await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', true)`);
       // 11a. Payment inserted as 'pending' (invoice_number IS NULL) -> updated to 'captured' (invoice_number generated)
       const pendingIns = await client.query(
         `INSERT INTO public.payments (user_id, item_type, item_id, item_title, amount, currency, status, razorpay_order_id)
@@ -730,6 +754,7 @@ export async function runPhaseAVerificationTests(env = process.env) {
     );
 
     await client.query('BEGIN');
+    await client.query(`SELECT set_config('request.jwt.claim.role', 'service_role', true)`);
     await client.query(`SELECT public.get_next_invoice_number('2077-05-01T00:00:00Z'::timestamptz)`);
     await client.query(
       `INSERT INTO public.payments (user_id, item_type, item_id, item_title, amount, currency, status, razorpay_order_id)

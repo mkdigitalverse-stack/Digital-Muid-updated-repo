@@ -91,6 +91,13 @@ CREATE TABLE IF NOT EXISTS crm_leads (
   notes TEXT,
   status VARCHAR(20) NOT NULL DEFAULT 'New',
   amount NUMERIC(10,2),
+  utm_source TEXT,
+  utm_medium TEXT,
+  utm_campaign TEXT,
+  utm_content TEXT,
+  utm_term TEXT,
+  referrer TEXT,
+  landing_page TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -101,15 +108,23 @@ CREATE INDEX IF NOT EXISTS idx_leads_status ON crm_leads (status);
 
 -- 5. NEWSLETTER SUBSCRIBERS TABLE
 CREATE TABLE IF NOT EXISTS newsletter_subscribers (
-  id TEXT PRIMARY KEY,
+  id TEXT PRIMARY KEY DEFAULT (gen_random_uuid())::text,
   email TEXT UNIQUE NOT NULL,
   name TEXT,
   source VARCHAR(100) NOT NULL DEFAULT 'Homepage Brief',
   is_active BOOLEAN NOT NULL DEFAULT true,
-  subscribed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  subscribed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  utm_source TEXT,
+  utm_medium TEXT,
+  utm_campaign TEXT,
+  utm_content TEXT,
+  utm_term TEXT,
+  referrer TEXT,
+  landing_page TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_subscribers_email ON newsletter_subscribers (email);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_newsletter_subscribers_email_lower ON newsletter_subscribers (lower(btrim(email)));
 
 -- 6. CONTACT MESSAGES TABLE
 CREATE TABLE IF NOT EXISTS contact_messages (
@@ -119,6 +134,13 @@ CREATE TABLE IF NOT EXISTS contact_messages (
   phone VARCHAR(30),
   inquiry_type TEXT NOT NULL,
   message TEXT NOT NULL,
+  utm_source TEXT,
+  utm_medium TEXT,
+  utm_campaign TEXT,
+  utm_content TEXT,
+  utm_term TEXT,
+  referrer TEXT,
+  landing_page TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 

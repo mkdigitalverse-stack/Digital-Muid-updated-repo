@@ -10,8 +10,8 @@ import {
   isStagingEnvironment,
   validateStagingRazorpayConfig
 } from "./server/razorpay.js";
-import { isSupabaseServerConfigured } from "./server/supabaseServer.js";
-import { isMailerConfigured } from "./server/mailerService.js";
+import { isSupabaseServerConfigured, checkIsAdmin } from "./server/supabaseServer.js";
+import { isMailerConfigured, getStagingEmailSinkRecords } from "./server/mailerService.js";
 import { handleRazorpayWebhook } from "./server/paymentWebhook.js";
 import paymentRoutes, {
   isAssetTokenSecretConfigured,
@@ -28,6 +28,18 @@ import {
   isProductionEnvironment,
   evaluateDevelopmentSafety
 } from "./server/developmentSafetyGate.js";
+import {
+  isStagingPgAdapterEnabled,
+  createStagingApiRouter,
+  verifyStagingJwt
+} from "./server/pgStagingAdapter.js";
+import {
+  isStagingRuntime,
+  stagingRobotsHeaderMiddleware,
+  stagingRobotsTxtMiddleware,
+  createStagingAccessGateMiddleware,
+  sanitizeHtmlForStaging
+} from "./server/stagingSecurity.js";
 
 /**
  * Builds the serialized client environment script for HTML injection.
@@ -57,17 +69,43 @@ function buildClientEnvScript(isProd: boolean): string {
     }
   }
 
-  const clientEnv = {
-    VITE_SUPABASE_URL: clientSupabaseUrl,
-    VITE_SUPABASE_ANON_KEY: clientAnonKey,
+  const stagingAdapterActive = isStagingPgAdapterEnabled();
+  const stagingRuntimeActive = isStagingRuntime();
+
+  const clientEnv: Record<string, any> = {
+    VITE_SUPABASE_URL: stagingAdapterActive ? "" : clientSupabaseUrl,
+    VITE_SUPABASE_ANON_KEY: stagingAdapterActive ? "" : clientAnonKey,
     VITE_RAZORPAY_KEY_ID: clientRazorpayKey,
-    APP_ENV: isProd ? "production" : "development",
-    SAFETY_GUARD_ACTIVE: !isProd,
+    APP_ENV: stagingRuntimeActive ? "staging" : (isProd ? "production" : "development"),
+    SAFETY_GUARD_ACTIVE: !isProd || stagingRuntimeActive,
     DEV_MUTATIONS_BLOCKED: !isProd && (safety.isProductionSupabase || safety.isLiveRazorpay),
+    DISABLE_ANALYTICS: stagingRuntimeActive,
   };
+
+  if (stagingAdapterActive) {
+    clientEnv.STAGING_PG_ADAPTER = true;
+  }
 
   const serializedEnv = JSON.stringify(clientEnv).replace(/</g, "\\u003c");
   return `<script>window.__ENV__ = Object.assign(window.__ENV__ || {}, ${serializedEnv});</script>`;
+}
+
+/**
+ * Applies staging HTML sanitization (stripping production GTM & Meta Pixel and enforcing noindex)
+ * and injects window.__ENV__ right after <head> so client scripts observe staging flags before running.
+ */
+function finalizeHtmlDocument(html: string, isProd: boolean): string {
+  let out = isStagingRuntime() ? sanitizeHtmlForStaging(html) : html;
+  const envScript = buildClientEnvScript(isProd);
+
+  if (/<head\b[^>]*>/i.test(out)) {
+    out = out.replace(/<head\b[^>]*>/i, (match) => `${match}\n    ${envScript}`);
+  } else if (out.includes("</head>")) {
+    out = out.replace("</head>", `${envScript}</head>`);
+  } else {
+    out = envScript + out;
+  }
+  return out;
 }
 
 export const PROTECTED_ASSET_IDENTIFIERS = [
@@ -315,7 +353,13 @@ export async function createApp(options: CreateAppOptions = {}) {
 
   const isProduction = options.isProduction ?? isProductionEnvironment();
 
-  // 0. Mount Development Safety Gate BEFORE any write endpoints, webhooks, or API handlers
+  // 0. Staging crawl-blocking headers, /robots.txt, and fail-closed hosted staging access gate
+  //    (no-op in production/dev when staging is inactive; /api/payments/webhook stays exempt for Razorpay HMAC)
+  app.use(stagingRobotsHeaderMiddleware);
+  app.use(stagingRobotsTxtMiddleware);
+  app.use(createStagingAccessGateMiddleware());
+
+  // 0.5. Mount Development Safety Gate BEFORE any write endpoints, webhooks, or API handlers
   app.use(developmentSafetyMiddleware);
 
   // 1. Mount Razorpay Webhook endpoint with exact raw body handling BEFORE express.json()
@@ -358,6 +402,7 @@ export async function createApp(options: CreateAppOptions = {}) {
         webhookConfigured: isWebhookConfigured(),
         supabaseServerConfigured: isSupabaseServerConfigured(),
         emailConfigured: isMailerConfigured(),
+        stagingEmailSinkActive: isStagingRuntime(),
         assetTokenSecretConfigured,
         resourceTokenSecretConfigured,
         invoiceTokenSecretConfigured,
@@ -376,6 +421,30 @@ export async function createApp(options: CreateAppOptions = {}) {
 
   // 8. Auth Transactional Communications APIs
   app.use("/api/auth", authRoutes);
+
+  // 8.4. Staging-Only Admin Email Sink Inspection Endpoint (fail-closed 404 when staging is disabled)
+  app.get("/api/staging/emails", async (req, res) => {
+    if (!isStagingRuntime()) {
+      return res.status(404).json({ error: "API endpoint not found" });
+    }
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    const authHeader = String(req.headers.authorization || "");
+    const verified = verifyStagingJwt(authHeader);
+    if (!verified.valid || !verified.user) {
+      return res.status(401).json({ error: "Unauthorized", code: "STAGING_ADMIN_AUTH_REQUIRED" });
+    }
+    const isAdmin = Boolean(checkIsAdmin(verified.user));
+    if (!isAdmin) {
+      return res.status(403).json({ error: "Forbidden", code: "STAGING_ADMIN_REQUIRED" });
+    }
+    const limitParam = parseInt(String(req.query?.limit || "50"), 10);
+    const limit = Number.isFinite(limitParam) && limitParam > 0 ? Math.min(limitParam, 200) : 50;
+    const emails = getStagingEmailSinkRecords({ limit, includeAttachmentBuffers: false });
+    return res.status(200).json({ count: emails.length, emails });
+  });
+
+  // 8.5. Staging-Only Isolated PostgreSQL Adapter APIs (fail-closed 404 when disabled)
+  app.use("/api/staging", createStagingApiRouter());
 
   // 9. API 404 handler - prevents unhandled API requests from returning index.html
   app.all("/api/*", (_req, res) => {
@@ -416,6 +485,40 @@ export async function createApp(options: CreateAppOptions = {}) {
       next();
     });
 
+    // In staging, intercept direct *.html requests BEFORE vite.middlewares so raw static HTML
+    // files (e.g., /index.html, /contact/index.html, /academy/index.html) can never bypass
+    // staging HTML sanitization or window.__ENV__ injection.
+    app.use(async (req, res, next) => {
+      if (!isStagingRuntime() || (req.method !== "GET" && req.method !== "HEAD")) {
+        return next();
+      }
+      let decodedPath = req.path || "";
+      try {
+        decodedPath = decodeURIComponent(decodedPath);
+      } catch {
+        // Keep raw req.path if percent-encoding is malformed
+      }
+      if (!/\.html?$/i.test(decodedPath)) {
+        return next();
+      }
+      try {
+        const templatePath = path.resolve(process.cwd(), "index.html");
+        let template = fs.readFileSync(templatePath, "utf-8");
+        template = await vite.transformIndexHtml(req.originalUrl || req.url, template);
+        const canonicalPath = decodedPath.replace(/\/index\.html?$/i, "") || "/";
+        let finalHtml = injectSeoIntoHtml(template, canonicalPath);
+        finalHtml = finalizeHtmlDocument(finalHtml, false);
+        res.status(200).set({
+          "Content-Type": "text/html; charset=utf-8",
+          "X-Robots-Tag": "noindex, nofollow, noarchive",
+          "Cache-Control": "no-store, no-cache, must-revalidate",
+          "Pragma": "no-cache",
+        }).end(finalHtml);
+      } catch (e) {
+        next(e);
+      }
+    });
+
     app.use(vite.middlewares);
 
     // Guard: nonexistent XML files must return genuine HTTP 404 in development
@@ -428,6 +531,96 @@ export async function createApp(options: CreateAppOptions = {}) {
       next();
     });
 
+    const KNOWN_STATIC_SPA_PATHS = new Set([
+      "/",
+      "/index.html",
+      "/about",
+      "/learn",
+      "/courses",
+      "/academy",
+      "/frameworks",
+      "/insights",
+      "/articles",
+      "/blog",
+      "/videos",
+      "/watch",
+      "/resources",
+      "/resources/bundle-access",
+      "/bundle-access",
+      "/resources/thank-you",
+      "/resources/thank-you/paid",
+      "/paid-resource-thank-you",
+      "/meta_ad_campaign_bundle",
+      "/meta-ads-campaign-planner-bundle",
+      "/consultation",
+      "/business-growth-consultation",
+      "/consultation/confirmation",
+      "/speaking",
+      "/contact",
+      "/web",
+      "/web-services",
+      "/services",
+      "/services/modern-marketing",
+      "/terms",
+      "/terms-of-service",
+      "/consultation-terms",
+      "/privacy",
+      "/privacy-policy",
+      "/login",
+      "/signin",
+      "/register",
+      "/signup",
+      "/forgot-password",
+      "/reset-password",
+      "/auth/callback",
+      "/account",
+      "/profile",
+      "/billing",
+      "/invoices",
+      "/dashboard",
+      "/student-dashboard",
+      "/my-courses",
+      "/my-consultations",
+      "/saved",
+      "/saved-content",
+      "/bookmarks",
+      "/wishlist",
+      "/verify",
+      "/verify-certificate",
+      "/admin",
+      "/admin/login"
+    ]);
+
+    const KNOWN_DYNAMIC_SPA_PATTERNS = [
+      /^\/learn\/[^/]+$/,
+      /^\/learn\/[^/]+\/player$/,
+      /^\/courses\/[^/]+$/,
+      /^\/courses\/[^/]+\/player$/,
+      /^\/insights\/[^/]+$/,
+      /^\/articles\/[^/]+$/,
+      /^\/blog\/[^/]+$/,
+      /^\/videos\/[^/]+$/,
+      /^\/watch\/[^/]+$/,
+      /^\/frameworks\/[^/]+$/,
+      /^\/framework\/[^/]+$/,
+      /^\/resources\/bundle\/[^/]+$/,
+      /^\/bundle\/[^/]+$/,
+      /^\/resources\/thank-you(\/[^/]+)?$/,
+      /^\/resources\/[^/]+$/,
+      /^\/services\/[^/]+$/,
+      /^\/verify-certificate\/[^/]+$/,
+      /^\/verify\/[^/]+$/,
+      /^\/certificates\/[^/]+$/,
+      /^\/admin(\/.*)?$/,
+      /^\/dashboard(\/.*)?$/
+    ];
+
+    const isKnownSpaPath = (rawPath: string): boolean => {
+      const normalized = (rawPath || "/").replace(/\/index\.html?$/i, "").replace(/\/+$/, "") || "/";
+      if (KNOWN_STATIC_SPA_PATHS.has(normalized)) return true;
+      return KNOWN_DYNAMIC_SPA_PATTERNS.some((re) => re.test(normalized));
+    };
+
     app.get("*", async (req, res, next) => {
       if (req.path.startsWith("/api") || req.path.includes(".")) {
         return next();
@@ -437,13 +630,9 @@ export async function createApp(options: CreateAppOptions = {}) {
         let template = fs.readFileSync(templatePath, "utf-8");
         template = await vite.transformIndexHtml(req.originalUrl || req.url, template);
         let finalHtml = injectSeoIntoHtml(template, req.path);
-        const envScript = buildClientEnvScript(false);
-        if (finalHtml.includes("</head>")) {
-          finalHtml = finalHtml.replace("</head>", `${envScript}</head>`);
-        } else {
-          finalHtml = envScript + finalHtml;
-        }
-        res.status(200).set({
+        finalHtml = finalizeHtmlDocument(finalHtml, false);
+        const statusCode = isKnownSpaPath(req.path) ? 200 : 404;
+        res.status(statusCode).set({
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store, no-cache, must-revalidate",
           "Pragma": "no-cache",
@@ -460,9 +649,118 @@ export async function createApp(options: CreateAppOptions = {}) {
           : (fs.existsSync(path.join(process.cwd(), "index.html"))
               ? process.cwd()
               : path.join(__dirname, "..", "dist")));
-    const indexPath = path.join(distPath, "index.html");
+    const resolvedDistRoot = path.resolve(distPath);
+    const indexPath = path.join(resolvedDistRoot, "index.html");
 
-    app.use(express.static(distPath, { index: false, redirect: false }));
+    const KNOWN_STATIC_SPA_PATHS = new Set([
+      "/",
+      "/index.html",
+      "/about",
+      "/learn",
+      "/courses",
+      "/academy",
+      "/frameworks",
+      "/insights",
+      "/articles",
+      "/blog",
+      "/videos",
+      "/watch",
+      "/resources",
+      "/resources/bundle-access",
+      "/bundle-access",
+      "/resources/thank-you",
+      "/resources/thank-you/paid",
+      "/paid-resource-thank-you",
+      "/meta_ad_campaign_bundle",
+      "/meta-ads-campaign-planner-bundle",
+      "/consultation",
+      "/business-growth-consultation",
+      "/consultation/confirmation",
+      "/speaking",
+      "/contact",
+      "/web",
+      "/web-services",
+      "/services",
+      "/services/modern-marketing",
+      "/terms",
+      "/terms-of-service",
+      "/consultation-terms",
+      "/privacy",
+      "/privacy-policy",
+      "/login",
+      "/signin",
+      "/register",
+      "/signup",
+      "/forgot-password",
+      "/reset-password",
+      "/auth/callback",
+      "/account",
+      "/profile",
+      "/billing",
+      "/invoices",
+      "/dashboard",
+      "/student-dashboard",
+      "/my-courses",
+      "/my-consultations",
+      "/saved",
+      "/saved-content",
+      "/bookmarks",
+      "/wishlist",
+      "/verify",
+      "/verify-certificate",
+      "/admin",
+      "/admin/login"
+    ]);
+
+    const KNOWN_DYNAMIC_SPA_PATTERNS = [
+      /^\/learn\/[^/]+$/,
+      /^\/learn\/[^/]+\/player$/,
+      /^\/courses\/[^/]+$/,
+      /^\/courses\/[^/]+\/player$/,
+      /^\/insights\/[^/]+$/,
+      /^\/articles\/[^/]+$/,
+      /^\/blog\/[^/]+$/,
+      /^\/videos\/[^/]+$/,
+      /^\/watch\/[^/]+$/,
+      /^\/frameworks\/[^/]+$/,
+      /^\/framework\/[^/]+$/,
+      /^\/resources\/bundle\/[^/]+$/,
+      /^\/bundle\/[^/]+$/,
+      /^\/resources\/thank-you(\/[^/]+)?$/,
+      /^\/resources\/[^/]+$/,
+      /^\/services\/[^/]+$/,
+      /^\/verify-certificate\/[^/]+$/,
+      /^\/verify\/[^/]+$/,
+      /^\/certificates\/[^/]+$/,
+      /^\/admin(\/.*)?$/,
+      /^\/dashboard(\/.*)?$/
+    ];
+
+    const isKnownSpaPath = (rawPath: string): boolean => {
+      const normalized = (rawPath || "/").replace(/\/index\.html?$/i, "").replace(/\/+$/, "") || "/";
+      if (KNOWN_STATIC_SPA_PATHS.has(normalized)) return true;
+      return KNOWN_DYNAMIC_SPA_PATTERNS.some((re) => re.test(normalized));
+    };
+
+    const staticAssetMiddleware = express.static(resolvedDistRoot, { index: false, redirect: false });
+
+    // In staging, direct requests to *.html / *.htm files (e.g. /index.html, /contact/index.html,
+    // /academy/index.html) MUST bypass express.static so every staging HTML document passes through
+    // sanitizeHtmlForStaging() and buildClientEnvScript(). Production behavior remains untouched.
+    app.use((req, res, next) => {
+      if (isStagingRuntime()) {
+        let decodedPath = req.path || "";
+        try {
+          decodedPath = decodeURIComponent(decodedPath);
+        } catch {
+          // Keep raw req.path
+        }
+        if (/\.html?$/i.test(decodedPath)) {
+          return next();
+        }
+      }
+      return staticAssetMiddleware(req, res, next);
+    });
 
     // Guard: nonexistent XML files must return genuine HTTP 404, never fall through to HTML SPA
     app.use((req, res, next) => {
@@ -481,26 +779,60 @@ export async function createApp(options: CreateAppOptions = {}) {
           return res.status(200).send("<!doctype html><html><head><title>Loading...</title></head><body>Application is starting up...</body></html>");
         }
 
-        const cleanSubdir = req.path.replace(/^\/+/, "").replace(/\/+$/, "");
-        const specificHtmlPath = cleanSubdir ? path.join(distPath, cleanSubdir, "index.html") : indexPath;
-
-        let html = fs.existsSync(specificHtmlPath)
-          ? fs.readFileSync(specificHtmlPath, "utf8")
-          : fs.readFileSync(indexPath, "utf8");
-
-        html = injectSeoIntoHtml(html, req.path);
-        const envScript = buildClientEnvScript(true);
-
-        if (html.includes("</head>")) {
-          html = html.replace("</head>", `${envScript}</head>`);
-        } else {
-          html = envScript + html;
+        let decodedPath = req.path || "/";
+        try {
+          decodedPath = decodeURIComponent(decodedPath);
+        } catch {
+          // Keep raw req.path
         }
 
+        let targetHtmlPath = indexPath;
+        let seoRoutePath = req.path;
+        let specificStaticHtmlMatched = false;
+
+        if (isStagingRuntime() && /\.html?$/i.test(decodedPath)) {
+          const relHtmlPath = decodedPath.replace(/^\/+/, "");
+          const candidatePath = path.resolve(resolvedDistRoot, relHtmlPath);
+          const isInsideDist =
+            candidatePath === resolvedDistRoot ||
+            candidatePath.startsWith(resolvedDistRoot + path.sep);
+          if (isInsideDist && fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile()) {
+            targetHtmlPath = candidatePath;
+            specificStaticHtmlMatched = true;
+          }
+          seoRoutePath = decodedPath.replace(/\/index\.html?$/i, "") || "/";
+        } else {
+          const cleanSubdir = req.path.replace(/^\/+/, "").replace(/\/+$/, "");
+          const specificHtmlPath = cleanSubdir
+            ? path.resolve(resolvedDistRoot, cleanSubdir, "index.html")
+            : indexPath;
+          const isInsideDist =
+            specificHtmlPath === resolvedDistRoot ||
+            specificHtmlPath.startsWith(resolvedDistRoot + path.sep);
+          if (isInsideDist && fs.existsSync(specificHtmlPath) && fs.statSync(specificHtmlPath).isFile()) {
+            targetHtmlPath = specificHtmlPath;
+            if (cleanSubdir) specificStaticHtmlMatched = true;
+          }
+        }
+
+        let html = fs.readFileSync(targetHtmlPath, "utf8");
+        html = injectSeoIntoHtml(html, seoRoutePath);
+        html = finalizeHtmlDocument(html, true);
+
+        const statusCode = specificStaticHtmlMatched || isKnownSpaPath(seoRoutePath) ? 200 : 404;
+        res.status(statusCode);
         res.setHeader("Content-Type", "text/html; charset=utf-8");
+        if (isStagingRuntime()) {
+          res.setHeader("X-Robots-Tag", "noindex, nofollow, noarchive");
+        }
         res.send(html);
       } catch (_err) {
         if (fs.existsSync(indexPath)) {
+          if (isStagingRuntime()) {
+            const fallbackHtml = finalizeHtmlDocument(fs.readFileSync(indexPath, "utf8"), true);
+            res.setHeader("Content-Type", "text/html; charset=utf-8");
+            return res.send(fallbackHtml);
+          }
           res.sendFile(indexPath);
         } else {
           res.status(200).send("<!doctype html><html><head><title>Loading...</title></head><body>Application is starting up...</body></html>");

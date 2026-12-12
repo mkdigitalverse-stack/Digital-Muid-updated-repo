@@ -1,7 +1,10 @@
 import path from "path";
 
 const REDIRECT_MAP = {
-  "/meta-ads-campaign-planner-bundle": "/meta_ad_campaign_bundle",
+  "/meta-ads-campaign-planner-bundle": "/resources/bundle/meta-ads-campaign-planner-bundle",
+  "/meta-ads-campaign-planner-bundle/": "/resources/bundle/meta-ads-campaign-planner-bundle",
+  "/meta_ad_campaign_bundle": "/resources/bundle/meta-ads-campaign-planner-bundle",
+  "/meta_ad_campaign_bundle/": "/resources/bundle/meta-ads-campaign-planner-bundle",
   "/services-3": "/services",
   "/services-3/": "/services",
   "/services-3/social-media-marketing": "/services/modern-marketing",
@@ -12,6 +15,10 @@ const REDIRECT_MAP = {
   "/courses/complete-meta-ads-mastery-course-why-its-essential-to-start-early-in-your-career/": "/learn/meta-ads-mastery",
   "/terms-conditions": "/terms",
   "/terms-conditions/": "/terms",
+  "/terms-of-service": "/terms",
+  "/terms-of-service/": "/terms",
+  "/privacy-policy": "/privacy",
+  "/privacy-policy/": "/privacy",
   "/consultation": "/business-growth-consultation",
   "/consultation/": "/business-growth-consultation",
   "/courses": "/learn",

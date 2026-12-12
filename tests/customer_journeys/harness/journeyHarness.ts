@@ -192,6 +192,7 @@ export function createJourneyHarness() {
     ],
     bookings: [] as any[],
     consultation_order_drafts: [] as any[],
+    consultation_reservations: [] as any[],
     course_enrollments: [] as any[],
     resource_purchases: [] as any[],
     payments: [] as any[],
@@ -547,6 +548,34 @@ export function createJourneyHarness() {
         };
       }
 
+      if (fnName === "acquire_consultation_reservation") {
+        const { p_order_id, p_consultation_id, p_slot_start, p_slot_end, p_ttl_seconds } = args;
+        const startMs = Date.parse(p_slot_start);
+        const endMs = Date.parse(p_slot_end);
+        const nowMs = Date.now();
+        for (const r of state.consultation_reservations) {
+          if (r.consultation_id === (p_consultation_id || "primary_consultation") && r.status === "reserved" && Date.parse(r.expires_at) <= nowMs) {
+            r.status = "expired";
+          }
+        }
+        const overlap = state.consultation_reservations.find(
+          (r) => r.consultation_id === (p_consultation_id || "primary_consultation") && r.status === "reserved" && Date.parse(r.expires_at) > nowMs && r.order_id !== p_order_id && Date.parse(r.slot_start) < endMs && Date.parse(r.slot_end) > startMs
+        );
+        if (overlap) {
+          return { data: { success: false, code: "SLOT_ALREADY_OCCUPIED", error: "Slot reserved" }, error: null };
+        }
+        const row = {
+          id: crypto.randomUUID(),
+          order_id: p_order_id,
+          consultation_id: p_consultation_id || "primary_consultation",
+          slot_start: p_slot_start,
+          slot_end: p_slot_end,
+          status: "reserved",
+          expires_at: new Date(nowMs + (p_ttl_seconds || 900) * 1000).toISOString()
+        };
+        state.consultation_reservations.push(row);
+        return { data: { success: true, id: row.id, order_id: row.order_id, expires_at: row.expires_at }, error: null };
+      }
       if (fnName === "fulfill_consultation_payment") {
         const { p_user_id, p_order_id, p_payment_id, p_amount, p_currency, p_booking_details } = args;
         const existingPay = state.payments.find((p) => p.razorpay_payment_id === p_payment_id);

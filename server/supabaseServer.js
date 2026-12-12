@@ -1,4 +1,9 @@
 import { createClient } from "@supabase/supabase-js";
+import {
+  isStagingPgAdapterEnabled,
+  getSharedStagingServiceAdapter,
+  verifyStagingJwt
+} from "./pgStagingAdapter.js";
 
 /**
  * UUID v4 validation regex
@@ -44,6 +49,7 @@ function getValidServerUrl() {
  */
 export function isSupabaseServerConfigured() {
   if (mockSupabaseServerClient) return true;
+  if (isStagingPgAdapterEnabled()) return true;
   const url = getValidServerUrl();
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   return Boolean(url && serviceRoleKey);
@@ -57,6 +63,9 @@ export function isSupabaseServerConfigured() {
  */
 export function getSupabaseServerClient() {
   if (mockSupabaseServerClient) return mockSupabaseServerClient;
+  if (isStagingPgAdapterEnabled()) {
+    return getSharedStagingServiceAdapter();
+  }
 
   const url = getValidServerUrl();
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -73,6 +82,9 @@ export function getSupabaseServerClient() {
           autoRefreshToken: false,
         },
       });
+      if (supabaseServerInstance && typeof supabaseServerInstance === "object") {
+        supabaseServerInstance.enableEmailLeaseRpc = true;
+      }
     } catch {
       return null;
     }
@@ -104,6 +116,14 @@ export async function verifySupabaseToken(token) {
       return { user: null, error: error || new Error("User session invalid or expired") };
     }
     return { user: data.user, error: null };
+  }
+
+  if (isStagingPgAdapterEnabled()) {
+    const verified = verifyStagingJwt(cleanToken);
+    if (!verified.valid || !verified.user) {
+      return { user: null, error: new Error(verified.error || "User session invalid or expired") };
+    }
+    return { user: verified.user, error: null };
   }
 
   const url = getValidServerUrl();
@@ -145,6 +165,9 @@ export async function verifySupabaseToken(token) {
  */
 export function getSupabaseDbClient(userToken = null) {
   if (mockSupabaseServerClient) return mockSupabaseServerClient;
+  if (isStagingPgAdapterEnabled()) {
+    return getSharedStagingServiceAdapter();
+  }
 
   // 1. If service role key is available, use privileged client
   const serviceClient = getSupabaseServerClient();

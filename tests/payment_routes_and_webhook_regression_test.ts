@@ -158,6 +158,7 @@ function createHarness() {
     enrollments: [] as any[],
     bookings: [] as any[],
     consultation_order_drafts: [] as any[],
+    consultation_reservations: [] as any[],
     resource_purchases: [] as any[],
     payments: [] as any[],
     leads: [] as any[],
@@ -675,6 +676,34 @@ function createHarness() {
         };
       }
 
+      if (fnName === "acquire_consultation_reservation") {
+        const { p_order_id, p_consultation_id, p_slot_start, p_slot_end, p_ttl_seconds } = args;
+        const startMs = Date.parse(p_slot_start);
+        const endMs = Date.parse(p_slot_end);
+        const nowMs = Date.now();
+        for (const r of state.consultation_reservations) {
+          if (r.consultation_id === (p_consultation_id || "primary_consultation") && r.status === "reserved" && Date.parse(r.expires_at) <= nowMs) {
+            r.status = "expired";
+          }
+        }
+        const overlap = state.consultation_reservations.find(
+          (r) => r.consultation_id === (p_consultation_id || "primary_consultation") && r.status === "reserved" && Date.parse(r.expires_at) > nowMs && r.order_id !== p_order_id && Date.parse(r.slot_start) < endMs && Date.parse(r.slot_end) > startMs
+        );
+        if (overlap) {
+          return { data: { success: false, code: "SLOT_ALREADY_OCCUPIED", error: "Slot reserved" }, error: null };
+        }
+        const row = {
+          id: `res_${state.consultation_reservations.length + 1}`,
+          order_id: p_order_id,
+          consultation_id: p_consultation_id || "primary_consultation",
+          slot_start: p_slot_start,
+          slot_end: p_slot_end,
+          status: "reserved",
+          expires_at: new Date(nowMs + (p_ttl_seconds || 900) * 1000).toISOString()
+        };
+        state.consultation_reservations.push(row);
+        return { data: { success: true, id: row.id, order_id: row.order_id, expires_at: row.expires_at }, error: null };
+      }
       if (fnName === "fulfill_consultation_payment") {
         const existingPayment = state.payments.find(
           (p) => p.razorpay_payment_id === args.p_payment_id
@@ -3165,7 +3194,7 @@ async function runTests() {
             primaryChallenge: "Testing mandatory draft persistence",
             desiredOutcome: "Order must not be returned when draft fails",
             date: "2026-12-28",
-            time: "14:00"
+            time: "11:45"
           }
         }
       );
@@ -3194,7 +3223,7 @@ async function runTests() {
             primaryChallenge: "Testing DB write timeout",
             desiredOutcome: "Order must not be returned when draft write times out",
             date: "2026-12-28",
-            time: "16:00"
+            time: "15:30"
           }
         }
       );
@@ -4544,7 +4573,7 @@ async function runTests() {
           primaryChallenge: "Authoritative saved challenge text",
           desiredOutcome: "Authoritative saved desired outcome",
           date: "2026-12-28",
-          time: "14:00"
+          time: "12:30"
         }
       });
       assert.equal(createRes.status, 200);
@@ -4584,7 +4613,7 @@ async function runTests() {
       assert.equal(savedBooking.customer_email, "saved.draft@brand.in");
       assert.equal(savedBooking.business_name, "Saved Draft Co");
       assert.equal(savedBooking.booking_date, "2026-12-28");
-      assert.equal(savedBooking.booking_time, "14:00");
+      assert.equal(savedBooking.booking_time, "12:30");
       assert.equal(savedBooking.primary_challenge, "Authoritative saved challenge text");
       assert.equal(savedBooking.desired_outcome, "Authoritative saved desired outcome");
     });
@@ -4682,7 +4711,7 @@ async function runTests() {
           primaryChallenge: "Concurrent race safety verification",
           desiredOutcome: "Idempotent single booking creation",
           date: "2026-12-29",
-          time: "16:00"
+          time: "16:15"
         }
       });
       assert.equal(createRes.status, 200);
@@ -4736,7 +4765,7 @@ async function runTests() {
           customerName: "Draft Sync Fail Client",
           customerEmail: "syncfail@brand.in",
           date: "2026-12-29",
-          time: "17:30"
+          time: "17:45"
         }
       });
       assert.equal(createRes.status, 200);
@@ -4864,7 +4893,7 @@ async function runTests() {
           customerName: "Missing RPC Client",
           customerEmail: "missingrpc@brand.in",
           date: "2026-12-30",
-          time: "12:00"
+          time: "11:45"
         }
       });
       assert.equal(createRes.status, 200);
@@ -5008,6 +5037,19 @@ async function runTests() {
       const badSigRes = await postWebhook(server.baseUrl, refundProcessedPayload, "invalid_signature_hex");
       assert.equal(badSigRes.status, 400);
       assert.equal(badSigRes.body.error, "Invalid webhook signature.");
+    });
+
+    await test("14o. Private paid-resources bucket signing, legacy resources fallback, and safe token download fallback verification", async () => {
+      const bundleGetRes = await fetch(`${server.baseUrl}/api/payments/bundle-files?bundleId=meta-ads-campaign-planner-bundle`);
+      assert.ok(bundleGetRes.status === 403 || bundleGetRes.status === 404);
+
+      const paidResCheck = await postJson(
+        server.baseUrl,
+        "/api/payments/get-resource-download-url",
+        { resourceId: "meta-ads-campaign-planner-workbook" }
+      );
+      assert.ok(paidResCheck.status === 403 || paidResCheck.status === 404);
+      assert.equal(paidResCheck.body.success, false);
     });
   } finally {
     await server.close();

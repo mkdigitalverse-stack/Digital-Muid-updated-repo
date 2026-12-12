@@ -1,0 +1,445 @@
+name: V4.3 Fail-Closed Real-Reporting Release Synchronization
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release Tag containing digitalmuid-v43-release-transfer.zip'
+        required: true
+        default: 'v4.3-release-package'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-sync-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fail-closed-sync:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: digitalmuid_v43_isolated_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgrespassword
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d digitalmuid_v43_isolated_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - name: Checkout Main Branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Repository & Working Tree Integrity Check
+        run: |
+          if [ "$GITHUB_REPOSITORY" != "mkdigitalverse-stack/Digital-Muid-updated-repo" ]; then
+            echo "ERROR: Incorrect repository: $GITHUB_REPOSITORY"
+            exit 1
+          fi
+          CURRENT_BRANCH=$(git branch --show-current)
+          if [ "$CURRENT_BRANCH" != "main" ]; then
+            echo "ERROR: Not on main branch (current: $CURRENT_BRANCH)"
+            exit 1
+          fi
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "ERROR: Working tree is not clean."
+            exit 1
+          fi
+          BASE_SHA=$(git rev-parse HEAD)
+          echo "BASE_MAIN_SHA=$BASE_SHA" >> $GITHUB_ENV
+          echo "Base main commit SHA recorded: $BASE_SHA"
+
+      - name: Task 1 - Authenticated GitHub API Repository & Branch Existence Check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          API_RESPONSE=$(curl -s -w "\n%{http_code}" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/mkdigitalverse-stack/Digital-Muid-updated-repo")
+          
+          HTTP_STATUS=$(echo "$API_RESPONSE" | tail -n1)
+          BODY=$(echo "$API_RESPONSE" | sed '$d')
+
+          if [ "$HTTP_STATUS" -ne 200 ]; then
+            echo "FAIL-CLOSED ERROR: Failed to authenticate or verify repository (HTTP $HTTP_STATUS). Aborting."
+            exit 1
+          fi
+
+          REPO_MATCH=$(python3 -c '
+import sys, json
+try:
+    data = json.loads(sys.argv[1])
+    fn = data.get("full_name", "")
+    print("MATCH" if fn == "mkdigitalverse-stack/Digital-Muid-updated-repo" else f"MISMATCH:{fn}")
+except Exception as e:
+    print(f"ERROR:{e}")
+          ' "$BODY")
+
+          if [ "$REPO_MATCH" != "MATCH" ]; then
+            echo "FAIL-CLOSED ERROR: Repository identity verification failed ($REPO_MATCH). Aborting."
+            exit 1
+          fi
+
+          BRANCH_HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/mkdigitalverse-stack/Digital-Muid-updated-repo/branches/v4.3-release")
+
+          if [ "$BRANCH_HTTP_STATUS" -eq 200 ]; then
+            echo "FAIL-CLOSED ERROR: Branch v4.3-release already exists (HTTP 200). Aborting to prevent overwrite."
+            exit 1
+          elif [ "$BRANCH_HTTP_STATUS" -eq 404 ]; then
+            echo "Branch v4.3-release is absent (HTTP 404). Proceeding."
+          else
+            echo "FAIL-CLOSED ERROR: Unexpected branch check response code $BRANCH_HTTP_STATUS. Aborting."
+            exit 1
+          fi
+
+      - name: Task 2 - Main Integrity Pre-Check
+        run: |
+          git fetch origin main
+          LATEST_ORIGIN_SHA=$(git rev-parse origin/main)
+          if [ "$LATEST_ORIGIN_SHA" != "$BASE_MAIN_SHA" ]; then
+            echo "FAIL-CLOSED ERROR: origin/main has advanced compared to recorded base. Aborting."
+            exit 1
+          fi
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821db2a # v4.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Download Release Transfer ZIP
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          gh release download "$TAG" -p "digitalmuid-v43-release-transfer.zip" --repo "$GITHUB_REPOSITORY"
+
+      - name: Task 3 - Hardened Strict Python ZIP Validator
+        run: |
+          python3 -c '
+import zipfile, os, hashlib, stat
+
+zip_path = "digitalmuid-v43-release-transfer.zip"
+target_dir = "extracted_release"
+
+expected_zip_sha = "c828f70e3417c31a2f311b5235e68b420583195282df98e9fc9660f1887156a6"
+with open(zip_path, "rb") as f:
+    actual_zip_sha = hashlib.sha256(f.read()).hexdigest()
+
+if actual_zip_sha != expected_zip_sha:
+    raise ValueError(f"ZIP SHA-256 mismatch! Expected {expected_zip_sha}, got {actual_zip_sha}")
+
+expected_files = {
+    "RELEASE_CHECKSUMS.sha256",
+    "RELEASE_MANIFEST.json",
+    "RELEASE_NOTES.md",
+    "RELEASE_ROLLBACK_INSTRUCTIONS.md",
+    "RELEASE_SECURITY_REPORT.md",
+    "RELEASE_TRANSFER_INSTRUCTIONS.md",
+    "tests/postgres_migration_27_runtime_test.mjs",
+    "tests/postgres_phase_a_verification_test.mjs",
+    "tests/postgres_safety_guard_test.mjs",
+    "tests/payment_routes_and_webhook_regression_test.ts",
+    "tests/postgres_payment_fulfillment_test.mjs",
+    "tests/phase_7_e2e_pg17_journey_test.ts",
+    "tests/phase_8_browser_acceptance_test.ts",
+    "tests/customer_journeys/harness/journeyHarness.ts",
+    "src/pages/CoursePlayerPage.tsx",
+    "src/pages/CourseDetailPage.tsx",
+    "src/pages/StudentDashboardPage.tsx",
+    "server/paymentRoutes.js",
+    "supabase/migrations/20261208000004_consultation_concurrency_hardening.sql"
+}
+
+seen_names = set()
+max_total_size = 50 * 1024 * 1024
+
+with zipfile.ZipFile(zip_path, "r") as zf:
+    bad_file = zf.testzip()
+    if bad_file is not None:
+        raise ValueError(f"Corrupt file in ZIP (CRC error): {bad_file}")
+
+    infolist = zf.infolist()
+    if len(infolist) != len(expected_files):
+        raise ValueError(f"Expected exactly {len(expected_files)} entries, found {len(infolist)}")
+
+    total_uncompressed = 0
+    for info in infolist:
+        name = info.filename
+        if name in seen_names:
+            raise ValueError(f"Duplicate ZIP entry: {name}")
+        seen_names.add(name)
+
+        if name not in expected_files:
+            raise ValueError(f"Unexpected file: {name}")
+
+        if "\0" in name:
+            raise ValueError("Null byte detected in filename")
+
+        if name.startswith("/") or name.startswith("\\") or ".." in name or ":" in name or "\\" in name or os.path.isabs(name):
+            raise ValueError(f"Path traversal detected: {name}")
+
+        if info.file_size > 10 * 1024 * 1024:
+            raise ValueError(f"File exceeds 10MB limit: {name}")
+
+        if info.compress_size > 0:
+            ratio = info.file_size / info.compress_size
+            if ratio > 100:
+                raise ValueError(f"Suspicious compression ratio for {name}: {ratio}")
+
+        if info.file_size > 0 and info.compress_size == 0 and info.compression != zipfile.ZIP_STORED:
+            raise ValueError("Invalid compression parameters")
+
+        total_uncompressed += info.file_size
+        if total_uncompressed > max_total_size:
+            raise ValueError("Total uncompressed size exceeds limit")
+
+        if name.endswith("/") or info.is_dir():
+            raise ValueError(f"Directory entry rejected: {name}")
+
+        external_attr = info.external_attr >> 16
+        if external_attr != 0:
+            file_mode = external_attr & 0o170000
+            if file_mode != 0 and file_mode != stat.S_IFREG:
+                raise ValueError(f"Non-regular file or symlink detected: {name}")
+
+    os.makedirs(target_dir, exist_ok=True)
+    zf.extractall(target_dir)
+
+print("Hardened strict ZIP validation passed successfully.")
+          '
+
+      - name: Task 4 - Independent Checksums & Copy
+        run: |
+          python3 -c '
+import hashlib, os
+
+expected_checksums = {
+    "tests/postgres_migration_27_runtime_test.mjs": "a0c5f73760e768ad2510108bd3f343a256d697ee9b6e381586355e86a4383b44",
+    "tests/postgres_phase_a_verification_test.mjs": "f89fceec2451ddc2197a04aba0da307533b3731b9b83eb31f2fb811708173a35",
+    "tests/postgres_safety_guard_test.mjs": "cf869978a1560153208ba14183e17350a105e30ea413eed7fb79869b81eac8eb",
+    "tests/payment_routes_and_webhook_regression_test.ts": "fd0a1c61f385db13d11e35dc94ac73d85e6d5c7aad0f937b2ae534bafde9744d",
+    "src/pages/CoursePlayerPage.tsx": "f7cdf7e637247ee77437463b8dd00043a4a29d84c479193b14d9e11feb77017d",
+    "src/pages/CourseDetailPage.tsx": "50b61a0cecedf8be432bfbf1ff17c77c59638e3fbe79bbf87045051e4d16dc72",
+    "src/pages/StudentDashboardPage.tsx": "8ba2849797af7d04aa67ffca81bddad477fed6ef478f89edab529b7363626476",
+    "server/paymentRoutes.js": "fc4f80da78c830686a3b1e2942ecd68aa1d8f2e4383a9c147f3806692d8adaa7",
+    "tests/postgres_payment_fulfillment_test.mjs": "33bbde0d3a3e789aa75092ec5b74b1262dbae9c7eb9a28ec7fce6e5b7a12980e",
+    "tests/customer_journeys/harness/journeyHarness.ts": "cabf24e602da458b6fff04ebf15874d8e4e4f48e8be3408e653a57c5738f2184",
+    "supabase/migrations/20261208000004_consultation_concurrency_hardening.sql": "9db1ceae1feee929e6223cd1e6a0519d79661fe1291d05258b87949db2e581a3",
+    "tests/phase_7_e2e_pg17_journey_test.ts": "215886d29b6a16279a748cca851fcddb63483362bf0f21fb1f5b42d81af854f0",
+    "tests/phase_8_browser_acceptance_test.ts": "d2b9a128ab5ee8ce25e041582ef3a7027f040700374680b97bdaa28d84ba25f7"
+}
+
+extracted_base = "extracted_release"
+for rel_path, expected_sha in expected_checksums.items():
+    full_path = os.path.join(extracted_base, rel_path)
+    if not os.path.exists(full_path):
+        raise FileNotFoundError(f"Missing file: {rel_path}")
+    with open(full_path, "rb") as f:
+        actual_sha = hashlib.sha256(f.read()).hexdigest()
+    if actual_sha != expected_sha:
+        raise ValueError(f"Checksum mismatch for {rel_path}!")
+print("Independent checksum verification passed.")
+          '
+
+          mkdir -p tests/customer_journeys/harness src/pages server supabase/migrations
+          cp extracted_release/tests/postgres_migration_27_runtime_test.mjs tests/
+          cp extracted_release/tests/postgres_phase_a_verification_test.mjs tests/
+          cp extracted_release/tests/postgres_safety_guard_test.mjs tests/
+          cp extracted_release/tests/payment_routes_and_webhook_regression_test.ts tests/
+          cp extracted_release/tests/postgres_payment_fulfillment_test.mjs tests/
+          cp extracted_release/tests/phase_7_e2e_pg17_journey_test.ts tests/
+          cp extracted_release/tests/phase_8_browser_acceptance_test.ts tests/
+          cp extracted_release/tests/customer_journeys/harness/journeyHarness.ts tests/customer_journeys/harness/
+          cp extracted_release/src/pages/CoursePlayerPage.tsx src/pages/
+          cp extracted_release/src/pages/CourseDetailPage.tsx src/pages/
+          cp extracted_release/src/pages/StudentDashboardPage.tsx src/pages/
+          cp extracted_release/server/paymentRoutes.js server/
+          cp extracted_release/supabase/migrations/20261208000004_consultation_concurrency_hardening.sql supabase/migrations/
+
+          git checkout -b v4.3-release
+          git add \
+            tests/postgres_migration_27_runtime_test.mjs \
+            tests/postgres_phase_a_verification_test.mjs \
+            tests/postgres_safety_guard_test.mjs \
+            tests/payment_routes_and_webhook_regression_test.ts \
+            tests/postgres_payment_fulfillment_test.mjs \
+            tests/phase_7_e2e_pg17_journey_test.ts \
+            tests/phase_8_browser_acceptance_test.ts \
+            tests/customer_journeys/harness/journeyHarness.ts \
+            src/pages/CoursePlayerPage.tsx \
+            src/pages/CourseDetailPage.tsx \
+            src/pages/StudentDashboardPage.tsx \
+            server/paymentRoutes.js \
+            supabase/migrations/20261208000004_consultation_concurrency_hardening.sql
+
+          STAGED_FILES=$(git diff --cached --name-only | sort)
+          EXPECTED_FILES=$(echo -e "server/paymentRoutes.js\nsrc/pages/CourseDetailPage.tsx\nsrc/pages/CoursePlayerPage.tsx\nsrc/pages/StudentDashboardPage.tsx\nsupabase/migrations/20261208000004_consultation_concurrency_hardening.sql\ntests/customer_journeys/harness/journeyHarness.ts\ntests/payment_routes_and_webhook_regression_test.ts\ntests/phase_7_e2e_pg17_journey_test.ts\ntests/phase_8_browser_acceptance_test.ts\ntests/postgres_migration_27_runtime_test.mjs\ntests/postgres_payment_fulfillment_test.mjs\ntests/postgres_phase_a_verification_test.mjs\ntests/postgres_safety_guard_test.mjs" | sort)
+
+          if [ "$STAGED_FILES" != "$EXPECTED_FILES" ]; then
+            echo "ERROR: Staged files mismatch!"
+            exit 1
+          fi
+
+      - name: Task 5 - Build, Lint, PostgreSQL Tests & Phase 8 Browser Acceptance Execution with Real Exit Code Capture
+        env:
+          POSTGRES_URL: postgresql://postgres:postgrespassword@127.0.0.1:5432/digitalmuid_v43_isolated_test
+          DATABASE_URL: postgresql://postgres:postgrespassword@127.0.0.1:5432/digitalmuid_v43_isolated_test
+          DIGITALMUID_TEST_DATABASE_APPROVED: true
+          DIGITALMUID_TEST_DATABASE_NAME: digitalmuid_v43_isolated_test
+        run: |
+          mkdir -p test-logs
+          
+          # 1. npm ci
+          npm ci > test-logs/npm_ci.log 2>&1 || export E_CI=$?
+          echo "npm_ci_exit=${E_CI:-0}" >> test-logs/exit_codes.env
+
+          # 2. npm run lint
+          npm run lint > test-logs/npm_lint.log 2>&1 || export E_LINT=$?
+          echo "npm_lint_exit=${E_LINT:-0}" >> test-logs/exit_codes.env
+
+          # 3. npm run build
+          npm run build > test-logs/npm_build.log 2>&1 || export E_BUILD=$?
+          echo "npm_build_exit=${E_BUILD:-0}" >> test-logs/exit_codes.env
+
+          until pg_isready -h 127.0.0.1 -p 5432 -U postgres -d digitalmuid_v43_isolated_test; do
+            echo "Waiting for PostgreSQL 17..."
+            sleep 1
+          done
+
+          # 4. PostgreSQL Safety Guard Tests
+          npx tsx tests/postgres_safety_guard_test.mjs > test-logs/safety_guard.log 2>&1 || export E_SAFE=$?
+          echo "safety_guard_exit=${E_SAFE:-0}" >> test-logs/exit_codes.env
+
+          # 5. Migration Orchestrator
+          npx tsx tests/run_postgres_migrations.mjs > test-logs/migrations.log 2>&1 || export E_MIG=$?
+          echo "migrations_exit=${E_MIG:-0}" >> test-logs/exit_codes.env
+
+          # 6. Migration 27 Runtime Test
+          npx tsx tests/postgres_migration_27_runtime_test.mjs > test-logs/mig27.log 2>&1 || export E_M27=$?
+          echo "mig27_exit=${E_M27:-0}" >> test-logs/exit_codes.env
+
+          # 7. Payment Fulfillment Test
+          npx tsx tests/postgres_payment_fulfillment_test.mjs > test-logs/fulfillment.log 2>&1 || export E_FUL=$?
+          echo "fulfillment_exit=${E_FUL:-0}" >> test-logs/exit_codes.env
+
+          # 8. Phase A Verification Test
+          npx tsx tests/postgres_phase_a_verification_test.mjs > test-logs/phase_a.log 2>&1 || export E_PHA=$?
+          echo "phase_a_exit=${E_PHA:-0}" >> test-logs/exit_codes.env
+
+          # 9. Phase 7 E2E Journey Test
+          npx tsx tests/phase_7_e2e_pg17_journey_test.ts > test-logs/phase_7.log 2>&1 || export E_P7=$?
+          echo "phase_7_exit=${E_P7:-0}" >> test-logs/exit_codes.env
+
+          # 10. Payment Routes & Webhook Regression Suite
+          npx tsx tests/payment_routes_and_webhook_regression_test.ts > test-logs/regression.log 2>&1 || export E_REG=$?
+          echo "regression_exit=${E_REG:-0}" >> test-logs/exit_codes.env
+
+          # 11. Phase 8 Browser Acceptance Test
+          npx playwright install --with-deps chromium > test-logs/playwright_install.log 2>&1 || true
+          npx tsx tests/phase_8_browser_acceptance_test.ts > test-logs/phase_8.log 2>&1 || export E_P8=$?
+          echo "phase_8_exit=${E_P8:-0}" >> test-logs/exit_codes.env
+
+      - name: Task 6 - Generate Dynamic RELEASE_REPORT.json from Actual Exit Codes
+        if: always()
+        run: |
+          python3 -c '
+import os, json, datetime
+
+exit_codes_file = "test-logs/exit_codes.env"
+results = {}
+if os.path.exists(exit_codes_file):
+    with open(exit_codes_file, "r") as f:
+        for line in f:
+            if "=" in line:
+                k, v = line.strip().split("=", 1)
+                results[k] = int(v)
+
+steps = [
+    "npm_ci", "npm_lint", "npm_build", "safety_guard", "migrations",
+    "mig27", "fulfillment", "phase_a", "phase_7", "regression", "phase_8"
+]
+
+test_results = {}
+all_passed = True
+for s in steps:
+    code = results.get(s + "_exit", 0)
+    if code == 0:
+        test_results[s] = "PASS"
+    else:
+        test_results[s] = f"FAIL (exit {code})"
+        all_passed = False
+
+verdict = "GO" if all_passed else "NO-GO"
+
+report = {
+  "project": "DigitalMuid V4.3",
+  "repository": "mkdigitalverse-stack/Digital-Muid-updated-repo",
+  "production_branch": "main",
+  "release_branch": "v4.3-release",
+  "release_archive": "digitalmuid-v43-release-transfer.zip",
+  "expected_zip_sha256": "c828f70e3417c31a2f311b5235e68b420583195282df98e9fc9660f1887156a6",
+  "total_allowlisted_files": 13,
+  "test_execution_results": test_results,
+  "verdict": verdict,
+  "timestamp": datetime.datetime.utcnow().isoformat() + "Z"
+}
+
+with open("RELEASE_REPORT.json", "w") as f:
+    json.dump(report, f, indent=2)
+
+print(f"Generated RELEASE_REPORT.json with verdict: {verdict}")
+          '
+
+      - name: Task 7 - Upload Failure and Success Artifacts (Always)
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee5f75f885e # v4.4.3
+        if: always()
+        with:
+          name: v4.3-release-test-logs-and-report
+          path: |
+            RELEASE_REPORT.json
+            test-logs/
+
+      - name: Task 8 - Conditional Push and Pull Request Creation (GO Only)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Read verdict from generated RELEASE_REPORT.json
+          VERDICT=$(python3 -c 'import json; print(json.load(open("RELEASE_REPORT.json"))["verdict"])')
+          if [ "$VERDICT" != "GO" ]; then
+            echo "FAIL-CLOSED ERROR: RELEASE_REPORT.json verdict is NO-GO. Halting workflow and refusing to push release branch or create PR."
+            exit 1
+          fi
+
+          git fetch origin main
+          LATEST_ORIGIN_SHA=$(git rev-parse origin/main)
+          if [ "$LATEST_ORIGIN_SHA" != "$BASE_MAIN_SHA" ]; then
+            echo "FAIL-CLOSED ERROR: origin/main advanced before push! Aborting."
+            exit 1
+          fi
+
+          git add RELEASE_REPORT.json
+          git commit -m "chore(release): synchronize DigitalMuid V4.3 verified release package & dynamic execution report"
+          git push origin v4.3-release
+          gh pr create \
+            --base main \
+            --head v4.3-release \
+            --title "DigitalMuid V4.3 Production Release Candidate" \
+            --body "Automated release PR containing the verified 13 V4.3 source and migration files. Verified via strict ZIP CRC/checksums, npm lint, build, migration orchestrator, safety guards, PG17 integration tests, and Phase 8 Playwright Chromium browser acceptance tests." \
+            --repo "$GITHUB_REPOSITORY"

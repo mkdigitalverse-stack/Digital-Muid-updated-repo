@@ -85,8 +85,10 @@ export const availabilityService = {
   },
 
   /**
-   * Updates availability calendar rules via explicit UPDATE targeting the existing row UUID.
-   * Does NOT attempt to INSERT or UPSERT, preventing 22P02 invalid UUID errors.
+   * Updates availability calendar rules safely regardless of whether the table row uses
+   * the canonical production UUID (`233d74ce-6146-4c40-b1ac-716fb0d1489d`) or a legacy
+   * TEXT identifier (e.g. `primary_availability_rules`). Avoids 22P02 invalid UUID errors
+   * on production UUID columns by always targeting the actual existing row ID first.
    */
   async updateAvailabilityRules(
     rules: AvailabilityRules
@@ -96,26 +98,60 @@ export const availabilityService = {
     }
 
     try {
-      const targetId =
-        rules.id && rules.id.length === 36
-          ? rules.id
-          : PRODUCTION_AVAILABILITY_RULES_ID;
-
       const payload = mapAvailabilityRulesToDbPayload(rules);
+
+      // Prefer the active row's actual ID from the database when available so we work
+      // seamlessly with both UUID-keyed (production) and TEXT-keyed (schema/staging) tables.
+      const { data: existingRow, error: lookupError } = await supabase
+        .from('availability_rules')
+        .select('id')
+        .limit(1)
+        .maybeSingle();
+
+      if (lookupError) {
+        console.error('[availabilityService] Error looking up availability rules row:', lookupError);
+        return { data: null, error: lookupError };
+      }
+
+      const candidateId =
+        (existingRow && typeof existingRow.id === 'string' && existingRow.id.trim()) ||
+        (typeof rules.id === 'string' && rules.id.trim()) ||
+        PRODUCTION_AVAILABILITY_RULES_ID;
+
+      if (existingRow && existingRow.id) {
+        const { data, error } = await supabase
+          .from('availability_rules')
+          .update(payload)
+          .eq('id', candidateId)
+          .select()
+          .single();
+
+        if (error) {
+          console.error('[availabilityService] Error updating availability rules:', error);
+          return { data: null, error };
+        }
+
+        return { data: data ? mapDbRowToAvailabilityRules(data) : { ...rules, id: candidateId }, error: null };
+      }
+
+      // Fresh table with no row yet: insert using canonical UUID string (valid for both UUID and TEXT columns)
+      const insertId =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(candidateId)
+          ? candidateId
+          : PRODUCTION_AVAILABILITY_RULES_ID;
 
       const { data, error } = await supabase
         .from('availability_rules')
-        .update(payload)
-        .eq('id', targetId)
+        .insert({ id: insertId, ...payload })
         .select()
         .single();
 
       if (error) {
-        console.error('[availabilityService] Error updating availability rules:', error);
+        console.error('[availabilityService] Error inserting initial availability rules:', error);
         return { data: null, error };
       }
 
-      return { data: data ? mapDbRowToAvailabilityRules(data) : rules, error: null };
+      return { data: data ? mapDbRowToAvailabilityRules(data) : { ...rules, id: insertId }, error: null };
     } catch (err) {
       console.error('[availabilityService] Unexpected error updating availability rules:', err);
       return { data: null, error: err };

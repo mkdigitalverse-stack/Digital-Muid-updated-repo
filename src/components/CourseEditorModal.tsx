@@ -37,6 +37,12 @@ import {
 import { Course, CourseModule, CourseLesson, CourseLessonMedia, Framework, Article, Video as VideoType, Resource } from '../types';
 import { slugify } from '../services/articleService';
 import { normalizeCourseCurriculum, courseService } from '../services/courseService';
+import {
+  evaluateCoursePricing,
+  formatCoursePriceDisplay,
+  formatOfferExpiryForDateInput,
+  normalizeOfferExpiryInputToIso
+} from '../utils/coursePricing';
 
 interface CourseEditorModalProps {
   isOpen: boolean;
@@ -163,9 +169,9 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
         setPrice(typeof initialCourse.price === 'number' ? initialCourse.price : 0);
         const op = initialCourse.offerPrice !== undefined ? initialCourse.offerPrice : initialCourse.offer_price;
         setOfferPrice(op !== undefined && op !== null ? String(op) : '');
-        
-        const rawExpiry = initialCourse.offerExpiresAt || initialCourse.offer_expires_at;
-        setOfferExpiresAt(rawExpiry ? rawExpiry.split('T')[0] : '');
+
+        const rawExpiry = initialCourse.offerExpiresAt !== undefined ? initialCourse.offerExpiresAt : initialCourse.offer_expires_at;
+        setOfferExpiresAt(formatOfferExpiryForDateInput(rawExpiry));
 
         setCurrency(initialCourse.currency || 'INR');
         
@@ -442,18 +448,43 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
     const newErrors: { [key: string]: string } = {};
 
     if (!title.trim()) newErrors.title = 'Course title is required';
-    if (!slug.trim()) newErrors.slug = 'URL slug is required';
-    if (price < 0) newErrors.price = 'Price cannot be negative';
+    const numericPrice = Number(price);
+    if (!Number.isFinite(numericPrice) || numericPrice < 0 || Math.round(numericPrice * 100) !== Math.round(Number((numericPrice * 100).toFixed(6)))) {
+      newErrors.price = 'Standard price must be a non-negative INR amount with max 2 decimals';
+    }
+
+    let parsedOfferPrice: number | null = null;
+    if (offerPrice.trim() !== '') {
+      const nOffer = Number(offerPrice);
+      const scaledOffer = nOffer * 100;
+      const roundedOffer = Math.round(scaledOffer);
+      if (
+        !Number.isFinite(nOffer) ||
+        nOffer < 0 ||
+        nOffer > 99999999.99 ||
+        !Number.isSafeInteger(roundedOffer) ||
+        Math.abs(scaledOffer - roundedOffer) > 1e-6
+      ) {
+        newErrors.offerPrice = 'Special offer price must be a valid non-negative INR amount (max 2 decimals)';
+      } else if (Number.isFinite(numericPrice) && nOffer > numericPrice) {
+        newErrors.offerPrice = 'Special offer price cannot exceed standard price';
+      } else {
+        parsedOfferPrice = roundedOffer / 100;
+      }
+    }
+
+    const normalizedOfferExpiryIso = offerExpiresAt.trim()
+      ? normalizeOfferExpiryInputToIso(offerExpiresAt)
+      : null;
+    if (offerExpiresAt.trim() && !normalizedOfferExpiryIso) {
+      newErrors.offerExpiresAt = 'Offer expiry date is invalid';
+    }
 
     if (Object.keys(newErrors).length > 0) {
       setErrors(newErrors);
-      setActiveTab('overview');
+      setActiveTab(newErrors.title || newErrors.slug ? 'overview' : 'pricing');
       return;
     }
-
-    const parsedOfferPrice = offerPrice.trim() !== '' && !isNaN(Number(offerPrice))
-      ? Number(offerPrice)
-      : undefined;
 
     const parsedMaxSeats = maxSeats.trim() !== '' && !isNaN(Number(maxSeats))
       ? Number(maxSeats)
@@ -470,11 +501,11 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
       deliveryMode,
       delivery_mode: deliveryMode,
       duration: duration.trim(),
-      price: Number(price) || 0,
+      price: Number.isFinite(numericPrice) ? numericPrice : 0,
       offerPrice: parsedOfferPrice,
       offer_price: parsedOfferPrice,
-      offerExpiresAt: offerExpiresAt ? new Date(offerExpiresAt).toISOString() : undefined,
-      offer_expires_at: offerExpiresAt ? new Date(offerExpiresAt).toISOString() : undefined,
+      offerExpiresAt: normalizedOfferExpiryIso,
+      offer_expires_at: normalizedOfferExpiryIso,
       currency: currency.trim() || 'INR',
       cohortStartDate: cohortStartDate ? new Date(cohortStartDate).toISOString() : undefined,
       cohort_start_date: cohortStartDate ? new Date(cohortStartDate).toISOString() : undefined,
@@ -790,49 +821,88 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
                   <input
                     type="number"
                     min="0"
+                    step="0.01"
                     value={offerPrice}
                     onChange={e => setOfferPrice(e.target.value)}
                     placeholder="2499 (leave blank if no discount)"
                     className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 focus:border-amber-400 focus:outline-none text-white text-sm font-mono"
                   />
+                  {errors.offerPrice && <p className="text-xs text-rose-400 font-medium">{errors.offerPrice}</p>}
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-slate-300">Offer Expiry Date</label>
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-semibold text-slate-300">Offer Expiry Date</label>
+                    {offerExpiresAt && (
+                      <button
+                        type="button"
+                        onClick={() => setOfferExpiresAt('')}
+                        className="text-[11px] text-amber-400 hover:text-amber-300 font-medium cursor-pointer"
+                      >
+                        Clear date
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="date"
                     value={offerExpiresAt}
                     onChange={e => setOfferExpiresAt(e.target.value)}
                     className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 focus:border-amber-400 focus:outline-none text-white text-sm cursor-pointer"
                   />
+                  {errors.offerExpiresAt && <p className="text-xs text-rose-400 font-medium">{errors.offerExpiresAt}</p>}
                 </div>
               </div>
 
               {/* Price Preview Callout */}
-              <div className="p-4 rounded-2xl bg-amber-500/5 border border-amber-500/20 flex items-center justify-between text-xs">
-                <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-amber-500/10 text-amber-400 flex items-center justify-center font-bold">
-                    ₹
-                  </div>
-                  <div>
-                    <div className="text-white font-semibold flex items-center gap-2">
-                      <span>Public Display:</span>
-                      {offerPrice && Number(offerPrice) > 0 ? (
-                        <>
-                          <span className="text-amber-400 font-bold text-sm">₹{Number(offerPrice).toLocaleString()}</span>
-                          <span className="line-through text-slate-500">₹{Number(price).toLocaleString()}</span>
-                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 font-bold text-[10px]">
-                            {Math.round(((Number(price) - Number(offerPrice)) / Number(price)) * 100)}% OFF
-                          </span>
-                        </>
-                      ) : (
-                        <span className="text-amber-400 font-bold text-sm">₹{Number(price).toLocaleString()}</span>
-                      )}
+              {(() => {
+                const previewPricing = evaluateCoursePricing({
+                  price: Number(price) || 0,
+                  offerPrice: offerPrice.trim() !== '' ? Number(offerPrice) : null,
+                  offerExpiresAt: offerExpiresAt.trim() ? normalizeOfferExpiryInputToIso(offerExpiresAt) : null,
+                  currency: currency || 'INR'
+                });
+                return (
+                  <div className="p-4 rounded-2xl bg-amber-500/5 border border-amber-500/20 flex items-center justify-between text-xs">
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-xl bg-amber-500/10 text-amber-400 flex items-center justify-center font-bold">
+                        ₹
+                      </div>
+                      <div>
+                        <div className="text-white font-semibold flex flex-wrap items-center gap-2">
+                          <span>Public & Gateway Charge:</span>
+                          {previewPricing.pricingError ? (
+                            <span className="text-rose-400 font-semibold">{previewPricing.pricingError}</span>
+                          ) : previewPricing.hasActiveDiscount ? (
+                            <>
+                              <span className="text-amber-400 font-bold text-sm">
+                                {formatCoursePriceDisplay(previewPricing.effectivePrice)}
+                              </span>
+                              <span className="line-through text-slate-500">
+                                {formatCoursePriceDisplay(previewPricing.basePrice)}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 font-bold text-[10px]">
+                                {previewPricing.discountPercentage}% OFF
+                              </span>
+                            </>
+                          ) : (
+                            <span className="text-amber-400 font-bold text-sm">
+                              {formatCoursePriceDisplay(previewPricing.effectivePrice)}
+                            </span>
+                          )}
+                          {previewPricing.isOfferExpired && previewPricing.offerPrice !== null && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 font-bold text-[10px]">
+                              OFFER EXPIRED — REVERTING TO STANDARD PRICE
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-slate-400 text-[11px]">
+                          Expiry dates remain active until 11:59 PM IST on the selected day. Clear the expiry date for an ongoing offer.
+                        </p>
+                      </div>
                     </div>
-                    <p className="text-slate-400 text-[11px]">Enquiry lead forms will capture intent with this pricing structure.</p>
                   </div>
-                </div>
-              </div>
+                );
+              })()}
 
               {/* Cohort Dates & Seats */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
