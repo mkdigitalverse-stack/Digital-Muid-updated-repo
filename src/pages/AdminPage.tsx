@@ -725,10 +725,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
   const handlePasswordReset = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
+    if (!emailInput.trim()) {
+      setErrorMessage('Please enter your administrator email address.');
+      return;
+    }
     setIsSubmitting(true);
 
     try {
-      const res = await requestPasswordReset(emailInput);
+      const res = await requestPasswordReset(emailInput.trim(), '/admin');
       if (res.success) {
         setResetSent(true);
       } else {

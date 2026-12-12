@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
+import { isEnrollmentActive } from '../services/enrollmentService';
 import {
   GraduationCap,
   BookOpen,
@@ -68,21 +69,25 @@ export const MyCoursesPage: React.FC<MyCoursesPageProps> = ({ navigate }) => {
     }
   }, [currentUser, refreshStudentEnrollments]);
 
+  const activeEnrollments = useMemo(() => {
+    return studentEnrollments.filter(isEnrollmentActive);
+  }, [studentEnrollments]);
+
   // Filtered course enrollments
   const filteredEnrollments = useMemo(() => {
-    return studentEnrollments.filter((item) => {
+    return activeEnrollments.filter((item) => {
       const pct = item.progressPercent || 0;
       if (filter === 'in-progress') return pct < 100;
       if (filter === 'completed') return pct >= 100;
       return true;
     });
-  }, [studentEnrollments, filter]);
+  }, [activeEnrollments, filter]);
 
   // Counts for tabs
   const counts = useMemo(() => {
     let inProgress = 0;
     let completed = 0;
-    studentEnrollments.forEach((item) => {
+    activeEnrollments.forEach((item) => {
       if ((item.progressPercent || 0) >= 100) {
         completed += 1;
       } else {
@@ -90,11 +95,11 @@ export const MyCoursesPage: React.FC<MyCoursesPageProps> = ({ navigate }) => {
       }
     });
     return {
-      all: studentEnrollments.length,
+      all: activeEnrollments.length,
       inProgress,
       completed
     };
-  }, [studentEnrollments]);
+  }, [activeEnrollments]);
 
   // Loading skeleton state
   if (isAuthLoading || (isEnrollmentsLoading && studentEnrollments.length === 0)) {
@@ -179,7 +184,7 @@ export const MyCoursesPage: React.FC<MyCoursesPageProps> = ({ navigate }) => {
       )}
 
       {/* Filter Tabs (when courses exist) */}
-      {studentEnrollments.length > 0 && (
+      {activeEnrollments.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-2 p-1 bg-slate-100 rounded-xl border border-slate-200">
             <button
@@ -237,7 +242,7 @@ export const MyCoursesPage: React.FC<MyCoursesPageProps> = ({ navigate }) => {
             ) : (
               <span>
                 Showing <span className="font-bold text-slate-800">{filteredEnrollments.length}</span> of{' '}
-                <span className="font-bold text-slate-800">{studentEnrollments.length}</span> enrolled courses
+                <span className="font-bold text-slate-800">{activeEnrollments.length}</span> enrolled courses
               </span>
             )}
           </div>
@@ -245,7 +250,7 @@ export const MyCoursesPage: React.FC<MyCoursesPageProps> = ({ navigate }) => {
       )}
 
       {/* Enrolled Courses Grid */}
-      {studentEnrollments.length === 0 ? (
+      {activeEnrollments.length === 0 ? (
         /* Empty State */
         <div className="p-8 sm:p-14 rounded-3xl bg-white border border-slate-200 text-center space-y-6 shadow-sm max-w-2xl mx-auto my-6">
           <div className="w-16 h-16 rounded-2xl bg-orange-50 border border-orange-100 text-[#FF6B00] flex items-center justify-center mx-auto">

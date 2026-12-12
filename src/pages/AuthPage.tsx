@@ -16,11 +16,12 @@ import {
   HelpCircle,
   ChevronRight,
   LayoutDashboard,
-  BookOpen
+  BookOpen,
+  KeyRound
 } from 'lucide-react';
 
 interface AuthPageProps {
-  initialMode?: 'login' | 'register';
+  initialMode?: 'login' | 'register' | 'forgot' | 'reset';
   navigate: (path: string) => void;
 }
 
@@ -28,39 +29,111 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login', navig
   const {
     currentUser,
     userProfile,
-    isStudentAuthenticated,
     isAdminAuthenticated,
     isAuthLoading,
+    isPasswordRecovery,
+    passwordRecoveryError,
+    clearPasswordRecoveryState,
     studentLogin,
     studentRegister,
     studentLogout,
-    requestPasswordReset,
+    requestStudentPasswordReset,
+    completePasswordRecovery,
     adminLogout
   } = useApp();
 
-  const [mode, setMode] = useState<'login' | 'register' | 'forgot'>(initialMode);
+  const [mode, setMode] = useState<'login' | 'register' | 'forgot' | 'reset'>(initialMode);
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [resetCompleted, setResetCompleted] = useState(false);
 
   // Sync mode if initialMode prop changes
   useEffect(() => {
     if (initialMode) {
       setMode(initialMode);
+      setErrorMessage(null);
+      setSuccessMessage(null);
+      setPassword('');
+      setConfirmPassword('');
+      if (initialMode !== 'reset') {
+        setResetCompleted(false);
+      }
     }
   }, [initialMode]);
 
-  // Clear messages on mode switch
+  // Clear messages on mode switch and keep URL synchronized
   const handleSwitchMode = (targetMode: 'login' | 'register' | 'forgot') => {
+    if (mode === 'reset' || isPasswordRecovery) {
+      clearPasswordRecoveryState();
+    }
     setMode(targetMode);
+    setPassword('');
+    setConfirmPassword('');
     setErrorMessage(null);
     setSuccessMessage(null);
+    setResetCompleted(false);
+
+    if (targetMode === 'forgot') {
+      navigate('/forgot-password');
+    } else if (targetMode === 'register') {
+      navigate('/register');
+    } else {
+      navigate('/login');
+    }
+  };
+
+  const handleRecoveryPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage(null);
+    setSuccessMessage(null);
+
+    if (!isPasswordRecovery || !currentUser) {
+      setErrorMessage(
+        'This password reset link is missing, invalid, or has expired. Please request a new reset link.'
+      );
+      return;
+    }
+
+    if (!password) {
+      setErrorMessage('Please enter a new password.');
+      return;
+    }
+
+    if (password.length < 8) {
+      setErrorMessage('Password must be at least 8 characters long.');
+      return;
+    }
+
+    if (password !== confirmPassword) {
+      setErrorMessage('Passwords do not match. Please verify both fields.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const res = await completePasswordRecovery(password);
+      if (res.success) {
+        setPassword('');
+        setConfirmPassword('');
+        setResetCompleted(true);
+      } else {
+        setErrorMessage(
+          res.error || 'Unable to reset password. Please request a new password reset link.'
+        );
+      }
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'An unexpected error occurred while resetting your password.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
@@ -83,9 +156,12 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login', navig
     if (mode === 'forgot') {
       setIsSubmitting(true);
       try {
-        const res = await requestPasswordReset(cleanEmail);
+        const res = await requestStudentPasswordReset(cleanEmail);
         if (res.success) {
-          setSuccessMessage('Password reset link has been dispatched to your email address.');
+          setSuccessMessage(
+            res.message ||
+              'If an account exists for that email address, password reset instructions have been sent.'
+          );
         } else {
           setErrorMessage(res.error || 'Failed to send password reset request.');
         }
@@ -173,6 +249,198 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login', navig
           <p className="text-sm font-semibold text-slate-500 uppercase tracking-widest font-interface">
             Verifying Authentication Session...
           </p>
+        </div>
+      </div>
+    );
+  }
+
+  // 1.5. Password Recovery / Reset Route View (must run BEFORE normal authenticated portal card)
+  if (mode === 'reset' || isPasswordRecovery) {
+    if (resetCompleted) {
+      return (
+        <div className="min-h-[85vh] py-16 px-4 flex items-center justify-center bg-[#F8FAFC]">
+          <div className="w-full max-w-md bg-white border border-slate-200/90 rounded-3xl shadow-xl p-8 sm:p-10 space-y-6 text-center">
+            <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-600 mx-auto border border-emerald-200">
+              <CheckCircle2 className="w-6 h-6" />
+            </div>
+            <div className="space-y-2">
+              <h1 className="text-2xl font-bold text-slate-900 font-display tracking-tight">
+                Password Updated
+              </h1>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Your Digital Muid account password has been updated. Sign in below using your new password.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleSwitchMode('login')}
+              className="w-full py-3.5 px-6 bg-[#0F172A] hover:bg-[#1E293B] text-white rounded-xl text-xs font-bold uppercase tracking-widest transition-all cursor-pointer flex items-center justify-center gap-2 shadow-lg shadow-slate-900/10"
+            >
+              <span>Sign In with New Password</span>
+              <ArrowRight className="w-4 h-4 text-[#FF6B00]" />
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    if (isPasswordRecovery && currentUser) {
+      const recoveryErr = errorMessage || passwordRecoveryError;
+      return (
+        <div className="min-h-[85vh] py-16 px-4 flex items-center justify-center bg-[#F8FAFC]">
+          <div className="w-full max-w-md bg-white border border-slate-200/90 rounded-3xl shadow-xl p-8 sm:p-10 space-y-7">
+            <div className="text-center space-y-2">
+              <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-[#0F172A] text-white mx-auto shadow-md border border-slate-800">
+                <KeyRound className="w-6 h-6 text-[#FF6B00]" />
+              </div>
+              <h1 className="text-2xl font-bold text-slate-900 font-display tracking-tight">
+                Set New Password
+              </h1>
+              <p className="text-xs text-slate-500 font-medium">
+                Create a strong new password for your Digital Muid student account.
+              </p>
+            </div>
+
+            {recoveryErr && (
+              <div className="p-4 bg-red-50 border border-red-200 rounded-2xl flex items-start gap-3 text-red-800 text-xs">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <div className="leading-relaxed font-medium">{recoveryErr}</div>
+              </div>
+            )}
+
+            <form onSubmit={handleRecoveryPasswordSubmit} className="space-y-4">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 font-interface">
+                  New Password
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    minLength={8}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Minimum 8 characters"
+                    className="w-full pl-10 pr-10 py-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#FF6B00] focus:border-transparent transition-all"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 font-interface">
+                  Confirm New Password
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type={showConfirmPassword ? 'text' : 'password'}
+                    required
+                    minLength={8}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Re-enter your new password"
+                    className="w-full pl-10 pr-10 py-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#FF6B00] focus:border-transparent transition-all"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                    className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                  >
+                    {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="w-full py-3.5 px-6 bg-[#0F172A] hover:bg-[#1E293B] text-white rounded-xl text-xs font-bold uppercase tracking-widest transition-all cursor-pointer flex items-center justify-center gap-2 shadow-lg shadow-slate-900/10 disabled:opacity-60"
+              >
+                {isSubmitting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin text-[#FF6B00]" />
+                    <span>Updating Password...</span>
+                  </>
+                ) : (
+                  <>
+                    <span>Update Password</span>
+                    <ArrowRight className="w-4 h-4 text-[#FF6B00]" />
+                  </>
+                )}
+              </button>
+            </form>
+
+            <div className="pt-1 text-center text-xs text-slate-500">
+              <button
+                type="button"
+                onClick={() => handleSwitchMode('login')}
+                className="text-[#FF6B00] hover:underline font-bold cursor-pointer"
+              >
+                ← Back to Sign In
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // Fail closed on /reset-password when no verified PASSWORD_RECOVERY session is active
+    const inactiveMessage =
+      passwordRecoveryError ||
+      (currentUser
+        ? 'No active password recovery link was detected. Use your Account Security settings to change your current password, or request a new reset link.'
+        : 'This password reset link is missing, invalid, expired, or has already been used. Please request a new password reset link.');
+
+    return (
+      <div className="min-h-[85vh] py-16 px-4 flex items-center justify-center bg-[#F8FAFC]">
+        <div className="w-full max-w-md bg-white border border-slate-200/90 rounded-3xl shadow-xl p-8 sm:p-10 space-y-6 text-center">
+          <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-red-50 text-red-600 mx-auto border border-red-200">
+            <AlertCircle className="w-6 h-6" />
+          </div>
+          <div className="space-y-2">
+            <h1 className="text-2xl font-bold text-slate-900 font-display tracking-tight">
+              Reset Link Unavailable
+            </h1>
+            <p className="text-xs text-slate-600 leading-relaxed">{inactiveMessage}</p>
+          </div>
+          <div className="space-y-3 pt-1">
+            {currentUser ? (
+              <button
+                type="button"
+                onClick={() => navigate('/account')}
+                className="w-full py-3 px-6 bg-[#0F172A] hover:bg-[#1E293B] text-white rounded-xl text-xs font-bold uppercase tracking-widest transition-all cursor-pointer flex items-center justify-center gap-2"
+              >
+                <span>Go to Account Security</span>
+                <ArrowRight className="w-4 h-4 text-[#FF6B00]" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => handleSwitchMode('forgot')}
+                className="w-full py-3.5 px-6 bg-[#0F172A] hover:bg-[#1E293B] text-white rounded-xl text-xs font-bold uppercase tracking-widest transition-all cursor-pointer flex items-center justify-center gap-2 shadow-lg shadow-slate-900/10"
+              >
+                <span>Request New Reset Link</span>
+                <ArrowRight className="w-4 h-4 text-[#FF6B00]" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => handleSwitchMode('login')}
+              className="w-full py-2 text-xs text-[#FF6B00] hover:underline font-bold cursor-pointer"
+            >
+              ← Back to Sign In
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -352,12 +620,12 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login', navig
           <h1 className="text-2xl font-bold text-slate-900 font-display tracking-tight">
             {mode === 'login' && 'Student & Member Sign In'}
             {mode === 'register' && 'Create Student Account'}
-            {mode === 'forgot' && 'Reset Password'}
+            {mode === 'forgot' && 'Forgot Password'}
           </h1>
           <p className="text-xs text-slate-500 font-medium">
             {mode === 'login' && 'Access your enrolled courses and verified learning assets.'}
             {mode === 'register' && 'Join Digital Muid to unlock high-leverage frameworks and courses.'}
-            {mode === 'forgot' && 'Enter your email to receive password recovery instructions.'}
+            {mode === 'forgot' && 'Enter your email address to receive a student password reset link.'}
           </p>
         </div>
 
