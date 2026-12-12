@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import heroPortrait from '../assets/images/regenerated_image_1788770375948.jpg';
 import { useApp } from '../context/AppContext';
-import { INITIAL_FRAMEWORKS } from '../data/initialData';
+import { INITIAL_FRAMEWORKS, INITIAL_RESOURCES } from '../data/initialData';
 import {
   ArrowRight,
   Sparkles,
@@ -26,6 +26,7 @@ import {
   ShieldCheck,
   Heart
 } from 'lucide-react';
+import { evaluateCoursePricing, formatCoursePriceDisplay } from '../utils/coursePricing';
 
 interface HomePageProps {
   navigate: (path: string) => void;
@@ -55,7 +56,9 @@ export const HomePage: React.FC<HomePageProps> = ({ navigate, onOpenResourceModa
   const publishedArticles = articles.filter((a) => a.status === 'published');
   const featuredArticle = publishedArticles.find((a) => Boolean(a.isFeatured ?? a.featured)) || publishedArticles[0];
   const supportingArticles = featuredArticle ? publishedArticles.filter((a) => a.id !== featuredArticle.id).slice(0, 3) : [];
-  const publishedResources = resources.filter((r) => r.status === 'published' || !r.status);
+  const publishedResources = (resources && resources.length > 0 ? resources : INITIAL_RESOURCES)
+    .filter((r) => r.status === 'published' || !r.status)
+    .slice(0, 4);
   const publishedFrameworks = frameworks.filter((f) => f.status === 'published' || !f.status);
 
   const signatureFramework =
@@ -904,12 +907,21 @@ export const HomePage: React.FC<HomePageProps> = ({ navigate, onOpenResourceModa
                 <div className="pt-2 flex items-center justify-between border-t border-slate-100">
                   <div>
                     <div className="text-[10px] text-slate-500 uppercase tracking-wider font-semibold">Tuition Investment</div>
-                    <div className="flex items-baseline gap-2">
-                      <span className="text-lg font-bold text-slate-900 font-mono">₹{course.offerPrice || course.price}</span>
-                      {course.offerPrice && (
-                        <span className="text-xs text-slate-400 line-through font-mono">₹{course.price}</span>
-                      )}
-                    </div>
+                    {(() => {
+                      const pricing = evaluateCoursePricing(course);
+                      return (
+                        <div className="flex items-baseline gap-2">
+                          <span className="text-lg font-bold text-slate-900 font-mono">
+                            {formatCoursePriceDisplay(pricing.effectivePrice)}
+                          </span>
+                          {pricing.hasActiveDiscount && (
+                            <span className="text-xs text-slate-400 line-through font-mono">
+                              {formatCoursePriceDisplay(pricing.basePrice)}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                   <span className="px-4 py-2 rounded-lg bg-slate-900 group-hover:bg-emerald-600 text-white font-bold text-xs transition-all flex items-center gap-1.5 shadow-sm">
                     <span>Explore Course</span>

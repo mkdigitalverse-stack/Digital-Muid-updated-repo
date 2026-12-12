@@ -287,10 +287,10 @@ export interface Course {
   deliveryMode?: 'Live Cohort' | 'Self-Paced' | 'Hybrid Masterclass';
   delivery_mode?: string; // db alias
   price: number;
-  offerPrice?: number;
-  offer_price?: number; // db alias
-  offerExpiresAt?: string;
-  offer_expires_at?: string; // db alias
+  offerPrice?: number | null;
+  offer_price?: number | null; // db alias
+  offerExpiresAt?: string | null;
+  offer_expires_at?: string | null; // db alias
   currency?: string;
   thumbnail: string;
   coverImage?: string;
@@ -724,6 +724,9 @@ export interface CreateCourseOrderResult {
   keyId?: string;
   courseId?: string;
   courseTitle?: string;
+  effectivePrice?: number;
+  basePrice?: number;
+  isOfferValid?: boolean;
   alreadyEnrolled?: boolean;
   message?: string;
   error?: string;

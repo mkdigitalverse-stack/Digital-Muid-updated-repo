@@ -31,7 +31,13 @@ CREATE TABLE IF NOT EXISTS auth.users (
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- 3. Core Roles for RLS and Privilege Testing (Strict Fail-Closed Attribute Validation — Never Alters Existing Roles)
+-- 3. Core Roles for RLS and Privilege Testing (Strict Fail-Closed Attribute Validation — Non-Superuser Compatible)
+--    - Never alters existing cluster roles and strictly enforces NOLOGIN / NOSUPERUSER / NOCREATEDB /
+--      NOCREATEROLE / NOREPLICATION on all 4 roles.
+--    - Strictly enforces NOBYPASSRLS on `anon` and `authenticated` (fail-closed).
+--    - On non-superuser managed hosts (e.g., Neon, RDS, Cloud SQL) where `BYPASSRLS` cannot be granted,
+--      `service_role` and `supabase_admin` safely fall back to `NOBYPASSRLS` and rely on the explicit
+--      `FOR ALL TO service_role` RLS policies installed by `supabase/staging_bootstrap.sql`.
 DO $$
 DECLARE
     v_role_spec RECORD;
@@ -44,7 +50,7 @@ BEGIN
                 ('authenticated',  FALSE, FALSE, FALSE, FALSE, FALSE, FALSE),
                 ('service_role',   FALSE, FALSE, FALSE, FALSE, FALSE, TRUE),
                 ('supabase_admin', FALSE, FALSE, FALSE, FALSE, FALSE, TRUE)
-        ) AS t(role_name, exp_login, exp_super, exp_createdb, exp_createrole, exp_replication, exp_bypassrls)
+        ) AS t(role_name, exp_login, exp_super, exp_createdb, exp_createrole, exp_replication, prefer_bypassrls)
     LOOP
         SELECT
             r.rolcanlogin,
@@ -58,16 +64,38 @@ BEGIN
         WHERE r.rolname = v_role_spec.role_name;
 
         IF NOT FOUND THEN
-            IF v_role_spec.exp_bypassrls THEN
-                EXECUTE pg_catalog.format(
-                    'CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS',
-                    v_role_spec.role_name
-                );
+            IF v_role_spec.prefer_bypassrls THEN
+                BEGIN
+                    EXECUTE pg_catalog.format(
+                        'CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS',
+                        v_role_spec.role_name
+                    );
+                EXCEPTION
+                    WHEN insufficient_privilege THEN
+                        BEGIN
+                            EXECUTE pg_catalog.format(
+                                'CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS',
+                                v_role_spec.role_name
+                            );
+                            RAISE NOTICE 'Created "%" with NOBYPASSRLS (non-superuser host). Apply supabase/staging_bootstrap.sql to install explicit service_role RLS policies.',
+                                v_role_spec.role_name;
+                        EXCEPTION
+                            WHEN insufficient_privilege THEN
+                                RAISE EXCEPTION 'Missing CREATEROLE privilege to create role "%". Pre-create this NOLOGIN role via your managed PostgreSQL provider console, then re-run.',
+                                    v_role_spec.role_name;
+                        END;
+                END;
             ELSE
-                EXECUTE pg_catalog.format(
-                    'CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS',
-                    v_role_spec.role_name
-                );
+                BEGIN
+                    EXECUTE pg_catalog.format(
+                        'CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS',
+                        v_role_spec.role_name
+                    );
+                EXCEPTION
+                    WHEN insufficient_privilege THEN
+                        RAISE EXCEPTION 'Missing CREATEROLE privilege to create role "%". Pre-create this NOLOGIN role via your managed PostgreSQL provider console, then re-run.',
+                            v_role_spec.role_name;
+                END;
             END IF;
         ELSE
             -- Fail closed if any privilege attribute on an existing role violates security invariants
@@ -96,9 +124,17 @@ BEGIN
                     v_role_spec.role_name, v_existing.rolreplication, v_role_spec.exp_replication;
             END IF;
 
-            IF v_existing.rolbypassrls IS DISTINCT FROM v_role_spec.exp_bypassrls THEN
-                RAISE EXCEPTION 'SAFETY REJECTED: Existing role "%" has rolbypassrls=% (expected %). Refusing to alter existing cluster roles.',
-                    v_role_spec.role_name, v_existing.rolbypassrls, v_role_spec.exp_bypassrls;
+            -- Caller roles (anon, authenticated) MUST NEVER have BYPASSRLS
+            IF NOT v_role_spec.prefer_bypassrls AND v_existing.rolbypassrls IS TRUE THEN
+                RAISE EXCEPTION 'SAFETY REJECTED: Caller role "%" has unsafe BYPASSRLS=true (expected false). Refusing to alter existing cluster roles.',
+                    v_role_spec.role_name;
+            END IF;
+
+            -- Privileged backend roles may run with NOBYPASSRLS on non-superuser managed hosts when
+            -- explicit service_role RLS policies are installed by supabase/staging_bootstrap.sql
+            IF v_role_spec.prefer_bypassrls AND v_existing.rolbypassrls IS NOT TRUE THEN
+                RAISE NOTICE 'Role "%" has rolbypassrls=false (non-superuser mode). Ensure supabase/staging_bootstrap.sql is executed after migrations to enforce explicit service_role RLS policies.',
+                    v_role_spec.role_name;
             END IF;
         END IF;
     END LOOP;
@@ -200,6 +236,21 @@ CREATE TABLE IF NOT EXISTS public.crm_leads (
 
 ALTER TABLE public.crm_leads ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS "Public Insert CRM Leads" ON public.crm_leads;
+CREATE POLICY "Public Insert CRM Leads"
+  ON public.crm_leads
+  FOR INSERT
+  TO anon, authenticated
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Admin All CRM Leads" ON public.crm_leads;
+CREATE POLICY "Admin All CRM Leads"
+  ON public.crm_leads
+  FOR ALL
+  TO authenticated
+  USING (public.is_admin())
+  WITH CHECK (public.is_admin());
+
 -- 5C. public.resource_purchases (referenced by 20261107000001 and 20261116000003)
 CREATE TABLE IF NOT EXISTS public.resource_purchases (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -221,13 +272,38 @@ CREATE TABLE IF NOT EXISTS public.resource_purchases (
 
 ALTER TABLE public.resource_purchases ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS "Users Read Own Resource Purchases" ON public.resource_purchases;
+CREATE POLICY "Users Read Own Resource Purchases"
+  ON public.resource_purchases
+  FOR SELECT
+  TO authenticated
+  USING ((auth.uid() IS NOT NULL AND auth.uid() = user_id) OR public.is_admin());
+
+DROP POLICY IF EXISTS "Admin All Resource Purchases" ON public.resource_purchases;
+CREATE POLICY "Admin All Resource Purchases"
+  ON public.resource_purchases
+  FOR ALL
+  TO authenticated
+  USING (public.is_admin())
+  WITH CHECK (public.is_admin());
+
+-- 5D. Supabase-equivalent service_role privileges on public tables and sequences
+--     (Preserves strict anon & authenticated privileges and all RLS policies)
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO service_role;
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON TABLES TO service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON SEQUENCES TO service_role;
+
 -- 6. Seed Test Users (Admin, Students, and Dedicated Concurrency/Service-Role Users)
-INSERT INTO auth.users (id, email, raw_user_metadata, raw_user_meta_data, raw_app_metadata, raw_app_meta_data)
+-- Admin account intentionally has encrypted_password = NULL (never seed a default password for an admin account).
+-- Synthetic non-admin student test accounts receive explicit bcrypt hashes generated with gen_salt('bf', 10).
+INSERT INTO auth.users (id, email, encrypted_password, raw_user_metadata, raw_user_meta_data, raw_app_metadata, raw_app_meta_data)
 VALUES 
-    ('30000000-0000-4000-8000-000000000003', 'admin@digitalmuid.in', '{"role": "admin"}'::jsonb, '{"role": "admin"}'::jsonb, '{"role": "admin"}'::jsonb, '{"role": "admin"}'::jsonb),
-    ('10000000-0000-4000-8000-000000000001', 'student1.synthetic@example.test', '{"full_name": "Aarav Sharma"}'::jsonb, '{"full_name": "Aarav Sharma"}'::jsonb, '{}'::jsonb, '{}'::jsonb),
-    ('10000000-0000-4000-8000-000000000002', 'student2.synthetic@example.test', '{"full_name": "Priya Verma"}'::jsonb, '{"full_name": "Priya Verma"}'::jsonb, '{}'::jsonb, '{}'::jsonb),
-    ('20000000-0000-4000-8000-000000000002', 'student2@example.com', '{"full_name": "Priya Verma Alt"}'::jsonb, '{"full_name": "Priya Verma Alt"}'::jsonb, '{}'::jsonb, '{}'::jsonb),
-    ('40000000-0000-4000-8000-000000000004', 'service_role_positive@example.test', '{"full_name": "Service Role Test Student"}'::jsonb, '{"full_name": "Service Role Test Student"}'::jsonb, '{}'::jsonb, '{}'::jsonb),
-    ('50000000-0000-4000-8000-000000000005', 'concurrency_student@example.test', '{"full_name": "Concurrency Test Student"}'::jsonb, '{"full_name": "Concurrency Test Student"}'::jsonb, '{}'::jsonb, '{}'::jsonb)
-ON CONFLICT (id) DO NOTHING;
+    ('30000000-0000-4000-8000-000000000003', 'admin@digitalmuid.in', NULL, '{"role": "admin"}'::jsonb, '{"role": "admin"}'::jsonb, '{"role": "admin"}'::jsonb, '{"role": "admin"}'::jsonb),
+    ('10000000-0000-4000-8000-000000000001', 'student1.synthetic@example.test', crypt('SyntheticStudent1_Test#2026!', gen_salt('bf', 10)), '{"full_name": "Aarav Sharma"}'::jsonb, '{"full_name": "Aarav Sharma"}'::jsonb, '{}'::jsonb, '{}'::jsonb),
+    ('10000000-0000-4000-8000-000000000002', 'student2.synthetic@example.test', crypt('SyntheticStudent2_Test#2026!', gen_salt('bf', 10)), '{"full_name": "Priya Verma"}'::jsonb, '{"full_name": "Priya Verma"}'::jsonb, '{}'::jsonb, '{}'::jsonb),
+    ('20000000-0000-4000-8000-000000000002', 'student2@example.com', crypt('SyntheticStudent2Alt_Test#2026!', gen_salt('bf', 10)), '{"full_name": "Priya Verma Alt"}'::jsonb, '{"full_name": "Priya Verma Alt"}'::jsonb, '{}'::jsonb, '{}'::jsonb),
+    ('40000000-0000-4000-8000-000000000004', 'service_role_positive@example.test', crypt('SyntheticServiceRole_Test#2026!', gen_salt('bf', 10)), '{"full_name": "Service Role Test Student"}'::jsonb, '{"full_name": "Service Role Test Student"}'::jsonb, '{}'::jsonb, '{}'::jsonb),
+    ('50000000-0000-4000-8000-000000000005', 'concurrency_student@example.test', crypt('SyntheticConcurrency_Test#2026!', gen_salt('bf', 10)), '{"full_name": "Concurrency Test Student"}'::jsonb, '{"full_name": "Concurrency Test Student"}'::jsonb, '{}'::jsonb, '{}'::jsonb)
+ON CONFLICT (id) DO UPDATE SET
+    encrypted_password = EXCLUDED.encrypted_password;

@@ -48,9 +48,14 @@
   RewriteRule ^(page|post|category)-sitemap\.xml/?$ https://digitalmuid.in/sitemap.xml [R=301,L]
 
   # -------------------------------------------------------------
-  # 5. Standard SPA Fallback
+  # 5. Standard SPA Fallback (Exempt Express API and Health Endpoints)
   # -------------------------------------------------------------
   RewriteRule ^index\.html$ - [L]
+  RewriteCond %{REQUEST_URI} ^/api/ [OR]
+  RewriteCond %{REQUEST_URI} ^/health [OR]
+  RewriteCond %{REQUEST_URI} ^/healthz
+  RewriteRule ^ - [L]
+
   RewriteCond %{REQUEST_FILENAME} !-f
   RewriteCond %{REQUEST_FILENAME} !-d
   RewriteRule . /index.html [L]

@@ -14,7 +14,6 @@ import {
   Compass,
   ArrowUpRight,
   Calendar,
-  Video,
   ExternalLink,
   Bell,
   CheckCheck,
@@ -34,8 +33,8 @@ import {
 import { StudentEnrollmentWithCourse, LessonProgress, Resource, Framework, Course } from '../types';
 import { INITIAL_COURSES } from '../data/initialData';
 import { progressService, resourceService } from '../services';
-import { isValidProvisionedMeetUrl } from '../services/bookingService';
 import { isParentBundleResource, BUNDLE_SLUG } from '../services/resourceService';
+import { evaluateCoursePricing, formatCoursePriceDisplay } from '../utils/coursePricing';
 
 interface StudentDashboardPageProps {
   navigate: (path: string) => void;
@@ -253,19 +252,6 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
     return 'Student';
   }, [userProfile, currentUser]);
 
-  // Next upcoming consultation
-  const nextUpcomingConsultation = useMemo(() => {
-    const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
-    const valid = studentBookings
-      .filter((b) => b.status !== 'cancelled' && b.status !== 'completed' && (b.date || '') >= todayStr)
-      .sort((a, b) => {
-        const dateDiff = a.date.localeCompare(b.date);
-        if (dateDiff !== 0) return dateDiff;
-        return a.time.localeCompare(b.time);
-      });
-    return valid[0] || null;
-  }, [studentBookings]);
-
   // Computed summary statistics across active enrollments
   const summary = useMemo(() => {
     const totalEnrolled = studentEnrollments.length;
@@ -476,7 +462,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
   return (
     <div id="student-dashboard-root" className="pt-28 sm:pt-32 pb-24 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-12">
       {/* 1. Welcome Section */}
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 pb-6 border-b border-slate-200">
+      <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-6 pb-6 border-b border-slate-200">
         <div className="space-y-3">
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-orange-50 border border-orange-200 text-[#FF6B00] text-xs font-bold uppercase tracking-wider font-interface">
             <GraduationCap className="w-3.5 h-3.5" />
@@ -490,7 +476,7 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 shrink-0">
+        <div className="flex flex-wrap items-center gap-3 xl:justify-end">
           <button
             id="dashboard-saved-shortcut-btn"
             type="button"
@@ -794,109 +780,6 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
         </div>
       ) : null}
 
-      {/* 3.5 Active Upcoming Consultation (Rendered ONLY if student has an existing booked session) */}
-      {nextUpcomingConsultation && (
-        <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="space-y-1">
-              <span className="text-xs font-bold uppercase tracking-widest text-[#1877F2] font-mono">
-                Advisory & Strategy
-              </span>
-              <h2 className="text-2xl font-display font-bold text-slate-900">
-                Upcoming 1-on-1 Consultation
-              </h2>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => navigate('/my-consultations')}
-              className="text-xs font-bold text-[#FF6B00] hover:text-[#e66000] uppercase tracking-wider flex items-center gap-1 cursor-pointer"
-            >
-              <span>View All Sessions ({studentBookings.length})</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          <div className="p-6 sm:p-7 rounded-3xl bg-white border border-slate-200 shadow-xs hover:shadow-md transition-all space-y-5">
-            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-4 border-b border-slate-100">
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-2.5 flex-wrap">
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider bg-emerald-50 text-emerald-700 border border-emerald-200">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                    Upcoming Session
-                  </span>
-                  <span className="text-xs font-mono text-slate-400">
-                    Ref: <strong className="text-slate-700">{nextUpcomingConsultation.bookingCode}</strong>
-                  </span>
-                </div>
-                <h3 className="text-xl font-display font-bold text-slate-900">
-                  {nextUpcomingConsultation.serviceName ? `Consultation: ${nextUpcomingConsultation.serviceName}` : '1-on-1 Consultation Session'}
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Confirmed appointment with Digital Muid.
-                </p>
-              </div>
-
-              <div className="flex items-center gap-3 shrink-0 flex-wrap">
-                {isValidProvisionedMeetUrl(nextUpcomingConsultation.meetUrl) ? (
-                  <a
-                    href={nextUpcomingConsultation.meetUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="px-5 py-2.5 bg-[#1877F2] hover:bg-blue-600 text-white rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shadow-xs cursor-pointer"
-                  >
-                    <Video className="w-4 h-4" />
-                    <span>Join Google Meet</span>
-                    <ExternalLink className="w-3.5 h-3.5 opacity-80" />
-                  </a>
-                ) : (
-                  <span className="px-3.5 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-mono font-semibold flex items-center gap-1.5">
-                    <Clock className="w-3.5 h-3.5 text-amber-600" />
-                    <span>Meeting Link Pending Provisioning</span>
-                  </span>
-                )}
-                <button
-                  type="button"
-                  onClick={() => navigate('/my-consultations')}
-                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold uppercase tracking-wider transition-all cursor-pointer"
-                >
-                  Session Details
-                </button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
-              <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/70 space-y-1">
-                <div className="text-slate-500 font-semibold flex items-center gap-1.5">
-                  <Calendar className="w-3.5 h-3.5 text-[#1877F2]" /> Date
-                </div>
-                <div className="text-sm font-bold text-slate-900 font-display">
-                  {nextUpcomingConsultation.date}
-                </div>
-              </div>
-
-              <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/70 space-y-1">
-                <div className="text-slate-500 font-semibold flex items-center gap-1.5">
-                  <Clock className="w-3.5 h-3.5 text-[#FF6B00]" /> Time Slot
-                </div>
-                <div className="text-sm font-bold text-slate-900 font-mono">
-                  {nextUpcomingConsultation.time} IST
-                </div>
-              </div>
-
-              <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/70 space-y-1">
-                <div className="text-slate-500 font-semibold flex items-center gap-1.5">
-                  <Video className="w-3.5 h-3.5 text-emerald-600" /> Platform
-                </div>
-                <div className="text-sm font-bold text-slate-900">
-                  Google Meet HD
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* 3.6 Suggested Courses Section */}
       <div id="suggested-courses" className="space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1019,22 +902,21 @@ export const StudentDashboardPage: React.FC<StudentDashboardPageProps> = ({ navi
                   {/* Pricing & CTA */}
                   <div className="pt-4 border-t border-slate-100 space-y-3">
                     <div className="flex items-baseline justify-between">
-                      <div className="flex items-baseline gap-2">
-                        {course.offerPrice && course.offerPrice < course.price ? (
-                          <>
+                      {(() => {
+                        const pricing = evaluateCoursePricing(course);
+                        return (
+                          <div className="flex items-baseline gap-2">
                             <span className="text-lg font-bold font-mono text-slate-900">
-                              ₹{course.offerPrice.toLocaleString('en-IN')}
+                              {formatCoursePriceDisplay(pricing.effectivePrice)}
                             </span>
-                            <span className="text-xs text-slate-400 line-through font-mono">
-                              ₹{course.price.toLocaleString('en-IN')}
-                            </span>
-                          </>
-                        ) : (
-                          <span className="text-lg font-bold font-mono text-slate-900">
-                            ₹{(course.price || 0).toLocaleString('en-IN')}
-                          </span>
-                        )}
-                      </div>
+                            {pricing.hasActiveDiscount && (
+                              <span className="text-xs text-slate-400 line-through font-mono">
+                                {formatCoursePriceDisplay(pricing.basePrice)}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     <button

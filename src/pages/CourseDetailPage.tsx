@@ -28,6 +28,7 @@ import { courseService, normalizeCourseCurriculum } from '../services/courseServ
 import { paymentService } from '../services/paymentService';
 import { loadRazorpayCheckoutScript, getClientRazorpayKeyId } from '../lib/razorpay';
 import { isSupabaseConfigured } from '../lib/supabase';
+import { evaluateCoursePricing, formatCoursePriceDisplay } from '../utils/coursePricing';
 
 interface CourseDetailPageProps {
   slug: string;
@@ -58,6 +59,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
     let isMounted = true;
 
     if (!isSupabaseConfigured()) {
+      setFetchedCourse(null);
       setIsFetchingRemote(false);
       setRemoteResolved(true);
       return;
@@ -231,11 +233,25 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
     )
   );
 
+  const pricing = evaluateCoursePricing(course);
+
   const handleInitiateRazorpayCheckout = async () => {
     if (!course?.id) return;
 
     // Duplicate click protection: avoid duplicate API requests or multiple checkout modal instances
     if (isProcessingCheckout || checkoutStatus === 'creating_order' || checkoutStatus === 'opening_checkout') {
+      return;
+    }
+
+    // Free or misconfigured pricing must never create a paid Razorpay order
+    if (pricing.pricingError) {
+      setCheckoutStatus('checkout_failed');
+      setCheckoutError(pricing.pricingError);
+      return;
+    }
+    if (pricing.isFree || pricing.amountInPaise <= 0) {
+      setCheckoutStatus('checkout_failed');
+      setCheckoutError('This course is currently free and does not require a Razorpay payment. Please contact admissions or use enquiry.');
       return;
     }
 
@@ -263,6 +279,26 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
       if (!orderResult.success || !orderResult.orderId) {
         setCheckoutStatus('checkout_failed');
         setCheckoutError(orderResult.error || 'Failed to initialize payment order with server.');
+        setIsProcessingCheckout(false);
+        return;
+      }
+
+      // Guard against stale UI offer pricing (e.g. offer expired or updated between page load and Pay click)
+      if (
+        typeof orderResult.amount === 'number' &&
+        pricing.amountInPaise > 0 &&
+        orderResult.amount !== pricing.amountInPaise
+      ) {
+        if (isSupabaseConfigured()) {
+          courseService.fetchCourseBySlug(slug).then((fresh) => {
+            if (fresh.data) setFetchedCourse(fresh.data);
+          }).catch(() => {});
+        }
+        setCreatedOrder(orderResult);
+        setCheckoutStatus('checkout_failed');
+        setCheckoutError(
+          `Course pricing was just updated on the server to ₹${(orderResult.amount / 100).toLocaleString('en-IN')}. Please review the updated total and click Retry to continue.`
+        );
         setIsProcessingCheckout(false);
         return;
       }
@@ -329,10 +365,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
               if (verifyResult.fulfilled) {
                 // Server confirmed atomic fulfillment in database
                 setCheckoutStatus('fulfilled');
-                notify({
-                  type: 'success',
-                  message: 'Payment verified and masterclass access unlocked!'
-                });
+                notify('Payment verified and masterclass access unlocked!', 'success');
 
                 // Refresh student context authoritatively from database
                 try {
@@ -428,9 +461,9 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
         phone,
         source: 'Course Enquiry',
         interest: course.title,
-        notes: `Role: ${role}. Enrolling in ${course.title} (₹${course.offerPrice || course.price})`,
+        notes: `Role: ${role}. Enrolling in ${course.title} (${formatCoursePriceDisplay(pricing.effectivePrice)})`,
         status: 'New',
-        amount: course.offerPrice || course.price
+        amount: pricing.effectivePrice
       });
       setSubmitted(true);
       notify(`Application received for ${course.title}!`, 'success');
@@ -510,11 +543,11 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
             <div className="text-xs text-slate-500 uppercase tracking-wider font-semibold">Full Masterclass Access</div>
             <div className="flex items-baseline gap-3">
               <span className="text-3xl font-display font-black text-slate-900 font-mono">
-                ₹{course.offerPrice || course.price}
+                {formatCoursePriceDisplay(pricing.effectivePrice)}
               </span>
-              {course.offerPrice && (
+              {pricing.hasActiveDiscount && (
                 <span className="text-base text-slate-400 line-through font-mono">
-                  ₹{course.price}
+                  {formatCoursePriceDisplay(pricing.basePrice)}
                 </span>
               )}
             </div>
@@ -1060,11 +1093,11 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
                         </div>
                         <div className="text-right shrink-0 pl-3">
                           <div className="text-lg font-bold font-mono text-emerald-400">
-                            ₹{course.offerPrice || course.price}
+                            {formatCoursePriceDisplay(pricing.effectivePrice)}
                           </div>
-                          {course.offerPrice && (
+                          {pricing.hasActiveDiscount && (
                             <div className="text-xs font-mono text-slate-500 line-through">
-                              ₹{course.price}
+                              {formatCoursePriceDisplay(pricing.basePrice)}
                             </div>
                           )}
                         </div>
@@ -1125,7 +1158,11 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
                       ) : (
                         <>
                           <CreditCard className="w-4 h-4" />
-                          <span>Pay with Razorpay (₹{course.offerPrice || course.price})</span>
+                          <span>
+                            {pricing.isFree
+                              ? 'Free Access — Submit Enquiry'
+                              : `Pay with Razorpay (${formatCoursePriceDisplay(pricing.effectivePrice)})`}
+                          </span>
                           <ArrowRight className="w-4 h-4" />
                         </>
                       )}

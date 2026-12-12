@@ -4,6 +4,25 @@ import { createClient } from '@supabase/supabase-js';
 const UNCONFIGURED_PLACEHOLDER_URL = 'https://unconfigured-project.supabase.co';
 const UNCONFIGURED_PLACEHOLDER_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.e30.unconfigured_key';
 
+const STAGING_AUTH_STORAGE_KEY = 'digital_muid_supabase_auth_token';
+
+/**
+ * Checks whether the Option C staging backend adapter is enabled in the browser runtime.
+ */
+export const isStagingFrontendAdapterEnabled = (): boolean => {
+  try {
+    if (typeof window !== 'undefined' && (window as any).__ENV__?.STAGING_PG_ADAPTER === true) {
+      return true;
+    }
+  } catch {}
+  try {
+    if (typeof process !== 'undefined' && process.env?.STAGING_PG_ADAPTER === 'true') {
+      return true;
+    }
+  } catch {}
+  return false;
+};
+
 /**
  * Validates whether the runtime environment has supplied a valid Supabase project URL.
  */
@@ -77,6 +96,10 @@ export const getEnvSupabaseAnonKey = (): string | null => {
  * Checks if Supabase authentication and backend are properly configured.
  */
 export const getSupabaseConfigStatus = (): { isConfigured: boolean; error?: string } => {
+  if (isStagingFrontendAdapterEnabled()) {
+    return { isConfigured: true };
+  }
+
   const validUrl = getEnvSupabaseUrl();
   const validKey = getEnvSupabaseAnonKey();
 
@@ -101,19 +124,370 @@ export const isSupabaseConfigured = (): boolean => {
   return getSupabaseConfigStatus().isConfigured;
 };
 
+/**
+ * Creates the staging frontend transport that communicates exclusively with Express `/api/staging/*`.
+ * Used ONLY when `isStagingFrontendAdapterEnabled()` is true.
+ */
+function createStagingFrontendTransport() {
+  const authListeners = new Set<(event: string, session: any) => void>();
+
+  function getStoredSession(): any | null {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return null;
+      const raw = window.localStorage.getItem(STAGING_AUTH_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.access_token || !parsed.user) return null;
+      if (typeof parsed.expires_at === 'number' && parsed.expires_at * 1000 <= Date.now()) {
+        window.localStorage.removeItem(STAGING_AUTH_STORAGE_KEY);
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  function setStoredSession(session: any | null) {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return;
+      if (!session) {
+        window.localStorage.removeItem(STAGING_AUTH_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(STAGING_AUTH_STORAGE_KEY, JSON.stringify(session));
+      }
+    } catch {}
+  }
+
+  function notifyListeners(event: string, session: any | null) {
+    for (const listener of authListeners) {
+      try {
+        listener(event, session);
+      } catch {}
+    }
+  }
+
+  function getAuthHeaders(): Record<string, string> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const session = getStoredSession();
+    if (session?.access_token) {
+      headers['Authorization'] = `Bearer ${session.access_token}`;
+    }
+    return headers;
+  }
+
+  return {
+    auth: {
+      async getSession() {
+        const session = getStoredSession();
+        return { data: { session }, error: null };
+      },
+      async getUser() {
+        const session = getStoredSession();
+        if (!session?.access_token) {
+          return { data: { user: null }, error: null };
+        }
+        try {
+          const res = await fetch('/api/staging/auth/user', {
+            method: 'GET',
+            credentials: 'same-origin',
+            headers: getAuthHeaders()
+          });
+          const body = await res.json();
+          if (!res.ok || body?.error) {
+            setStoredSession(null);
+            return { data: { user: null }, error: body?.error || { message: 'Session expired' } };
+          }
+          return { data: { user: body?.data?.user || session.user }, error: null };
+        } catch {
+          return { data: { user: session.user }, error: null };
+        }
+      },
+      async signInWithPassword(credentials: { email: string; password: string }) {
+        try {
+          const res = await fetch('/api/staging/auth/login', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(credentials)
+          });
+          const body = await res.json();
+          if (!res.ok || body?.error || !body?.data?.session) {
+            return {
+              data: { user: null, session: null },
+              error: body?.error || { message: 'Invalid login credentials' }
+            };
+          }
+          setStoredSession(body.data.session);
+          notifyListeners('SIGNED_IN', body.data.session);
+          return { data: body.data, error: null };
+        } catch (err: any) {
+          return {
+            data: { user: null, session: null },
+            error: { message: err?.message || 'Staging login request failed' }
+          };
+        }
+      },
+      async signUp(credentials: { email: string; password: string; options?: any }) {
+        try {
+          const res = await fetch('/api/staging/auth/signup', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(credentials)
+          });
+          const body = await res.json();
+          if (!res.ok || body?.error || !body?.data?.user) {
+            return {
+              data: { user: null, session: null },
+              error: body?.error || { message: 'Staging registration failed' }
+            };
+          }
+          if (body.data.session) {
+            setStoredSession(body.data.session);
+            notifyListeners('SIGNED_IN', body.data.session);
+          }
+          return { data: body.data, error: null };
+        } catch (err: any) {
+          return {
+            data: { user: null, session: null },
+            error: { message: err?.message || 'Staging signup request failed' }
+          };
+        }
+      },
+      async signOut() {
+        setStoredSession(null);
+        notifyListeners('SIGNED_OUT', null);
+        return { error: null };
+      },
+      async resetPasswordForEmail(_email: string, _options?: any) {
+        return { data: {}, error: null };
+      },
+      async updateUser(attributes: any) {
+        try {
+          const res = await fetch('/api/staging/auth/update-user', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: getAuthHeaders(),
+            body: JSON.stringify(attributes)
+          });
+          const body = await res.json();
+          if (!res.ok || body?.error) {
+            return { data: { user: null }, error: body?.error || { message: 'Failed to update user' } };
+          }
+          return { data: { user: body?.data?.user }, error: null };
+        } catch (err: any) {
+          return { data: { user: null }, error: { message: err?.message || 'Update failed' } };
+        }
+      },
+      onAuthStateChange(callback: (event: string, session: any) => void) {
+        authListeners.add(callback);
+        return {
+          data: {
+            subscription: {
+              unsubscribe() {
+                authListeners.delete(callback);
+              }
+            }
+          }
+        };
+      }
+    },
+
+    from(table: string) {
+      const filters: Array<{ op: string; col: string; val: any }> = [];
+      const orFilters: string[] = [];
+      const orders: Array<{ col: string; ascending?: boolean; nullsFirst?: boolean }> = [];
+      let action = 'select';
+      let selectCols = '*';
+      let selectOpts: any = {};
+      let returning = false;
+      let payload: any = null;
+      let upsertOpts: any = {};
+      let limitVal: number | null = null;
+      let expectMode = 'many';
+
+      const execute = async () => {
+        try {
+          const res = await fetch('/api/staging/query', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: getAuthHeaders(),
+            body: JSON.stringify({
+              table,
+              action,
+              selectCols,
+              selectOpts,
+              returning,
+              payload,
+              upsertOpts,
+              filters,
+              orFilters,
+              orders,
+              limitVal,
+              expectMode
+            })
+          });
+          return await res.json();
+        } catch (err: any) {
+          return { data: null, error: { message: err?.message || 'Staging query network error' } };
+        }
+      };
+
+      const builder: any = {
+        select(cols = '*', opts = {}) {
+          selectCols = cols;
+          selectOpts = opts;
+          if (action !== 'select') {
+            returning = true;
+          }
+          return builder;
+        },
+        insert(data: any) {
+          action = 'insert';
+          payload = data;
+          return builder;
+        },
+        upsert(data: any, opts = {}) {
+          action = 'upsert';
+          payload = data;
+          upsertOpts = opts;
+          return builder;
+        },
+        update(data: any) {
+          action = 'update';
+          payload = data;
+          return builder;
+        },
+        delete() {
+          action = 'delete';
+          return builder;
+        },
+        eq(col: string, val: any) {
+          filters.push({ op: 'eq', col, val });
+          return builder;
+        },
+        neq(col: string, val: any) {
+          filters.push({ op: 'neq', col, val });
+          return builder;
+        },
+        gt(col: string, val: any) {
+          filters.push({ op: 'gt', col, val });
+          return builder;
+        },
+        gte(col: string, val: any) {
+          filters.push({ op: 'gte', col, val });
+          return builder;
+        },
+        lt(col: string, val: any) {
+          filters.push({ op: 'lt', col, val });
+          return builder;
+        },
+        lte(col: string, val: any) {
+          filters.push({ op: 'lte', col, val });
+          return builder;
+        },
+        ilike(col: string, val: any) {
+          filters.push({ op: 'ilike', col, val });
+          return builder;
+        },
+        like(col: string, val: any) {
+          filters.push({ op: 'like', col, val });
+          return builder;
+        },
+        in(col: string, val: any[]) {
+          filters.push({ op: 'in', col, val });
+          return builder;
+        },
+        is(col: string, val: any) {
+          filters.push({ op: 'is', col, val });
+          return builder;
+        },
+        or(expr: string) {
+          orFilters.push(expr);
+          return builder;
+        },
+        order(col: string, opts: { ascending?: boolean; nullsFirst?: boolean } = {}) {
+          orders.push({ col, ascending: opts.ascending, nullsFirst: opts.nullsFirst });
+          return builder;
+        },
+        limit(n: number) {
+          limitVal = n;
+          return builder;
+        },
+        single() {
+          expectMode = 'single';
+          return execute();
+        },
+        maybeSingle() {
+          expectMode = 'maybeSingle';
+          return execute();
+        },
+        then(resolve: any, reject: any) {
+          return execute().then(resolve, reject);
+        }
+      };
+      return builder;
+    },
+
+    async rpc(fnName: string, args: Record<string, any> = {}) {
+      try {
+        const res = await fetch('/api/staging/rpc', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: getAuthHeaders(),
+          body: JSON.stringify({ fnName, args })
+        });
+        return await res.json();
+      } catch (err: any) {
+        return { data: null, error: { message: err?.message || 'Staging RPC network error' } };
+      }
+    },
+
+    storage: {
+      from(_bucket: string) {
+        return {
+          async upload() {
+            return { data: null, error: { message: 'Storage upload disabled in staging adapter' } };
+          },
+          getPublicUrl(pathStr: string) {
+            return { data: { publicUrl: `/downloads/${pathStr}` } };
+          },
+          async createSignedUrl(pathStr: string) {
+            return { data: { signedUrl: `/downloads/${pathStr}` }, error: null };
+          }
+        };
+      }
+    }
+  };
+}
+
 const activeUrl = getEnvSupabaseUrl() || UNCONFIGURED_PLACEHOLDER_URL;
 const activeKey = getEnvSupabaseAnonKey() || UNCONFIGURED_PLACEHOLDER_KEY;
+const stagingModeAtBoot = isStagingFrontendAdapterEnabled();
 
-/**
- * Singleton Supabase Client instance for client-side operations.
- * Uses public publishable/anon key only. Never expose service_role keys on the frontend.
- */
-export const supabase = createClient(activeUrl, activeKey, {
+const productionSupabaseClient = createClient(activeUrl, activeKey, {
   auth: {
-    persistSession: true,
-    autoRefreshToken: true,
-    detectSessionInUrl: true,
-    storageKey: 'digital_muid_supabase_auth_token'
+    persistSession: !stagingModeAtBoot,
+    autoRefreshToken: !stagingModeAtBoot,
+    detectSessionInUrl: !stagingModeAtBoot,
+    storageKey: stagingModeAtBoot ? 'digital_muid_unused_placeholder_key' : STAGING_AUTH_STORAGE_KEY
   }
 });
 
+const stagingFrontendClient = createStagingFrontendTransport();
+
+/**
+ * Singleton Supabase Client instance for client-side operations.
+ * Routes dynamically to the staging Express adapter ONLY when window.__ENV__.STAGING_PG_ADAPTER === true.
+ * Otherwise uses the unmodified production @supabase/supabase-js client.
+ */
+export const supabase: any = new Proxy(productionSupabaseClient as any, {
+  get(target, prop, receiver) {
+    if (isStagingFrontendAdapterEnabled() && prop in stagingFrontendClient) {
+      return (stagingFrontendClient as any)[prop];
+    }
+    const val = Reflect.get(target, prop, receiver);
+    return typeof val === 'function' ? val.bind(target) : val;
+  }
+});

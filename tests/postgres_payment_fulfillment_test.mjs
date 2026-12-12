@@ -227,6 +227,7 @@ async function runRealPaymentTests() {
       `, [SVC_POS_COURSE_ID]);
 
       await setupClient.query("SET LOCAL ROLE service_role;");
+      await setupClient.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
       const roleCheckSvc = await setupClient.query("SELECT current_user AS cu;");
       assert.equal(roleCheckSvc.rows[0].cu, "service_role", "current_user must be exactly 'service_role' during service_role positive test");
 
@@ -285,6 +286,7 @@ async function runRealPaymentTests() {
       await pgClient.query("BEGIN;");
       try {
         await pgClient.query("SET LOCAL ROLE service_role;");
+        await pgClient.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
         const cuRes = await pgClient.query("SELECT current_user AS cu;");
         assert.equal(cuRes.rows[0].cu, "service_role");
 
@@ -383,8 +385,19 @@ async function runRealPaymentTests() {
       });
 
       await setupClient.query("SET LOCAL ROLE service_role;");
+      await setupClient.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
       assert.equal((await setupClient.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
 
+      const acqRes = await setupClient.query(`
+        SELECT public.acquire_consultation_reservation(
+          $1,
+          'primary_consultation',
+          ('2026-12-15 10:00:00'::timestamp AT TIME ZONE 'Asia/Kolkata'),
+          ('2026-12-15 10:45:00'::timestamp AT TIME ZONE 'Asia/Kolkata'),
+          900
+        ) AS payload;
+      `, [consultationOrderId]);
+      assert.equal(acqRes.rows[0].payload.success, true, "Consultation reservation must be acquired before fulfillment");
       const consultationRes = await setupClient.query(`
         SELECT public.fulfill_consultation_payment($1::uuid, $2, $3, $4, 'INR', $5::jsonb, $6::uuid) AS payload;
       `, [testUserId, consultationOrderId, consultationPayId, expectedConsultTotal, bookingDetails, testConsultationProductId]);
@@ -400,6 +413,7 @@ async function runRealPaymentTests() {
       assert.equal(dupConsultRes.rows[0].payload.already_fulfilled, true, "Duplicate consultation fulfillment must return already_fulfilled = true");
 
       await setupClient.query("RESET ROLE;");
+      await setupClient.query("SELECT set_config('request.jwt.claim.role', '', true);");
       const bkgRes = await setupClient.query("SELECT * FROM public.bookings WHERE payment_id = $1;", [consultationPayId]);
       assert.equal(bkgRes.rows.length, 1, "Exactly 1 booking record must exist");
       assert.equal(parseFloat(bkgRes.rows[0].total_amount), expectedConsultTotal);
@@ -416,6 +430,7 @@ async function runRealPaymentTests() {
       `, [testResourceId]);
 
       await setupClient.query("SET LOCAL ROLE service_role;");
+      await setupClient.query("SELECT set_config('request.jwt.claim.role', 'service_role', true);");
       assert.equal((await setupClient.query("SELECT current_user AS cu;")).rows[0].cu, "service_role");
       const resourceRes = await setupClient.query(`
         SELECT public.fulfill_resource_purchase($1::uuid, $2::uuid, 236.00, 'INR', $3, $4, 'Aarav Sharma', 'student1.synthetic@example.test', '9999999999', 'Test Resource V43') AS payload;

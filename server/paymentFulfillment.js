@@ -365,30 +365,164 @@ export function getAuthoritativeResourcePricing(idOrSlug, resourceRecord = null)
 }
 
 /**
+ * Strictly parses a non-negative rupee amount with max 2 decimal places.
+ * Returns null when absent/empty, NaN when malformed/negative/overflow/>2 decimals.
+ *
+ * @param {number|string|null|undefined} rawVal
+ * @returns {number|null}
+ */
+function parseStrictCourseRupees(rawVal) {
+  if (rawVal === null || rawVal === undefined) {
+    return null;
+  }
+  if (typeof rawVal === "boolean") {
+    return NaN;
+  }
+  if (typeof rawVal === "string" && rawVal.trim() === "") {
+    return null;
+  }
+  const num = Number(rawVal);
+  if (!Number.isFinite(num) || num < 0 || num > 99999999.99) {
+    return NaN;
+  }
+  const scaled = num * 100;
+  const rounded = Math.round(scaled);
+  if (!Number.isSafeInteger(rounded) || Math.abs(scaled - rounded) > 1e-6) {
+    return NaN;
+  }
+  return rounded / 100;
+}
+
+/**
+ * Parses an offer_expires_at value into epoch milliseconds.
+ * Date-only YYYY-MM-DD strings resolve to end-of-day IST (23:59:59.999+05:30).
+ * Returns null if absent/empty, NaN if malformed.
+ *
+ * @param {string|Date|null|undefined} rawExpiry
+ * @returns {number|null}
+ */
+function parseCourseOfferExpiryMs(rawExpiry) {
+  if (rawExpiry === null || rawExpiry === undefined) {
+    return null;
+  }
+  if (rawExpiry instanceof Date) {
+    const ms = rawExpiry.getTime();
+    return Number.isFinite(ms) ? ms : NaN;
+  }
+  if (typeof rawExpiry !== "string") {
+    return NaN;
+  }
+  const trimmed = rawExpiry.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const [yStr, mStr, dStr] = trimmed.split("-");
+    const y = Number(yStr);
+    const m = Number(mStr);
+    const d = Number(dStr);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (
+      !Number.isInteger(y) ||
+      !Number.isInteger(m) ||
+      !Number.isInteger(d) ||
+      dt.getUTCFullYear() !== y ||
+      dt.getUTCMonth() + 1 !== m ||
+      dt.getUTCDate() !== d
+    ) {
+      return NaN;
+    }
+    return Date.parse(`${trimmed}T23:59:59.999+05:30`);
+  }
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : NaN;
+}
+
+/**
  * Calculates the authoritative effective course price according to standard business logic:
- * - If offer_price exists, > 0, and offer_expires_at is null or future, use offer_price.
- * - Otherwise use base price.
+ * - Strictly validates base price, offer price (max 2 decimals, <= base price), and offer expiry.
+ * - If offer_price exists, is valid (>= 0 and <= price), and offer_expires_at is null or future,
+ *   effectivePrice = offer_price (including ₹0 free offers, which block paid order creation).
+ * - Otherwise uses base price.
  *
  * @param {object} course - Row from public.courses
- * @returns {{ effectivePrice: number, currency: string, isOfferValid: boolean }}
+ * @param {number} [nowMs=Date.now()]
+ * @returns {{ effectivePrice: number, basePrice: number, offerPrice: number | null, currency: string, isOfferValid: boolean, isFree: boolean, pricingError: string | null }}
  */
-export function calculateAuthoritativeCoursePrice(course) {
-  const basePrice = Number(course?.price) || 0;
-  const offerPrice = course?.offer_price != null ? Number(course.offer_price) : null;
-  const offerExpiresAt = course?.offer_expires_at ? new Date(course.offer_expires_at) : null;
+export function calculateAuthoritativeCoursePrice(course, nowMs = Date.now()) {
+  const currency = String(course?.currency || "INR").trim().toUpperCase() || "INR";
+  const rawBase = course?.price;
+  const parsedBase = parseStrictCourseRupees(rawBase);
 
-  const isOfferValid =
-    offerPrice != null &&
-    offerPrice > 0 &&
-    (!offerExpiresAt || offerExpiresAt.getTime() > Date.now());
+  if (parsedBase === null || Number.isNaN(parsedBase)) {
+    return {
+      effectivePrice: 0,
+      basePrice: 0,
+      offerPrice: null,
+      currency,
+      isOfferValid: false,
+      isFree: false,
+      pricingError: "Invalid course pricing configuration (standard price must be non-negative INR with max 2 decimals)."
+    };
+  }
 
-  const effectivePrice = isOfferValid ? offerPrice : basePrice;
-  const currency = (course?.currency || "INR").toUpperCase();
+  const rawOffer = course?.offer_price !== undefined ? course.offer_price : course?.offerPrice;
+  const parsedOffer = parseStrictCourseRupees(rawOffer);
+
+  if (Number.isNaN(parsedOffer)) {
+    return {
+      effectivePrice: 0,
+      basePrice: parsedBase,
+      offerPrice: null,
+      currency,
+      isOfferValid: false,
+      isFree: false,
+      pricingError: "Invalid course offer price configuration (must be non-negative INR with max 2 decimals)."
+    };
+  }
+
+  if (parsedOffer !== null && parsedOffer > parsedBase) {
+    return {
+      effectivePrice: 0,
+      basePrice: parsedBase,
+      offerPrice: parsedOffer,
+      currency,
+      isOfferValid: false,
+      isFree: false,
+      pricingError: "Invalid course offer price configuration (offer price cannot exceed standard price)."
+    };
+  }
+
+  const rawExpiry =
+    course?.offer_expires_at !== undefined ? course.offer_expires_at : course?.offerExpiresAt;
+  const offerExpiresAtMs = parseCourseOfferExpiryMs(rawExpiry);
+
+  if (Number.isNaN(offerExpiresAtMs)) {
+    return {
+      effectivePrice: 0,
+      basePrice: parsedBase,
+      offerPrice: parsedOffer,
+      currency,
+      isOfferValid: false,
+      isFree: false,
+      pricingError: "Invalid course offer expiry date configuration."
+    };
+  }
+
+  const isOfferNotExpired = offerExpiresAtMs === null || offerExpiresAtMs > nowMs;
+  const hasActiveOfferRecord = parsedOffer !== null && isOfferNotExpired;
+  const isOfferValid = hasActiveOfferRecord && parsedOffer < parsedBase;
+  const effectivePrice = hasActiveOfferRecord ? parsedOffer : parsedBase;
+  const isFree = effectivePrice === 0;
 
   return {
     effectivePrice,
+    basePrice: parsedBase,
+    offerPrice: parsedOffer,
     currency,
-    isOfferValid
+    isOfferValid,
+    isFree,
+    pricingError: null
   };
 }
 

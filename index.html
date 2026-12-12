@@ -268,6 +268,18 @@
           return;
         }
 
+        // Disable production GTM & analytics in staging environments
+        var runtimeEnv = w.__ENV__ || {};
+        var runtimeAppEnv = String(runtimeEnv.APP_ENV || '').toLowerCase();
+        if (
+          runtimeEnv.DISABLE_ANALYTICS === true ||
+          runtimeEnv.STAGING_PG_ADAPTER === true ||
+          runtimeAppEnv === 'staging' ||
+          runtimeAppEnv.indexOf('staging') !== -1
+        ) {
+          return;
+        }
+
         var cleanPathAndQuery = (w.location.pathname || '/') + currentSearch;
         var cleanHref = (w.location.origin || '') + cleanPathAndQuery;
 

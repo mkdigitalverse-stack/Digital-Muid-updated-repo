@@ -2,6 +2,7 @@ import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import { Course, CourseModule, CourseLesson, CourseLessonMedia, CourseEnrollment, PlaybackAuthorization } from '../types';
 import { slugify } from './articleService';
 import { INITIAL_COURSES } from '../data/initialData';
+import { normalizeOfferExpiryInputToIso } from '../utils/coursePricing';
 
 /**
  * Normalizes course curriculum from JSONB or array payload into structured CourseModule objects.
@@ -220,8 +221,8 @@ export const mapCourseToDbPayload = (course: Partial<Course>) => {
       : null;
   }
   if (course.offerExpiresAt !== undefined || course.offer_expires_at !== undefined) {
-    const val = course.offerExpiresAt || course.offer_expires_at;
-    payload.offer_expires_at = val ? new Date(val).toISOString() : null;
+    const val = course.offerExpiresAt !== undefined ? course.offerExpiresAt : course.offer_expires_at;
+    payload.offer_expires_at = val ? normalizeOfferExpiryInputToIso(String(val)) : null;
   }
   if (course.currency !== undefined) {
     payload.currency = String(course.currency || 'INR').trim();

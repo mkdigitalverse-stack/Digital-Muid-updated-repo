@@ -20,6 +20,10 @@ import {
 import {
   isResourceTokenSecretConfigured
 } from "./resourceToken.js";
+import {
+  sendPaymentFailedEmail,
+  hasAlreadySent
+} from "./mailerService.js";
 
 /**
  * Handles incoming Razorpay webhook notifications.
@@ -59,7 +63,7 @@ export async function handleRazorpayWebhook(req, res) {
       });
     }
 
-    // Extract unaltered raw body bytes
+    // Extract unaltered raw body bytes (STRICT: require raw Buffer; zero JSON.stringify fallback)
     let rawBody;
     if (Buffer.isBuffer(req.body)) {
       rawBody = req.body;
@@ -67,18 +71,15 @@ export async function handleRazorpayWebhook(req, res) {
       rawBody = req.rawBody;
     } else if (typeof req.body === "string") {
       rawBody = Buffer.from(req.body, "utf8");
-    } else if (req.body && Object.keys(req.body).length > 0) {
-      // In case body was already parsed before reaching this handler
-      rawBody = Buffer.from(JSON.stringify(req.body), "utf8");
     } else {
       rawBody = Buffer.alloc(0);
     }
 
     if (rawBody.length === 0) {
-      console.warn("[Razorpay Webhook] Received empty request body.");
+      console.warn("[Razorpay Webhook] Rejected request: original raw body bytes are unavailable or empty.");
       return res.status(400).json({
         success: false,
-        error: "Empty webhook request body."
+        error: "Original raw request body bytes required for cryptographic signature verification."
       });
     }
 
@@ -419,12 +420,13 @@ export async function handleRazorpayWebhook(req, res) {
               });
             }
 
-            const { effectivePrice, currency: courseCurrency, isOfferValid } =
+            const { effectivePrice, currency: courseCurrency, isOfferValid, pricingError } =
               calculateAuthoritativeCoursePrice(courseRecord);
             const expectedCurrency = String(courseCurrency || "INR").trim().toUpperCase();
-            const expectedAmountInPaise = toPaiseStrict(effectivePrice);
+            const expectedAmountInPaise = pricingError ? null : toPaiseStrict(effectivePrice);
 
             if (
+              pricingError ||
               expectedCurrency !== "INR" ||
               !expectedAmountInPaise ||
               expectedAmountInPaise <= 0 ||
@@ -432,7 +434,7 @@ export async function handleRazorpayWebhook(req, res) {
               ordAmountPaise !== expectedAmountInPaise
             ) {
               console.warn(
-                `[Razorpay Webhook] Course paise or currency mismatch for ${courseId}: paid=${payAmountPaise}, order=${ordAmountPaise}, expected=${expectedAmountInPaise}, currency=${expectedCurrency}, isOfferValid=${isOfferValid}`
+                `[Razorpay Webhook] Course paise, currency, or pricing mismatch for ${courseId}: paid=${payAmountPaise}, order=${ordAmountPaise}, expected=${expectedAmountInPaise}, currency=${expectedCurrency}, isOfferValid=${isOfferValid}, pricingError=${pricingError || "none"}`
               );
               return res.status(200).json({
                 status: "received",
@@ -1199,16 +1201,292 @@ export async function handleRazorpayWebhook(req, res) {
         });
       }
 
-      case "payment.failed":
+      case "payment.failed": {
+        const cleanOrderId = String(orderId || "").trim();
+        const cleanPaymentId = String(paymentId || "").trim();
         console.log(
-          `[Razorpay Webhook] Cryptographically verified event: payment.failed (orderId: ${orderId}, paymentId: ${paymentId})`
+          `[Razorpay Webhook] Cryptographically verified event: payment.failed (orderId: ${cleanOrderId || "none"}, paymentId: ${cleanPaymentId || "none"})`
         );
+
+        const rawPaymentStatus = String(paymentEntity?.status || "").trim().toLowerCase();
+        if (rawPaymentStatus === "captured") {
+          return res.status(200).json({
+            status: "received",
+            event: "payment.failed",
+            acknowledged: true,
+            fulfilled: false,
+            emailDelivered: false,
+            emailSkipped: true,
+            code: "IGNORED_CAPTURED_STATUS"
+          });
+        }
+
+        if (!cleanPaymentId && !cleanOrderId) {
+          return res.status(200).json({
+            status: "received",
+            event: "payment.failed",
+            acknowledged: true,
+            fulfilled: false,
+            emailDelivered: false,
+            emailSkipped: true,
+            code: "MISSING_PAYMENT_REFERENCE"
+          });
+        }
+
+        const dedupPaymentKey = cleanPaymentId || `failed_${cleanOrderId}`;
+        if (await hasAlreadySent(dedupPaymentKey, "payment_failed")) {
+          return res.status(200).json({
+            status: "received",
+            event: "payment.failed",
+            acknowledged: true,
+            fulfilled: false,
+            emailDelivered: true,
+            duplicatePrevented: true
+          });
+        }
+
+        const supabaseServer = getSupabaseServerClient();
+        const razorpay = getRazorpayClient();
+
+        // Check if this order was already fulfilled/captured (out-of-order or earlier retry succeeded)
+        if (supabaseServer && cleanOrderId) {
+          try {
+            const { data: existingPaid, error: orderCheckErr } = await supabaseServer
+              .from("payments")
+              .select("id, status")
+              .eq("razorpay_order_id", cleanOrderId)
+              .maybeSingle();
+            if (orderCheckErr && orderCheckErr.code !== "PGRST205") {
+              console.warn(
+                "[Razorpay Webhook] Database unavailable checking order status on payment.failed:",
+                orderCheckErr?.message || orderCheckErr
+              );
+              return res.status(503).json({
+                success: false,
+                status: "retry_required",
+                event: "payment.failed",
+                acknowledged: false,
+                retryable: true,
+                fulfilled: false,
+                emailDelivered: false,
+                code: "DATABASE_UNAVAILABLE",
+                error: "Temporary database error while checking order payment status."
+              });
+            }
+            const paidStatus = String(existingPaid?.status || "").trim().toLowerCase();
+            if (["captured", "paid", "fulfilled", "completed"].includes(paidStatus)) {
+              return res.status(200).json({
+                status: "received",
+                event: "payment.failed",
+                acknowledged: true,
+                fulfilled: false,
+                alreadyFulfilled: true,
+                emailDelivered: false,
+                emailSkipped: true,
+                code: "ORDER_ALREADY_FULFILLED"
+              });
+            }
+          } catch (orderCheckErr) {
+            if (orderCheckErr?.code !== "PGRST205") {
+              console.warn(
+                "[Razorpay Webhook] Database exception checking order status on payment.failed:",
+                orderCheckErr?.message || orderCheckErr
+              );
+              return res.status(503).json({
+                success: false,
+                status: "retry_required",
+                event: "payment.failed",
+                acknowledged: false,
+                retryable: true,
+                fulfilled: false,
+                emailDelivered: false,
+                code: "DATABASE_UNAVAILABLE",
+                error: "Temporary database exception while checking order payment status."
+              });
+            }
+          }
+        }
+
+        // Gather metadata from signed webhook payload, optionally enriched by gateway order & Supabase
+        let mergedNotes = {
+          ...(orderEntity?.notes && typeof orderEntity.notes === "object" ? orderEntity.notes : {}),
+          ...(paymentEntity?.notes && typeof paymentEntity.notes === "object" ? paymentEntity.notes : {})
+        };
+        let gatewayOrder = orderEntity || null;
+
+        if (razorpay && cleanOrderId && (!mergedNotes.itemType || !mergedNotes.customerEmail)) {
+          try {
+            const fetchedOrder = await razorpay.orders.fetch(cleanOrderId);
+            if (fetchedOrder && typeof fetchedOrder === "object") {
+              gatewayOrder = fetchedOrder;
+              if (fetchedOrder.notes && typeof fetchedOrder.notes === "object") {
+                mergedNotes = { ...fetchedOrder.notes, ...mergedNotes };
+              }
+            }
+          } catch (fetchErr) {
+            console.warn("[Razorpay Webhook] Non-fatal gateway order fetch error on payment.failed:", fetchErr?.message || fetchErr);
+          }
+        }
+
+        const itemTypeRaw = String(mergedNotes.itemType || "").trim().toLowerCase();
+        let itemType = itemTypeRaw || (mergedNotes.courseId ? "course" : mergedNotes.resourceId ? "resource" : "course");
+        let itemTitle = String(
+          mergedNotes.courseTitle ||
+          mergedNotes.resourceTitle ||
+          mergedNotes.serviceName ||
+          (itemType === "consultation" ? "1-on-1 Growth Consultation" : "DigitalMuid Program")
+        ).trim();
+        let itemSlug = String(mergedNotes.courseSlug || mergedNotes.resourceSlug || "").trim();
+        let itemId = String(mergedNotes.courseId || mergedNotes.resourceId || mergedNotes.productId || "").trim();
+
+        let recipientEmail = String(paymentEntity?.email || mergedNotes.customerEmail || "").trim().toLowerCase();
+        let customerName = String(mergedNotes.customerName || "").trim() || "Valued Customer";
+
+        if (supabaseServer) {
+          // Resolve authoritative course/resource metadata & missing customer email safely
+          if (itemType === "course" && mergedNotes.courseId) {
+            try {
+              const rawCid = String(mergedNotes.courseId).trim();
+              const courseQuery = isValidUUID(rawCid)
+                ? supabaseServer.from("courses").select("id, slug, title").eq("id", rawCid).maybeSingle()
+                : supabaseServer.from("courses").select("id, slug, title").eq("slug", rawCid).maybeSingle();
+              const { data: courseRec } = await courseQuery;
+              if (courseRec) {
+                itemId = courseRec.id || itemId;
+                itemSlug = courseRec.slug || itemSlug;
+                itemTitle = courseRec.title || itemTitle;
+              }
+            } catch {
+              // Non-fatal fallback to note title
+            }
+          } else if (itemType === "resource" && mergedNotes.resourceId) {
+            try {
+              const rawRid = String(mergedNotes.resourceId).trim();
+              const resQuery = isValidUUID(rawRid)
+                ? supabaseServer.from("resources").select("id, slug, title, name").eq("id", rawRid).maybeSingle()
+                : supabaseServer.from("resources").select("id, slug, title, name").eq("slug", rawRid).maybeSingle();
+              const { data: resRec } = await resQuery;
+              if (resRec) {
+                itemId = resRec.id || itemId;
+                itemSlug = resRec.slug || itemSlug;
+                itemTitle = resRec.title || resRec.name || itemTitle;
+              }
+            } catch {
+              // Non-fatal fallback to note title
+            }
+          } else if (itemType === "consultation" && cleanOrderId) {
+            try {
+              const { data: draftRec } = await supabaseServer
+                .from("consultation_order_drafts")
+                .select("customer_email, customer_name, service_name")
+                .eq("razorpay_order_id", cleanOrderId)
+                .maybeSingle();
+              if (draftRec) {
+                if (!recipientEmail && draftRec.customer_email) {
+                  recipientEmail = String(draftRec.customer_email).trim().toLowerCase();
+                }
+                if (customerName === "Valued Customer" && draftRec.customer_name) {
+                  customerName = String(draftRec.customer_name).trim();
+                }
+                if (draftRec.service_name) {
+                  itemTitle = draftRec.service_name;
+                }
+              }
+            } catch {
+              // Non-fatal fallback
+            }
+          }
+
+          const noteUserId = String(mergedNotes.userId || "").trim();
+          if (noteUserId && isValidUUID(noteUserId) && (!recipientEmail || customerName === "Valued Customer")) {
+            try {
+              const [authRes, profRes] = await Promise.allSettled([
+                supabaseServer.auth?.admin?.getUserById ? supabaseServer.auth.admin.getUserById(noteUserId) : Promise.resolve(null),
+                supabaseServer.from("profiles").select("full_name").eq("id", noteUserId).maybeSingle()
+              ]);
+              if (!recipientEmail && authRes.status === "fulfilled" && authRes.value?.data?.user?.email) {
+                recipientEmail = String(authRes.value.data.user.email).trim().toLowerCase();
+              }
+              if (customerName === "Valued Customer") {
+                if (profRes.status === "fulfilled" && profRes.value?.data?.full_name) {
+                  customerName = String(profRes.value.data.full_name).trim();
+                } else if (authRes.status === "fulfilled" && authRes.value?.data?.user?.user_metadata?.full_name) {
+                  customerName = String(authRes.value.data.user.user_metadata.full_name).trim();
+                }
+              }
+            } catch {
+              // Non-fatal fallback
+            }
+          }
+        }
+
+        if (!recipientEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
+          console.warn(
+            `[Razorpay Webhook] Skipped failed-payment email for payment ${dedupPaymentKey}: verified recipient email unavailable.`
+          );
+          return res.status(200).json({
+            status: "received",
+            event: "payment.failed",
+            acknowledged: true,
+            fulfilled: false,
+            emailDelivered: false,
+            emailSkipped: true,
+            code: "MISSING_CUSTOMER_EMAIL"
+          });
+        }
+
+        const rawAmountPaise = Number(paymentEntity?.amount ?? gatewayOrder?.amount ?? 0);
+        const amountRupees =
+          Number.isSafeInteger(rawAmountPaise) && rawAmountPaise > 0
+            ? rawAmountPaise / 100
+            : null;
+        const failureCurrency =
+          String(paymentEntity?.currency || gatewayOrder?.currency || "INR").trim().toUpperCase() || "INR";
+        const failureReason = String(
+          paymentEntity?.error_description ||
+          paymentEntity?.error_reason ||
+          ""
+        ).trim();
+
+        const mailRes = await sendPaymentFailedEmail({
+          to: recipientEmail,
+          customerName,
+          itemTitle,
+          itemType,
+          itemSlug,
+          itemId,
+          amount: amountRupees,
+          currency: failureCurrency,
+          orderId: cleanOrderId,
+          paymentId: cleanPaymentId,
+          failureReason
+        });
+
+        if (!mailRes?.success && mailRes?.retryable !== false) {
+          return res.status(503).json({
+            success: false,
+            status: "retry_required",
+            event: "payment.failed",
+            acknowledged: false,
+            retryable: true,
+            fulfilled: false,
+            emailDelivered: false,
+            code: mailRes?.code || "EMAIL_DISPATCH_FAILED",
+            error: mailRes?.error || "Transient error dispatching failed-payment notification."
+          });
+        }
+
         return res.status(200).json({
           status: "received",
           event: "payment.failed",
           acknowledged: true,
-          fulfilled: false
+          fulfilled: false,
+          emailDelivered: Boolean(mailRes?.success && !mailRes?.skipped),
+          ...(mailRes?.skipped ? { emailSkipped: true, reason: mailRes.reason } : {}),
+          ...(mailRes?.duplicatePrevented ? { duplicatePrevented: true } : {}),
+          ...(!mailRes?.success && mailRes?.code ? { code: mailRes.code } : {})
         });
+      }
 
       default:
         console.log(

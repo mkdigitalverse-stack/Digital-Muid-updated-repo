@@ -836,7 +836,7 @@ export const CoursePlayerPage: React.FC<CoursePlayerPageProps> = ({ slug, naviga
                   </p>
                 </div>
               ) : playbackAuth?.authorized && playbackAuth.assetId ? (
-                playbackAuth.provider === 'youtube' ? (
+                (playbackAuth.provider === 'youtube' || playbackAuth.provider === 'youtube_unlisted') ? (
                   <iframe
                     src={`https://www.youtube-nocookie.com/embed/${playbackAuth.assetId}?autoplay=1&rel=0&modestbranding=1${
                       savedPositionSeconds > 5 ? `&start=${savedPositionSeconds}` : ''

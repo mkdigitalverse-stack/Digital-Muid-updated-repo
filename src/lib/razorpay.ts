@@ -10,8 +10,40 @@
 declare global {
   interface Window {
     Razorpay?: any;
-    __ENV__?: Record<string, string>;
+    __ENV__?: Record<string, any>;
   }
+}
+
+function isClientStagingRuntime(): boolean {
+  if (typeof window === 'undefined' || !window.__ENV__) {
+    return false;
+  }
+  const env = window.__ENV__;
+  const appEnv = typeof env.APP_ENV === 'string' ? env.APP_ENV.trim().toLowerCase() : '';
+  return (
+    env.STAGING_PG_ADAPTER === true ||
+    env.STAGING_PG_ADAPTER === 'true' ||
+    appEnv === 'staging' ||
+    appEnv.includes('staging')
+  );
+}
+
+function isValidStagingTestRazorpayKey(key: string): boolean {
+  const trimmed = key.trim();
+  if (!trimmed.startsWith('rzp_test_')) {
+    return false;
+  }
+  const lower = trimmed.toLowerCase();
+  if (
+    trimmed.length < 14 ||
+    lower.includes('placeholder') ||
+    lower.includes('your_') ||
+    lower.includes('example') ||
+    lower.includes('dummy')
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -58,8 +90,33 @@ export function loadRazorpayCheckoutScript(): Promise<boolean> {
 
 /**
  * Returns the public Razorpay Key ID configured for the frontend environment.
+ *
+ * In staging (`window.__ENV__.APP_ENV === "staging"` or `STAGING_PG_ADAPTER === true`):
+ * - Strictly reads runtime `window.__ENV__.VITE_RAZORPAY_KEY_ID` (never falls back to
+ *   build-time `import.meta.env.VITE_RAZORPAY_KEY_ID`).
+ * - Rejects every `rzp_live_*`, non-`rzp_test_*`, and placeholder key.
+ *
+ * Outside staging (production/local dev), preserves standard key resolution unchanged.
  */
 export function getClientRazorpayKeyId(): string | null {
+  if (isClientStagingRuntime()) {
+    const runtimeKey =
+      typeof window !== 'undefined' && window.__ENV__
+        ? window.__ENV__.VITE_RAZORPAY_KEY_ID
+        : undefined;
+
+    if (typeof runtimeKey !== 'string') {
+      return null;
+    }
+
+    const trimmed = runtimeKey.trim();
+    if (!trimmed || !isValidStagingTestRazorpayKey(trimmed)) {
+      return null;
+    }
+
+    return trimmed;
+  }
+
   let key: any = undefined;
 
   try {

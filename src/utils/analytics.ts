@@ -397,6 +397,16 @@ function sanitizeEventParams(input: Record<string, any>): Record<string, any> | 
 export function trackEvent(eventName: string, params: Record<string, any> = {}): void {
   try {
     if (typeof window === 'undefined') return;
+    const runtimeEnv = (window as any).__ENV__;
+    const runtimeAppEnv = String(runtimeEnv?.APP_ENV || '').toLowerCase();
+    if (
+      runtimeEnv?.DISABLE_ANALYTICS === true ||
+      runtimeEnv?.STAGING_PG_ADAPTER === true ||
+      runtimeAppEnv === 'staging' ||
+      runtimeAppEnv.includes('staging')
+    ) {
+      return;
+    }
     if (typeof eventName !== 'string' || !eventName.trim()) return;
     const cleanEventName = sanitizeStringValue(eventName.trim());
     if (!cleanEventName) return;

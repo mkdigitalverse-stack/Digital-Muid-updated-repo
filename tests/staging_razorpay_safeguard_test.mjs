@@ -14,12 +14,15 @@
  */
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import {
   isStagingEnvironment,
   validateStagingRazorpayConfig,
   getRazorpayKeyId,
   isRazorpayConfigured,
   getRazorpayClient,
+  verifyPaymentSignature,
+  verifyWebhookSignature,
   _resetRazorpayInstanceForTesting
 } from "../server/razorpay.js";
 
@@ -191,8 +194,61 @@ try {
   assert.ok(true, "Offline test harness completed with zero network calls.");
   console.log("✅ Test 8 Passed: No live payment API calls occurred.");
 
+  // ---------------------------------------------------------------------------
+  // TEST 9: STAGING_PG_ADAPTER=true automatically activates staging safeguards
+  // ---------------------------------------------------------------------------
+  console.log("Test 9: STAGING_PG_ADAPTER=true auto-activates Razorpay safeguards...");
+  restoreEnv();
+  process.env.NODE_ENV = "production";
+  delete process.env.APP_ENV;
+  delete process.env.STAGING;
+  delete process.env.ALLOW_STAGING_TEST_WRITES;
+  process.env.STAGING_PG_ADAPTER = "true";
+  process.env.RAZORPAY_KEY_ID = "rzp_live_forbiddenUnderAdapter";
+  process.env.VITE_RAZORPAY_KEY_ID = "rzp_live_forbiddenUnderAdapter";
+  process.env.RAZORPAY_KEY_SECRET = "live_secret_adapter_test";
+
+  assert.equal(isStagingEnvironment(), true, "STAGING_PG_ADAPTER=true must activate staging safeguards");
+  const t9Live = validateStagingRazorpayConfig();
+  assert.equal(t9Live.valid, false);
+  assert.equal(t9Live.reason, "NON_TEST_KEY_REJECTED");
+  assert.equal(getRazorpayClient(), null);
+  const t9Sig = crypto
+    .createHmac("sha256", "live_secret_adapter_test")
+    .update("ord_1|pay_1")
+    .digest("hex");
+  assert.equal(verifyPaymentSignature("ord_1", "pay_1", t9Sig), false, "verifyPaymentSignature must fail closed in invalid staging config");
+
+  // Placeholder rejection
+  process.env.RAZORPAY_KEY_ID = "rzp_test_placeholder_key";
+  process.env.VITE_RAZORPAY_KEY_ID = "rzp_test_placeholder_key";
+  process.env.RAZORPAY_KEY_SECRET = "your_razorpay_key_secret_here";
+  assert.equal(validateStagingRazorpayConfig().valid, false);
+  assert.equal(validateStagingRazorpayConfig().reason, "INVALID_STAGING_KEY");
+
+  // Valid rzp_test_* accepted under STAGING_PG_ADAPTER=true
+  process.env.RAZORPAY_KEY_ID = "rzp_test_adapterValid99";
+  process.env.VITE_RAZORPAY_KEY_ID = "rzp_test_adapterValid99";
+  process.env.RAZORPAY_KEY_SECRET = "valid_staging_secret_99";
+  _resetRazorpayInstanceForTesting();
+  assert.equal(validateStagingRazorpayConfig().valid, true);
+  assert.equal(isRazorpayConfigured(), true);
+  assert.ok(getRazorpayClient());
+  console.log("✅ Test 9 Passed: STAGING_PG_ADAPTER=true enforces rzp_test_* only and fails closed.");
+
+  // ---------------------------------------------------------------------------
+  // TEST 10: Webhook signature verification remains strictly enforced
+  // ---------------------------------------------------------------------------
+  console.log("Test 10: Webhook HMAC verification remains strict...");
+  process.env.RAZORPAY_WEBHOOK_SECRET = "whsec_test_secret_strict_1234";
+  const webhookBody = Buffer.from(JSON.stringify({ event: "payment.captured" }), "utf8");
+  const validWhSig = crypto.createHmac("sha256", "whsec_test_secret_strict_1234").update(webhookBody).digest("hex");
+  assert.equal(verifyWebhookSignature(webhookBody, validWhSig), true);
+  assert.equal(verifyWebhookSignature(webhookBody, "tampered_signature"), false);
+  console.log("✅ Test 10 Passed: Webhook HMAC verification strictly enforced.");
+
   console.log("\n========================================================");
-  console.log("SUCCESS: ALL 8 STAGING RAZORPAY SAFEGUARD TESTS PASSED");
+  console.log("SUCCESS: ALL 10 STAGING RAZORPAY SAFEGUARD TESTS PASSED");
   console.log("========================================================");
 } finally {
   restoreEnv();

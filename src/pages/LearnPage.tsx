@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useApp } from '../context/AppContext';
 import { GraduationCap, Sparkles, Clock, Users, CheckCircle2, ArrowRight, BookOpen, ShieldCheck, Heart } from 'lucide-react';
+import { evaluateCoursePricing, formatCoursePriceDisplay } from '../utils/coursePricing';
 
 interface LearnPageProps {
   navigate: (path: string) => void;
@@ -152,14 +153,21 @@ export const LearnPage: React.FC<LearnPageProps> = ({ navigate }) => {
               <div className="pt-4 border-t border-slate-100 flex items-center justify-between">
                 <div>
                   <div className="text-[10px] text-slate-500 uppercase tracking-wider font-semibold">Tuition</div>
-                  <div className="flex items-baseline gap-2">
-                    <span className="text-xl font-bold text-slate-900 font-mono">
-                      {course.priceFormatted || (course.price ? `₹${course.offerPrice || course.price}` : 'Enquire')}
-                    </span>
-                    {course.offerPrice && course.price && (
-                      <span className="text-xs text-slate-400 line-through font-mono">₹{course.price}</span>
-                    )}
-                  </div>
+                  {(() => {
+                    const pricing = evaluateCoursePricing(course);
+                    return (
+                      <div className="flex items-baseline gap-2">
+                        <span className="text-xl font-bold text-slate-900 font-mono">
+                          {course.priceFormatted || formatCoursePriceDisplay(pricing.effectivePrice)}
+                        </span>
+                        {pricing.hasActiveDiscount && (
+                          <span className="text-xs text-slate-400 line-through font-mono">
+                            {formatCoursePriceDisplay(pricing.basePrice)}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
                 <button
                   type="button"

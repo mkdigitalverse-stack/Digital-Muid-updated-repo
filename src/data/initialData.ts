@@ -880,6 +880,39 @@ export const INITIAL_RESOURCES: Resource[] = [
       'Email nurture sequence scripts with 40%+ open rates',
       'Retargeting pixel event mapping blueprint'
     ]
+  },
+  {
+    id: '2d50e5e3-711d-4461-a70d-0ed54dd29f17',
+    slug: 'meta-ads-campaign-planner-bundle',
+    title: 'Meta Ads Campaign Planner Bundle',
+    name: 'Meta Ads Campaign Planner Bundle',
+    resourceType: 'Toolkit',
+    type: 'Toolkit',
+    description: 'Complete 4-deliverable paid growth toolkit: Planner Workbook, Break-Even Budget Calculator, 10 Copy Frameworks, and Pre-Launch Tracking Checklist.',
+    thumbnailUrl: 'https://images.unsplash.com/photo-1460925895917-afdab827c52f?auto=format&fit=crop&w=800&q=80',
+    coverImage: 'https://images.unsplash.com/photo-1460925895917-afdab827c52f?auto=format&fit=crop&w=800&q=80',
+    fileUrl: '/downloads/meta-ads-campaign-planner-bundle.zip',
+    category: 'Paid Ads',
+    leadCaptureRequired: false,
+    isFeatured: true,
+    featured: true,
+    downloadCount: 1840,
+    status: 'published',
+    fileSize: '12.4 MB',
+    fileType: 'ZIP',
+    format: 'Bundle Asset (4 Tools)',
+    author: 'Digital Muid',
+    readingTimeMinutes: 30,
+    accessType: 'paid',
+    price: 299,
+    originalPrice: 999,
+    currency: 'INR',
+    previewPoints: [
+      'The Meta Ads Campaign Planner Workbook (PDF)',
+      'The Ad Budget Break-Even Calculator (XLSX)',
+      '10 High-Converting Meta Ads Copy Frameworks (PDF)',
+      'Pre-Launch & Tracking Audit Checklist (PDF)'
+    ]
   }
 ];
 

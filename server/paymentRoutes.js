@@ -2,6 +2,9 @@ import express from "express";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import { fileURLToPath } from "url";
+
+const __paymentRouteDir = typeof __dirname !== "undefined" ? __dirname : process.cwd();
 import {
   getRazorpayClient,
   getRazorpayKeyId,
@@ -15,6 +18,7 @@ import {
   checkIsAdmin,
   isValidUUID
 } from "./supabaseServer.js";
+import { extractOptionalBearerAuthHeader } from "./stagingSecurity.js";
 import { handleRazorpayWebhook } from "./paymentWebhook.js";
 import {
   AUTHORITATIVE_PAID_RESOURCES,
@@ -36,6 +40,7 @@ import {
   getAuthoritativeSupplierGstInfo,
   SupplierGstConfigurationError
 } from "./invoiceService.js";
+import { parseIstBookingDateTimeToUtc } from "./calendarService.js";
 import {
   formatStudentId,
   formatEnrollmentId,
@@ -63,7 +68,11 @@ import {
   verifyTokenGuestIdentityBinding,
   extractResourceAccessToken
 } from "./resourceToken.js";
-import { sendConsultationMeetingLinkEmail } from "./mailerService.js";
+import {
+  sendConsultationMeetingLinkEmail,
+  sendAdminLeadNotificationEmail
+} from "./mailerService.js";
+import { validateServerPhoneInput } from "./pgStagingAdapter.js";
 import { isValidProvisionedMeetUrl } from "./calendarService.js";
 
 export {
@@ -88,14 +97,11 @@ export {
  * - Present header with invalid/expired JWT -> { user: null, authError }
  */
 async function resolveOptionalAuthHeader(authHeader) {
-  if (authHeader === undefined || authHeader === null) {
+  const extracted = extractOptionalBearerAuthHeader(authHeader);
+  if (!extracted.present || !extracted.header) {
     return { user: null, authError: null };
   }
-  const normalized = String(authHeader).trim();
-  if (!normalized) {
-    return { user: null, authError: null };
-  }
-  const { user, error } = await verifySupabaseToken(normalized);
+  const { user, error } = await verifySupabaseToken(extracted.header);
   if (error || !user) {
     return {
       user: null,
@@ -108,6 +114,11 @@ async function resolveOptionalAuthHeader(authHeader) {
 // ==============================================================================
 // RATE LIMITING FOR SENSITIVE BILLING & ASSET DOWNLOAD ENDPOINTS (SEC-05 Compliance)
 // 30 requests per 15 minutes per client IP. Returns HTTP 429 with Retry-After header.
+//
+// OPERATIONAL NOTE: This limiter uses an in-memory Map scoped to a single Node.js
+// process. Counts reset on restart and are not shared across horizontally scaled
+// instances. For multi-instance production deployments, enforce equivalent limits
+// at the reverse proxy / WAF layer or backed by a shared Redis/Upstash store.
 // ==============================================================================
 const paymentRateLimitMap = new Map();
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
@@ -396,13 +407,27 @@ router.post("/create-course-order", async (req, res) => {
 
     // 6. Calculate authoritative effective price server-side
     // Logic:
-    // - If offer_price exists, is > 0, and offer_expires_at is either null or still in the future, use offer_price.
+    // - Strictly validates standard price, offer_price, and offer_expires_at.
+    // - If offer_price is valid (>= 0 and <= price) and offer_expires_at is null or future, use offer_price.
     // - Otherwise use base price.
-    // - Currency should come from course record (default 'INR').
-    // - Convert final amount to paise: Math.round(effectivePrice * 100).
-    // - No GST/tax additions (course price is complete consumer price).
-    const { effectivePrice, currency } = calculateAuthoritativeCoursePrice(course);
+    // - Active ₹0 offers resolve to effectivePrice = 0 and must reject paid Razorpay order creation.
+    // - Convert final amount to paise strictly via integer scaling (toPaiseStrict).
+    const {
+      effectivePrice,
+      basePrice,
+      currency,
+      isOfferValid,
+      pricingError
+    } = calculateAuthoritativeCoursePrice(course);
     const expectedCurrency = String(currency || "").trim().toUpperCase();
+
+    if (pricingError) {
+      return res.status(400).json({
+        success: false,
+        error: pricingError
+      });
+    }
+
     const amountInPaise = toPaiseStrict(effectivePrice);
 
     if (!amountInPaise) {
@@ -490,15 +515,28 @@ router.post("/create-course-order", async (req, res) => {
       });
     }
 
+    if (!order || !order.id || (order.amount != null && Number(order.amount) !== amountInPaise)) {
+      console.error(
+        `[Create Order] Gateway returned mismatched or malformed order amount: expected=${amountInPaise}, got=${order?.amount}`
+      );
+      return res.status(502).json({
+        success: false,
+        error: "Payment gateway returned an unexpected order amount. Please try again."
+      });
+    }
+
     // 10. Return only client-safe order data
     return res.status(200).json({
       success: true,
       orderId: order.id,
-      amount: order.amount,
-      currency: order.currency,
+      amount: order.amount != null ? Number(order.amount) : amountInPaise,
+      currency: order.currency || expectedCurrency,
       keyId: getRazorpayKeyId(),
       courseId: course.id,
-      courseTitle: course.title
+      courseTitle: course.title,
+      effectivePrice,
+      basePrice,
+      isOfferValid
     });
   } catch (err) {
     console.error("[Create Order] Unexpected error:", err?.message || err);
@@ -653,17 +691,17 @@ router.post("/verify-course-payment", async (req, res) => {
       });
     }
 
-    const { effectivePrice, currency } = calculateAuthoritativeCoursePrice(course);
+    const { effectivePrice, currency, pricingError } = calculateAuthoritativeCoursePrice(course);
     const expectedCurrency = String(currency || "").trim().toUpperCase();
-    const expectedAmountInPaise = toPaiseStrict(effectivePrice);
+    const expectedAmountInPaise = pricingError ? null : toPaiseStrict(effectivePrice);
 
-    if (expectedCurrency !== "INR" || !expectedAmountInPaise) {
+    if (pricingError || expectedCurrency !== "INR" || !expectedAmountInPaise) {
       return res.status(400).json({
         success: false,
         verified: false,
         fulfilled: false,
         status: "fulfillment_rejected",
-        error: "Invalid authoritative course pricing or currency configuration (INR required)."
+        error: pricingError || "Invalid authoritative course pricing or currency configuration (INR required)."
       });
     }
 
@@ -931,6 +969,54 @@ router.get("/consultation-slot-availability", paymentRateLimiter, async (req, re
         status: String(r.status).trim().toLowerCase()
       }));
 
+    try {
+      const { data: resRows, error: resErr } = await dbClient
+        .from("consultation_reservations")
+        .select("slot_start, slot_end, status, expires_at")
+        .eq("consultation_id", "primary_consultation")
+        .eq("status", "reserved");
+
+      if (!resErr && Array.isArray(resRows)) {
+        const nowMs = Date.now();
+        const dayStartMs = Date.parse(`${rawDate}T00:00:00+05:30`);
+        const dayEndMs = dayStartMs + 24 * 60 * 60 * 1000;
+        const istFormatter = new Intl.DateTimeFormat("en-GB", {
+          timeZone: "Asia/Kolkata",
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: false
+        });
+
+        for (const r of resRows) {
+          if (String(r?.status || "").trim().toLowerCase() !== "reserved") continue;
+          const expMs = Date.parse(r?.expires_at || "");
+          if (!Number.isFinite(expMs) || expMs <= nowMs) continue;
+          const startMs = Date.parse(r?.slot_start || "");
+          const endMs = Date.parse(r?.slot_end || "");
+          if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) continue;
+          if (startMs < dayStartMs || startMs >= dayEndMs) continue;
+
+          const parts = Object.fromEntries(
+            istFormatter.formatToParts(new Date(startMs)).map((p) => [p.type, p.value])
+          );
+          const timeStr = `${parts.hour}:${parts.minute}`;
+          const durationMinutes = Math.max(15, Math.round((endMs - startMs) / 60000));
+          if (!occupiedSlots.some((s) => s.time === timeStr)) {
+            occupiedSlots.push({
+              time: timeStr,
+              durationMinutes,
+              status: "reserved"
+            });
+          }
+        }
+      }
+    } catch (_) {
+      // Non-fatal if older mock lacks consultation_reservations table
+    }
+
     return res.status(200).json({
       success: true,
       date: rawDate,
@@ -946,16 +1032,318 @@ router.get("/consultation-slot-availability", paymentRateLimiter, async (req, re
   }
 });
 
+export const DEFAULT_CONSULTATION_AVAILABILITY_RULES = Object.freeze({
+  working_days: [1, 2, 3, 4, 5],
+  start_time: "11:00",
+  end_time: "20:00",
+  slot_duration_minutes: 30,
+  buffer_minutes: 15,
+  break_periods: [{ start: "14:00", end: "15:00", name: "Strategic Break" }],
+  blocked_dates: [],
+  blocked_slots: [],
+  min_notice_hours: 4,
+  max_advance_days: 30
+});
+
+function parseHhMmToMinutes(rawTime) {
+  const match = String(rawTime || "").trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return null;
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || h > 23 || m < 0 || m > 59) {
+    return null;
+  }
+  return h * 60 + m;
+}
+
+export function normalizeConsultationTime24h(rawTime) {
+  const cleaned = String(rawTime || "").trim().replace(/\s+IST$/i, "").trim();
+  const match24 = cleaned.match(/^(\d{1,2}):(\d{2})$/);
+  if (match24) {
+    const h = Number(match24[1]);
+    const m = Number(match24[2]);
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+      return {
+        time24: `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`,
+        minutes: h * 60 + m
+      };
+    }
+    return null;
+  }
+  const match12 = cleaned.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+  if (match12) {
+    let h = Number(match12[1]);
+    const m = Number(match12[2]);
+    const meridiem = match12[3].toUpperCase();
+    if (h < 1 || h > 12 || m < 0 || m > 59) return null;
+    if (meridiem === "PM" && h !== 12) h += 12;
+    if (meridiem === "AM" && h === 12) h = 0;
+    return {
+      time24: `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`,
+      minutes: h * 60 + m
+    };
+  }
+  return null;
+}
+
+function getIstCalendarDateString(nowMs = Date.now()) {
+  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+  return new Date(nowMs + IST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+function normalizeServerAvailabilityRules(rawRules = null) {
+  const r = rawRules && typeof rawRules === "object" ? rawRules : {};
+  const workingDaysRaw = r.working_days ?? r.workingDays;
+  const workingDays = Array.isArray(workingDaysRaw)
+    ? workingDaysRaw.map((d) => Number(d)).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+    : [...DEFAULT_CONSULTATION_AVAILABILITY_RULES.working_days];
+  const startTime = String(r.start_time ?? r.startTime ?? DEFAULT_CONSULTATION_AVAILABILITY_RULES.start_time).trim();
+  const endTime = String(r.end_time ?? r.endTime ?? DEFAULT_CONSULTATION_AVAILABILITY_RULES.end_time).trim();
+  const slotDurationMinutes = Math.max(
+    15,
+    Number(r.slot_duration_minutes ?? r.slotDurationMinutes ?? DEFAULT_CONSULTATION_AVAILABILITY_RULES.slot_duration_minutes) || 30
+  );
+  const bufferMinutes = Math.max(
+    0,
+    Number(r.buffer_minutes ?? r.bufferMinutes ?? DEFAULT_CONSULTATION_AVAILABILITY_RULES.buffer_minutes)
+  );
+  const breakPeriodsRaw = r.break_periods ?? r.breakPeriods;
+  const breakPeriods = Array.isArray(breakPeriodsRaw)
+    ? breakPeriodsRaw
+    : DEFAULT_CONSULTATION_AVAILABILITY_RULES.break_periods;
+  const blockedDatesRaw = r.blocked_dates ?? r.blockedDates;
+  const blockedDates = Array.isArray(blockedDatesRaw)
+    ? blockedDatesRaw.map((d) => String(d).trim()).filter(Boolean)
+    : [];
+  const blockedSlotsRaw = r.blocked_slots ?? r.blockedSlots;
+  const blockedSlots = Array.isArray(blockedSlotsRaw) ? blockedSlotsRaw : [];
+  const minNoticeHours = Math.max(
+    0,
+    Number(r.min_notice_hours ?? r.minNoticeHours ?? DEFAULT_CONSULTATION_AVAILABILITY_RULES.min_notice_hours)
+  );
+  const maxAdvanceDays = Math.max(
+    1,
+    Number(r.max_advance_days ?? r.maxAdvanceDays ?? DEFAULT_CONSULTATION_AVAILABILITY_RULES.max_advance_days) || 30
+  );
+
+  return {
+    workingDays,
+    startTime,
+    endTime,
+    slotDurationMinutes,
+    bufferMinutes: Number.isFinite(bufferMinutes) ? bufferMinutes : 15,
+    breakPeriods,
+    blockedDates,
+    blockedSlots,
+    minNoticeHours: Number.isFinite(minNoticeHours) ? minNoticeHours : 4,
+    maxAdvanceDays
+  };
+}
+
+/**
+ * Authoritative server-side consultation booking rule validator.
+ * Enforces past date/time, minimum notice, maximum advance window, working days,
+ * blocked dates, business hours, break periods, slot interval grid alignment, and blocked slots.
+ *
+ * Duration semantics (two distinct business concepts modeled explicitly):
+ * - Slot-grid duration (`rules.slotDurationMinutes` + `rules.bufferMinutes`): defines the
+ *   valid start-time cadence from `rules.startTime`.
+ * - Consultation service duration (`options.serviceDurationMinutes`, defaulting to
+ *   `rules.slotDurationMinutes`): defines the actual booked session length used for
+ *   business-hours end bounds, break-period overlap, covered blocked-slot checks,
+ *   pre-order conflict detection, and atomic reservation `[slot_start, slot_end)`.
+ */
+export function validateConsultationSlotAgainstRules(
+  cleanDate,
+  cleanTime,
+  rawRules = null,
+  nowMs = Date.now(),
+  options = {}
+) {
+  if (!isValidBookingDateString(cleanDate)) {
+    return {
+      valid: false,
+      status: 400,
+      code: "INVALID_BOOKING_DATE",
+      error: "Invalid booking date format. A real YYYY-MM-DD calendar date is required."
+    };
+  }
+
+  const parsedTime = normalizeConsultationTime24h(cleanTime);
+  if (!parsedTime) {
+    return {
+      valid: false,
+      status: 400,
+      code: "INVALID_BOOKING_TIME",
+      error: "Invalid consultation booking time format."
+    };
+  }
+
+  let slotStartDate;
+  try {
+    slotStartDate = parseIstBookingDateTimeToUtc(cleanDate, parsedTime.time24).startDate;
+  } catch (timeErr) {
+    return {
+      valid: false,
+      status: 400,
+      code: "INVALID_BOOKING_TIME",
+      error: timeErr?.message || "Invalid consultation booking time format."
+    };
+  }
+
+  const rules = normalizeServerAvailabilityRules(rawRules);
+  const requestedServiceDuration = Number(options?.serviceDurationMinutes);
+  const effectiveServiceDurationMinutes =
+    Number.isFinite(requestedServiceDuration) && requestedServiceDuration > 0
+      ? Math.round(requestedServiceDuration)
+      : rules.slotDurationMinutes;
+  const slotStartMs = slotStartDate.getTime();
+
+  // 1. Reject past dates / times
+  if (slotStartMs <= nowMs) {
+    return {
+      valid: false,
+      status: 400,
+      code: "CONSULTATION_SLOT_IN_PAST",
+      error: "The selected consultation date and time is in the past. Please select an upcoming slot."
+    };
+  }
+
+  // 2. Reject insufficient minimum notice
+  const minNoticeMs = rules.minNoticeHours * 60 * 60 * 1000;
+  if (slotStartMs - nowMs < minNoticeMs) {
+    return {
+      valid: false,
+      status: 400,
+      code: "CONSULTATION_INSUFFICIENT_NOTICE",
+      error: `Consultations require at least ${rules.minNoticeHours} hours advance notice.`
+    };
+  }
+
+  // 3. Reject excessive advance booking dates (calendar-day comparison in IST)
+  const todayIst = getIstCalendarDateString(nowMs);
+  const [ty, tm, td] = todayIst.split("-").map(Number);
+  const [by, bm, bd] = cleanDate.split("-").map(Number);
+  const todayMidnightUtc = Date.UTC(ty, tm - 1, td);
+  const bookingMidnightUtc = Date.UTC(by, bm - 1, bd);
+  const advanceDays = Math.round((bookingMidnightUtc - todayMidnightUtc) / (24 * 60 * 60 * 1000));
+  if (advanceDays > rules.maxAdvanceDays) {
+    return {
+      valid: false,
+      status: 400,
+      code: "CONSULTATION_MAX_ADVANCE_EXCEEDED",
+      error: `Consultations can only be booked up to ${rules.maxAdvanceDays} days in advance.`
+    };
+  }
+
+  // 4. Reject non-working days (deterministic UTC midday weekday)
+  const dayOfWeek = new Date(Date.UTC(by, bm - 1, bd, 12, 0, 0)).getUTCDay();
+  if (!rules.workingDays.includes(dayOfWeek)) {
+    return {
+      valid: false,
+      status: 400,
+      code: "CONSULTATION_NON_WORKING_DAY",
+      error: "Consultations are not scheduled on the selected day of the week."
+    };
+  }
+
+  // 5. Reject host-blocked dates
+  if (rules.blockedDates.includes(cleanDate)) {
+    return {
+      valid: false,
+      status: 400,
+      code: "CONSULTATION_DATE_BLOCKED",
+      error: `The selected date (${cleanDate}) is blocked and unavailable for consultations.`
+    };
+  }
+
+  // 6. Reject off-hours bookings (using authoritative consultation service duration)
+  const startMin = parseHhMmToMinutes(rules.startTime);
+  const endMin = parseHhMmToMinutes(rules.endTime);
+  if (startMin === null || endMin === null || endMin <= startMin) {
+    return {
+      valid: false,
+      status: 503,
+      code: "AVAILABILITY_CONFIG_INVALID",
+      error: "Consultation availability hours configuration is invalid."
+    };
+  }
+
+  const slotStartMin = parsedTime.minutes;
+  const slotEndMin = slotStartMin + effectiveServiceDurationMinutes;
+  if (slotStartMin < startMin || slotEndMin > endMin) {
+    return {
+      valid: false,
+      status: 400,
+      code: "CONSULTATION_OUTSIDE_HOURS",
+      error: `Selected time (${parsedTime.time24} IST, ${effectiveServiceDurationMinutes} mins) is outside consultation hours (${rules.startTime}–${rules.endTime} IST).`
+    };
+  }
+
+  // 7. Reject bookings whose full service window overlaps scheduled break periods
+  for (const bp of rules.breakPeriods) {
+    if (!bp || !bp.start || !bp.end) continue;
+    const bStart = parseHhMmToMinutes(bp.start);
+    const bEnd = parseHhMmToMinutes(bp.end);
+    if (bStart !== null && bEnd !== null && slotStartMin < bEnd && slotEndMin > bStart) {
+      return {
+        valid: false,
+        status: 400,
+        code: "CONSULTATION_BREAK_PERIOD",
+        error: `Selected time (${parsedTime.time24} IST, ${effectiveServiceDurationMinutes} mins) overlaps a scheduled break period (${bp.start}–${bp.end} IST).`
+      };
+    }
+  }
+
+  // 8. Reject off-grid / invalid start-time intervals (scheduling grid cadence)
+  const stepMinutes = rules.slotDurationMinutes + rules.bufferMinutes;
+  if (stepMinutes <= 0 || (slotStartMin - startMin) % stepMinutes !== 0) {
+    return {
+      valid: false,
+      status: 400,
+      code: "CONSULTATION_INVALID_SLOT_INTERVAL",
+      error: `Selected time (${parsedTime.time24} IST) does not align with valid consultation slot intervals.`
+    };
+  }
+
+  // 9. Reject host-blocked slots overlapping [slotStartMin, slotEndMin)
+  const isBlockedSlot = rules.blockedSlots.some((bs) => {
+    if (!bs || String(bs.date || "").trim() !== cleanDate) return false;
+    const normBlocked = normalizeConsultationTime24h(bs.time);
+    if (!normBlocked) return false;
+    const blockedStartMin = normBlocked.minutes;
+    const blockedEndMin = blockedStartMin + rules.slotDurationMinutes;
+    return slotStartMin < blockedEndMin && slotEndMin > blockedStartMin;
+  });
+  if (isBlockedSlot) {
+    return {
+      valid: false,
+      status: 400,
+      code: "CONSULTATION_SLOT_BLOCKED",
+      error: `The selected consultation slot (${cleanDate} at ${parsedTime.time24} IST) is unavailable.`
+    };
+  }
+
+  return {
+    valid: true,
+    normalizedTime: parsedTime.time24,
+    slotStartDate,
+    slotDurationMinutes: rules.slotDurationMinutes,
+    serviceDurationMinutes: effectiveServiceDurationMinutes,
+    rules
+  };
+}
+
 /**
  * POST /api/payments/create-consultation-order
  *
  * Creates a server-side Razorpay order for a paid consultation booking.
- * Authoritative price is read strictly from public.consultation_products in Supabase.
- * Client-supplied amounts are never trusted.
+ * Enforces rate limiting, server-side availability rules, authoritative pricing from DB,
+ * and atomic slot reservation BEFORE calling Razorpay to prevent orphaned payment orders.
  */
-router.post("/create-consultation-order", async (req, res) => {
+router.post("/create-consultation-order", paymentRateLimiter, async (req, res) => {
   try {
-    const authHeader = req.headers.authorization;
+    const authHeader = extractOptionalBearerAuthHeader(req.headers.authorization).header;
     const { user: authenticatedUser, authError: optionalAuthError } =
       await resolveOptionalAuthHeader(authHeader);
     if (optionalAuthError) {
@@ -982,6 +1370,17 @@ router.post("/create-consultation-order", async (req, res) => {
       });
     }
 
+    if (bookingDetails.customerPhone !== undefined && bookingDetails.customerPhone !== null && String(bookingDetails.customerPhone).trim() !== "") {
+      const phoneCheck = validateServerPhoneInput(String(bookingDetails.customerPhone), { required: false });
+      if (!phoneCheck.valid) {
+        return res.status(400).json({
+          success: false,
+          code: phoneCheck.code || "INVALID_PHONE_NUMBER",
+          error: phoneCheck.error
+        });
+      }
+    }
+
     const cleanDate = String(date).trim();
     const cleanTime = String(time).trim();
     if (!isValidBookingDateString(cleanDate)) {
@@ -989,6 +1388,16 @@ router.post("/create-consultation-order", async (req, res) => {
         success: false,
         code: "INVALID_BOOKING_DATE",
         error: "Invalid booking date format. A real YYYY-MM-DD calendar date is required."
+      });
+    }
+    let parsedSlotStart;
+    try {
+      parsedSlotStart = parseIstBookingDateTimeToUtc(cleanDate, cleanTime).startDate;
+    } catch (timeErr) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_BOOKING_TIME",
+        error: timeErr?.message || "Invalid consultation booking time format."
       });
     }
 
@@ -1001,41 +1410,164 @@ router.post("/create-consultation-order", async (req, res) => {
       });
     }
 
-    // 1b. Pre-order slot conflict check against active bookings (confirmed / rescheduled)
+    // 1a. Load authoritative availability_rules (FAIL CLOSED on any DB/query error).
+    // Safe initialization policy: DEFAULT_CONSULTATION_AVAILABILITY_RULES is used ONLY
+    // when the availability_rules query succeeds with zero error AND the table has 0 rows
+    // (fresh unseeded installation / minimal fixture). Any timeout, permission denial,
+    // connection failure, or unexpected query error returns HTTP 503 immediately without
+    // creating reservations, calling Razorpay, or creating order drafts.
     const slotCheckClient = getSupabaseServerClient() || dbClient;
+    let activeAvailabilityRules = null;
     try {
-      const { data: conflictingBookings, error: conflictErr } = await slotCheckClient
-        .from("bookings")
-        .select("booking_date, booking_time, status")
-        .eq("booking_date", cleanDate)
-        .eq("booking_time", cleanTime)
-        .in("status", ["confirmed", "rescheduled"])
-        .limit(1);
-
-      if (!conflictErr && Array.isArray(conflictingBookings) && conflictingBookings.length > 0) {
-        return res.status(409).json({
+      const { data: rulesRow, error: rulesErr } = await slotCheckClient
+        .from("availability_rules")
+        .select("*")
+        .limit(1)
+        .maybeSingle();
+      if (rulesErr) {
+        console.error(
+          "[Create Consultation Order] Fail-closed availability_rules lookup error:",
+          rulesErr?.code || "DB_ERROR",
+          rulesErr?.message || rulesErr
+        );
+        return res.status(503).json({
           success: false,
-          code: "SLOT_ALREADY_OCCUPIED",
-          error: `The requested consultation slot (${cleanDate} at ${cleanTime}) is already reserved. Please select another available time slot.`
+          retryable: true,
+          code: "AVAILABILITY_RULES_UNAVAILABLE",
+          error: "Consultation availability rules are temporarily unavailable. Please try again."
         });
       }
-    } catch (slotErr) {
-      console.warn("[Create Consultation Order] Pre-order slot check notice:", slotErr?.message || slotErr);
+      if (rulesRow) {
+        activeAvailabilityRules = rulesRow;
+      }
+    } catch (rulesFetchErr) {
+      console.error(
+        "[Create Consultation Order] Fail-closed availability_rules lookup exception:",
+        rulesFetchErr?.code || "DB_EXCEPTION",
+        rulesFetchErr?.message || rulesFetchErr
+      );
+      return res.status(503).json({
+        success: false,
+        retryable: true,
+        code: "AVAILABILITY_RULES_UNAVAILABLE",
+        error: "Consultation availability rules are temporarily unavailable. Please try again."
+      });
     }
 
-    // 2. Read authoritative consultation product from Supabase
-    let { data: product, error: productError } = await dbClient
-      .from("consultation_products")
-      .select("*")
-      .eq("active", true)
-      .limit(1)
-      .maybeSingle();
+    // 2. Read authoritative consultation product BEFORE slot validation so product duration
+    //    semantics are enforced consistently across availability bounds, break overlap,
+    //    booking overlap detection, reservation slot_end, and Razorpay metadata.
+    let product = null;
+    let productError = null;
+    try {
+      const prodRes = await dbClient
+        .from("consultation_products")
+        .select("*")
+        .eq("active", true)
+        .limit(1)
+        .maybeSingle();
+      product = prodRes?.data || null;
+      productError = prodRes?.error || null;
+    } catch (prodFetchErr) {
+      console.error(
+        "[Create Consultation Order] Consultation product lookup exception:",
+        prodFetchErr?.code || "DB_EXCEPTION",
+        prodFetchErr?.message || prodFetchErr
+      );
+      return res.status(503).json({
+        success: false,
+        retryable: true,
+        code: "CONSULTATION_PRODUCT_UNAVAILABLE",
+        error: "Consultation service configuration is temporarily unavailable. Please try again."
+      });
+    }
 
-    if (productError || !product) {
+    if (productError) {
+      console.error(
+        "[Create Consultation Order] Consultation product lookup error:",
+        productError?.code || "DB_ERROR",
+        productError?.message || productError
+      );
+      return res.status(503).json({
+        success: false,
+        retryable: true,
+        code: "CONSULTATION_PRODUCT_UNAVAILABLE",
+        error: "Consultation service configuration is temporarily unavailable. Please try again."
+      });
+    }
+
+    if (!product) {
       return res.status(404).json({
         success: false,
         error: "Consultation product is currently unavailable or inactive."
       });
+    }
+
+    const authoritativeServiceDuration =
+      Number(product?.duration_minutes) > 0
+        ? Math.round(Number(product.duration_minutes))
+        : undefined;
+
+    const slotValidation = validateConsultationSlotAgainstRules(
+      cleanDate,
+      cleanTime,
+      activeAvailabilityRules,
+      Date.now(),
+      { serviceDurationMinutes: authoritativeServiceDuration }
+    );
+    if (!slotValidation.valid) {
+      return res.status(slotValidation.status || 400).json({
+        success: false,
+        code: slotValidation.code,
+        error: slotValidation.error
+      });
+    }
+    parsedSlotStart = slotValidation.slotStartDate;
+
+    const slotDurationMins = slotValidation.serviceDurationMinutes;
+    const slotEnd = new Date(parsedSlotStart.getTime() + slotDurationMins * 60000);
+
+    // 2b. Pre-order slot conflict check against active bookings (normalized time/interval overlap)
+    try {
+      const { data: dayBookings, error: conflictErr } = await slotCheckClient
+        .from("bookings")
+        .select("booking_date, booking_time, slot_start, slot_end, duration_minutes, status")
+        .eq("booking_date", cleanDate)
+        .in("status", ["confirmed", "rescheduled"]);
+
+      if (!conflictErr && Array.isArray(dayBookings) && dayBookings.length > 0) {
+        const reqStartMs = parsedSlotStart.getTime();
+        const reqEndMs = slotEnd.getTime();
+        const hasOverlap = dayBookings.some((b) => {
+          if (b.slot_start && b.slot_end) {
+            const bStart = Date.parse(b.slot_start);
+            const bEnd = Date.parse(b.slot_end);
+            if (!Number.isNaN(bStart) && !Number.isNaN(bEnd)) {
+              return bStart < reqEndMs && bEnd > reqStartMs;
+            }
+          }
+          const bNorm = normalizeConsultationTime24h(b.booking_time);
+          if (!bNorm) return String(b.booking_time || "").trim() === cleanTime;
+          try {
+            const bStartMs = parseIstBookingDateTimeToUtc(cleanDate, bNorm.time24).startDate.getTime();
+            const bDur = Number(b.duration_minutes) || 30;
+            const bEndMs = bStartMs + bDur * 60000;
+            return bStartMs < reqEndMs && bEndMs > reqStartMs;
+          } catch {
+            return bNorm.time24 === slotValidation.normalizedTime;
+          }
+        });
+
+        if (hasOverlap) {
+          return res.status(409).json({
+            success: false,
+            code: "SLOT_ALREADY_OCCUPIED",
+            error: `The requested consultation slot (${cleanDate} at ${cleanTime}) is already reserved. Please select another available time slot.`
+          });
+        }
+      }
+    } catch (slotErr) {
+      console.warn("[Create Consultation Order] Pre-order slot check notice:", slotErr?.message || slotErr);
     }
 
     // 3. Compute authoritative pricing strictly in integer Paise
@@ -1063,7 +1595,7 @@ router.post("/create-consultation-order", async (req, res) => {
     const gstAmount = gstPaise / 100;
     const totalAmount = amountInPaise / 100;
 
-    // 4. Retrieve server Razorpay client
+    // 4. Retrieve server Razorpay client and admin database client
     const razorpay = getRazorpayClient();
     if (!razorpay) {
       return res.status(503).json({
@@ -1072,7 +1604,75 @@ router.post("/create-consultation-order", async (req, res) => {
       });
     }
 
-    // 5. Generate unique server receipt (under 40 chars)
+    const adminDraftClient = getSupabaseServerClient() || dbClient;
+    if (!adminDraftClient) {
+      return res.status(503).json({
+        success: false,
+        retryable: true,
+        code: "CONSULTATION_DRAFT_STORAGE_UNAVAILABLE",
+        error: "Database service unavailable to persist consultation recovery draft."
+      });
+    }
+
+    // 5. Acquire atomic consultation slot reservation BEFORE creating the Razorpay order
+    //    so conflicting / concurrent requests fail fast (409) without creating orphaned Razorpay orders.
+    const provisionalHoldOrderId = `hold_${crypto.randomUUID()}`;
+    let reservationAcquired = false;
+    const releaseReservation = async (targetOrderId) => {
+      if (!targetOrderId) return;
+      try {
+        await adminDraftClient
+          .from("consultation_reservations")
+          .update({ status: "released", updated_at: new Date().toISOString() })
+          .eq("order_id", String(targetOrderId).trim())
+          .eq("status", "reserved");
+      } catch (_) {}
+    };
+
+    if (typeof adminDraftClient.rpc === "function") {
+      try {
+        const { data: resData, error: resErr } = await adminDraftClient.rpc("acquire_consultation_reservation", {
+          p_order_id: provisionalHoldOrderId,
+          p_consultation_id: "primary_consultation",
+          p_slot_start: parsedSlotStart.toISOString(),
+          p_slot_end: slotEnd.toISOString(),
+          p_ttl_seconds: 900
+        });
+        if (resErr) {
+          console.error("[Create Consultation Order] acquire_consultation_reservation RPC error:", resErr.message || resErr);
+          return res.status(503).json({
+            success: false,
+            retryable: true,
+            code: "RESERVATION_ACQUISITION_FAILED",
+            error: "Unable to acquire consultation slot lock. Please try again."
+          });
+        }
+        if (!resData || resData.success !== true) {
+          const resCode = resData?.code || "SLOT_ALREADY_OCCUPIED";
+          const httpCode = ["SLOT_ALREADY_OCCUPIED", "ORDER_ALREADY_CONFIRMED", "ORDER_ALREADY_RESERVED"].includes(resCode)
+            ? 409
+            : resCode === "INVALID_PARAMETERS"
+            ? 400
+            : 503;
+          return res.status(httpCode).json({
+            success: false,
+            code: resCode,
+            error: resData?.error || `The requested consultation slot (${cleanDate} at ${cleanTime}) is currently unavailable.`
+          });
+        }
+        reservationAcquired = true;
+      } catch (resCatchErr) {
+        console.error("[Create Consultation Order] Exception acquiring consultation reservation:", resCatchErr?.message || resCatchErr);
+        return res.status(503).json({
+          success: false,
+          retryable: true,
+          code: "RESERVATION_ACQUISITION_FAILED",
+          error: "Unable to acquire consultation slot lock. Please try again."
+        });
+      }
+    }
+
+    // 6. Generate unique server receipt (under 40 chars) and create Razorpay order
     const receipt = `cnst_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
     const orderOptions = {
@@ -1090,6 +1690,8 @@ router.post("/create-consultation-order", async (req, res) => {
         desiredOutcome: String(bookingDetails.desiredOutcome || "").trim().slice(0, 80),
         bookingDate: String(date).slice(0, 20),
         bookingTime: String(time).slice(0, 20),
+        durationMinutes: String(slotDurationMins),
+        slotGridDurationMinutes: String(slotValidation.slotDurationMinutes),
         userId: authenticatedUser?.id || ""
       }
     };
@@ -1098,6 +1700,9 @@ router.post("/create-consultation-order", async (req, res) => {
     try {
       order = await razorpay.orders.create(orderOptions);
     } catch (rzpErr) {
+      if (reservationAcquired) {
+        await releaseReservation(provisionalHoldOrderId);
+      }
       console.error("[Create Consultation Order] Razorpay orders.create failed:", rzpErr?.message || rzpErr);
       return res.status(502).json({
         success: false,
@@ -1105,16 +1710,68 @@ router.post("/create-consultation-order", async (req, res) => {
       });
     }
 
-    // 6. Mandatory persistence of server-side consultation draft record linked to Razorpay order ID.
-    // Fail closed before exposing orderId as ready for payment if the recovery draft cannot be stored.
-    const adminDraftClient = getSupabaseServerClient() || dbClient;
-    if (!adminDraftClient || !order?.id) {
-      return res.status(503).json({
+    if (!order?.id) {
+      if (reservationAcquired) {
+        await releaseReservation(provisionalHoldOrderId);
+      }
+      return res.status(502).json({
         success: false,
-        retryable: true,
-        code: "CONSULTATION_DRAFT_STORAGE_UNAVAILABLE",
-        error: "Database service unavailable to persist consultation recovery draft."
+        error: "Payment gateway returned an invalid order response. Please try again."
       });
+    }
+
+    const finalOrderId = String(order.id).trim();
+
+    // 7. Atomically rebind the provisional slot hold to the created Razorpay order ID.
+    //    POST-ORDER FAILURE INVARIANT: If local rebinding or draft persistence fails after
+    //    razorpay.orders.create() succeeds, the provisional/rebound slot reservation is
+    //    released immediately and HTTP 503 is returned WITHOUT exposing `order.id` to the
+    //    client (so the customer cannot initiate Checkout on the unpaid order).
+    //    Reconciliation: periodic audit jobs can inspect Razorpay orders in `created` status
+    //    older than 24h that have no matching row in `consultation_order_drafts` / `payments`.
+    if (reservationAcquired) {
+      try {
+        const { data: reboundRows, error: rebindErr } = await adminDraftClient
+          .from("consultation_reservations")
+          .update({ order_id: finalOrderId, updated_at: new Date().toISOString() })
+          .eq("order_id", provisionalHoldOrderId)
+          .eq("status", "reserved")
+          .select("id, order_id");
+
+        const reboundCount = Array.isArray(reboundRows)
+          ? reboundRows.length
+          : reboundRows
+          ? 1
+          : 0;
+
+        if (rebindErr || reboundCount === 0) {
+          await releaseReservation(provisionalHoldOrderId);
+          console.error(
+            "[Create Consultation Order] Failed to bind reservation to Razorpay order (orderId withheld from client):",
+            finalOrderId,
+            rebindErr?.message || rebindErr || "0 rows updated"
+          );
+          return res.status(503).json({
+            success: false,
+            retryable: true,
+            code: "RESERVATION_ACQUISITION_FAILED",
+            error: "Unable to finalize consultation slot lock for payment order. Please try again."
+          });
+        }
+      } catch (rebindCatchErr) {
+        await releaseReservation(provisionalHoldOrderId);
+        console.error(
+          "[Create Consultation Order] Exception binding reservation to Razorpay order (orderId withheld from client):",
+          finalOrderId,
+          rebindCatchErr?.message || rebindCatchErr
+        );
+        return res.status(503).json({
+          success: false,
+          retryable: true,
+          code: "RESERVATION_ACQUISITION_FAILED",
+          error: "Unable to finalize consultation slot lock for payment order. Please try again."
+        });
+      }
     }
 
     try {
@@ -1150,6 +1807,13 @@ router.post("/create-consultation-order", async (req, res) => {
         : 0;
 
       if (draftErr || persistedCount === 0) {
+        try {
+          await adminDraftClient
+            .from("consultation_reservations")
+            .update({ status: "released", updated_at: new Date().toISOString() })
+            .eq("order_id", String(order.id).trim())
+            .eq("status", "reserved");
+        } catch (_) {}
         const isMissingTable = Boolean(
           draftErr &&
           (draftErr.code === "PGRST205" ||
@@ -1157,7 +1821,8 @@ router.post("/create-consultation-order", async (req, res) => {
             /consultation_order_drafts/i.test(String(draftErr.message || "")))
         );
         console.error(
-          "[Create Consultation Order] Mandatory consultation_order_drafts persistence failed:",
+          "[Create Consultation Order] Mandatory consultation_order_drafts persistence failed (orderId withheld from client):",
+          finalOrderId,
           draftErr?.message || draftErr || "0 rows persisted"
         );
         return res.status(503).json({
@@ -1171,8 +1836,16 @@ router.post("/create-consultation-order", async (req, res) => {
         });
       }
     } catch (draftPersistErr) {
+      try {
+        await adminDraftClient
+          .from("consultation_reservations")
+          .update({ status: "released", updated_at: new Date().toISOString() })
+          .eq("order_id", String(order.id).trim())
+          .eq("status", "reserved");
+      } catch (_) {}
       console.error(
-        "[Create Consultation Order] Exception persisting mandatory consultation order draft:",
+        "[Create Consultation Order] Exception persisting mandatory consultation order draft (orderId withheld from client):",
+        finalOrderId,
         draftPersistErr?.message || draftPersistErr
       );
       return res.status(503).json({
@@ -1184,6 +1857,67 @@ router.post("/create-consultation-order", async (req, res) => {
       });
     }
 
+    // 8. Capture pre-checkout consultation lead in public.crm_leads so abandoned consultation checkouts are retained
+    try {
+      const leadClient = getSupabaseServerClient() || adminDraftClient;
+      const cleanLeadEmail = String(customerEmail || "").trim().toLowerCase();
+      const cleanLeadName = String(customerName || "").trim() || "Consultation Checkout Visitor";
+      const cleanLeadPhone = String(bookingDetails.customerPhone || "").trim() || null;
+      const attr = bookingDetails.attribution || req.body?.attribution || {};
+
+      const { data: existingConsultLeads } = await leadClient
+        .from("crm_leads")
+        .select("id")
+        .ilike("notes", `%${finalOrderId}%`)
+        .limit(1);
+
+      if (!existingConsultLeads || existingConsultLeads.length === 0) {
+        const initiationLeadId = crypto.randomUUID();
+        const leadNotes = `Consultation checkout initiated for ${cleanDate} at ${cleanTime} (IST) | Business: ${bookingDetails.businessName || "N/A"} | Challenge: ${bookingDetails.primaryChallenge || "N/A"} | Order ID: ${finalOrderId}`;
+        const leadPayload = {
+          id: initiationLeadId,
+          name: cleanLeadName,
+          email: cleanLeadEmail,
+          phone: cleanLeadPhone,
+          source: "Consultation Checkout Initiated",
+          interest: product?.name || "1-on-1 Business Growth Consultation",
+          notes: leadNotes,
+          status: "New",
+          amount: totalAmount,
+          utm_source: attr.utm_source || bookingDetails.utm_source || null,
+          utm_medium: attr.utm_medium || bookingDetails.utm_medium || null,
+          utm_campaign: attr.utm_campaign || bookingDetails.utm_campaign || null,
+          utm_content: attr.utm_content || bookingDetails.utm_content || null,
+          utm_term: attr.utm_term || bookingDetails.utm_term || null,
+          referrer: attr.referrer || bookingDetails.referrer || null,
+          landing_page: attr.landing_page || bookingDetails.landing_page || null,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString()
+        };
+
+        const { error: consultLeadInsertErr } = await leadClient.from("crm_leads").insert(leadPayload);
+        if (consultLeadInsertErr) {
+          console.warn("[Create Consultation Order] Pre-checkout CRM lead insert warning:", consultLeadInsertErr.message);
+        } else {
+          Promise.resolve(
+            sendAdminLeadNotificationEmail({
+              leadId: initiationLeadId,
+              name: cleanLeadName,
+              email: cleanLeadEmail,
+              phone: cleanLeadPhone || "",
+              source: "Consultation Checkout Initiated",
+              interest: product?.name || "1-on-1 Business Growth Consultation",
+              notes: leadNotes,
+              amount: totalAmount,
+              attribution: leadPayload
+            })
+          ).catch(() => {});
+        }
+      }
+    } catch (consultLeadErr) {
+      console.warn("[Create Consultation Order] Pre-checkout CRM lead capture notice:", consultLeadErr?.message || consultLeadErr);
+    }
+
     return res.json({
       success: true,
       orderId: order.id,
@@ -1191,7 +1925,7 @@ router.post("/create-consultation-order", async (req, res) => {
       currency: order.currency,
       keyId: getRazorpayKeyId(),
       productTitle: product?.name || "Business Growth Consultation",
-      durationMinutes: product?.duration_minutes || 30,
+      durationMinutes: slotDurationMins,
       basePrice,
       gstAmount,
       totalAmount
@@ -1643,7 +2377,7 @@ router.post("/verify-consultation-payment", async (req, res) => {
       );
       const statusCode = isRetryable
         ? 503
-        : fulfillment.code === "IDEMPOTENCY_CONFLICT" || fulfillment.code === "SLOT_CONFLICT"
+        : fulfillment.code === "IDEMPOTENCY_CONFLICT" || fulfillment.code === "SLOT_CONFLICT" || fulfillment.code === "SLOT_ALREADY_OCCUPIED" || fulfillment.code === "RESERVATION_EXPIRED_OR_MISSING"
         ? 409
         : ["AMOUNT_MISMATCH", "INVALID_INTAKE", "INVALID_CURRENCY", "PRODUCT_UNAVAILABLE", "INVALID_PRODUCT_PRICING", "FULFILLMENT_REJECTED"].includes(fulfillment.code)
         ? 400
@@ -1708,7 +2442,7 @@ router.post("/verify-consultation-payment", async (req, res) => {
  */
 router.post("/create-resource-order", async (req, res) => {
   try {
-    const authHeader = req.headers.authorization;
+    const authHeader = extractOptionalBearerAuthHeader(req.headers.authorization).header;
     const { user: authenticatedUser, authError: optionalAuthError } =
       await resolveOptionalAuthHeader(authHeader);
     if (optionalAuthError) {
@@ -1725,6 +2459,17 @@ router.post("/create-resource-order", async (req, res) => {
         success: false,
         error: "A valid resourceId is required."
       });
+    }
+
+    if (customerDetails?.phone !== undefined && customerDetails?.phone !== null && String(customerDetails.phone).trim() !== "") {
+      const phoneCheck = validateServerPhoneInput(String(customerDetails.phone), { required: false });
+      if (!phoneCheck.valid) {
+        return res.status(400).json({
+          success: false,
+          code: phoneCheck.code || "INVALID_PHONE_NUMBER",
+          error: phoneCheck.error
+        });
+      }
     }
 
     const cleanResourceId = resourceId.trim();
@@ -1840,37 +2585,61 @@ router.post("/create-resource-order", async (req, res) => {
     }
 
     // Retain lead at checkout initiation: if visitor abandons checkout, their contact info and intent are preserved
-    if (dbClient && (customerDetails?.email || customerDetails?.name)) {
+    const leadDbClient = getSupabaseServerClient() || dbClient;
+    if (leadDbClient && (customerDetails?.email || customerDetails?.name)) {
       try {
         const leadEmail = (customerDetails?.email || "").trim().toLowerCase();
         const leadName = customerDetails?.name || "Resource Checkout Visitor";
         const leadPhone = customerDetails?.phone || null;
+        const attr = customerDetails?.attribution || req.body?.attribution || {};
 
-        // Check if a lead with this order or email/interest already exists
-        dbClient.from("crm_leads")
+        const { data: existingLeads } = await leadDbClient
+          .from("crm_leads")
           .select("id")
           .ilike("notes", `%${order.id}%`)
-          .limit(1)
-          .then(({ data: existingLeads }) => {
-            if (!existingLeads || existingLeads.length === 0) {
-              const initiationLeadId = crypto.randomUUID();
-              dbClient.from("crm_leads").insert({
-                id: initiationLeadId,
+          .limit(1);
+
+        if (!existingLeads || existingLeads.length === 0) {
+          const initiationLeadId = crypto.randomUUID();
+          const leadPayload = {
+            id: initiationLeadId,
+            name: leadName,
+            email: leadEmail,
+            phone: leadPhone,
+            source: "Resource Paid Checkout Initiated",
+            interest: resourceRecord?.title ? `Checkout: ${resourceRecord.title}` : `Resource ID: ${cleanResourceId}`,
+            notes: `Checkout initiated for ₹${authoritativePrice}. Order ID: ${order.id}. Awaiting payment completion.`,
+            status: "New",
+            amount: authoritativePrice,
+            utm_source: attr.utm_source || customerDetails?.utm_source || null,
+            utm_medium: attr.utm_medium || customerDetails?.utm_medium || null,
+            utm_campaign: attr.utm_campaign || customerDetails?.utm_campaign || null,
+            utm_content: attr.utm_content || customerDetails?.utm_content || null,
+            utm_term: attr.utm_term || customerDetails?.utm_term || null,
+            referrer: attr.referrer || customerDetails?.referrer || null,
+            landing_page: attr.landing_page || customerDetails?.landing_page || null,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+          };
+          const { error: resLeadErr } = await leadDbClient.from("crm_leads").insert(leadPayload);
+          if (resLeadErr) {
+            console.warn("[Create Resource Order] CRM lead capture notice:", resLeadErr.message);
+          } else {
+            Promise.resolve(
+              sendAdminLeadNotificationEmail({
+                leadId: initiationLeadId,
                 name: leadName,
                 email: leadEmail,
-                phone: leadPhone,
+                phone: leadPhone || "",
                 source: "Resource Paid Checkout Initiated",
-                interest: resourceRecord?.title ? `Checkout: ${resourceRecord.title}` : `Resource ID: ${cleanResourceId}`,
-                notes: `Checkout initiated for ₹${authoritativePrice}. Order ID: ${order.id}. Awaiting payment completion.`,
-                status: "New",
+                interest: leadPayload.interest,
+                notes: leadPayload.notes,
                 amount: authoritativePrice,
-                created_at: new Date().toISOString(),
-                updated_at: new Date().toISOString()
-              }).then(({ error }) => {
-                if (error) console.warn("[Create Resource Order] CRM lead capture notice:", error.message);
-              });
-            }
-          });
+                attribution: leadPayload
+              })
+            ).catch(() => {});
+          }
+        }
       } catch (leadCatch) {
         console.warn("[Create Resource Order] Lead capture catch:", leadCatch?.message);
       }
@@ -3329,6 +4098,20 @@ router.get("/verify-purchase-status", async (req, res) => {
   }
 });
 
+async function getSignedUrlForStoragePath(supabaseServer, objectPath) {
+  if (!objectPath || !supabaseServer?.storage?.from) return null;
+  const cleanPath = String(objectPath).replace(/^\/+/, "");
+  try {
+    const { data, error } = await supabaseServer.storage.from("paid-resources").createSignedUrl(cleanPath, 3600);
+    if (data?.signedUrl && !error) return data.signedUrl;
+  } catch {}
+  try {
+    const { data, error } = await supabaseServer.storage.from("resources").createSignedUrl(cleanPath, 3600);
+    if (data?.signedUrl && !error) return data.signedUrl;
+  } catch {}
+  return null;
+}
+
 /**
  * POST /api/payments/get-resource-download-url
  *
@@ -3650,41 +4433,31 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
         (i.slug === "the-ad-budget-breat-even-calculate" && resourceRecord.slug === "the-ad-budget-break-even-calculator")
     );
     if (bundleItem) {
-      if (supabaseServer.storage?.from) {
-        const { data: signedData } = await supabaseServer.storage
-          .from("resources")
-          .createSignedUrl(bundleItem.storagePath, 3600);
-        if (signedData?.signedUrl) {
-          finalDownloadUrl = signedData.signedUrl;
-        }
-      }
+      finalDownloadUrl = await getSignedUrlForStoragePath(supabaseServer, bundleItem.storagePath);
     } else {
       let rawUrl = resourceRecord.file_url || resourceRecord.external_url || null;
-      if (rawUrl && (rawUrl.includes("/storage/v1/object/") || rawUrl.startsWith("supabase://resources/"))) {
-        let objectPath = "";
-        if (rawUrl.startsWith("supabase://resources/")) {
+      let objectPath = "";
+      if (rawUrl) {
+        if (rawUrl.startsWith("supabase://paid-resources/")) {
+          objectPath = rawUrl.replace("supabase://paid-resources/", "");
+        } else if (rawUrl.startsWith("supabase://resources/")) {
           objectPath = rawUrl.replace("supabase://resources/", "");
         } else {
-          const match = rawUrl.match(/\/resources\/(.+)$/);
+          const match = rawUrl.match(/\/(?:paid-resources|resources)\/(.+)$/);
           if (match && match[1]) {
             objectPath = decodeURIComponent(match[1].split("?")[0]);
           }
         }
-        if (objectPath && supabaseServer.storage?.from) {
-          const { data: signedData } = await supabaseServer.storage
-            .from("resources")
-            .createSignedUrl(objectPath, 3600);
-          if (signedData?.signedUrl) {
-            finalDownloadUrl = signedData.signedUrl;
-          }
-        }
-      } else {
+      }
+      if (objectPath) {
+        finalDownloadUrl = await getSignedUrlForStoragePath(supabaseServer, objectPath);
+      } else if (rawUrl && !rawUrl.startsWith("supabase://")) {
         finalDownloadUrl = rawUrl;
       }
     }
 
-    // Fallback: If Supabase Storage signed URL is unavailable, generate an authoritative server download link
-    if (!finalDownloadUrl || finalDownloadUrl.startsWith("/downloads/")) {
+    // Fallback: If Supabase Storage signed URL is unavailable or raw supabase:// scheme, generate authoritative server download token
+    if (!finalDownloadUrl || finalDownloadUrl.startsWith("supabase://") || finalDownloadUrl.startsWith("/downloads/")) {
       const token = generateAssetAccessToken(resourceRecord.id, cleanPaymentId || authenticatedUser?.id || "authorized");
       if (!token) {
         return res.status(503).json({
@@ -4025,13 +4798,7 @@ async function handleBundleFilesRequest(req, res) {
     // Generate signed URLs for all 4 bundle files ONLY after full authorization
     const signedFiles = [];
     for (const item of BUNDLE_ITEMS) {
-      let fileUrl = null;
-      if (supabaseServer.storage?.from) {
-        const { data: sData } = await supabaseServer.storage
-          .from("resources")
-          .createSignedUrl(item.storagePath, 3600);
-        fileUrl = sData?.signedUrl || null;
-      }
+      let fileUrl = await getSignedUrlForStoragePath(supabaseServer, item.storagePath);
       if (!fileUrl) {
         const token = generateAssetAccessToken(item.id, cleanPaymentId || authenticatedUser?.id || "bundle-authorized");
         if (!token) {
@@ -4100,10 +4867,10 @@ router.get("/download-paid-asset", paymentRateLimiter, async (req, res) => {
     const candidateDirs = [
       path.join(process.cwd(), "server", "protected_downloads"),
       path.join(process.cwd(), "protected_downloads"),
-      path.join(__dirname, "..", "server", "protected_downloads"),
-      path.join(__dirname, "server", "protected_downloads"),
-      path.join(__dirname, "protected_downloads"),
-      path.join(__dirname, "..", "protected_downloads")
+      path.join(__paymentRouteDir, "..", "server", "protected_downloads"),
+      path.join(__paymentRouteDir, "server", "protected_downloads"),
+      path.join(__paymentRouteDir, "protected_downloads"),
+      path.join(__paymentRouteDir, "..", "protected_downloads")
     ];
 
     let filePath = null;
@@ -5347,7 +6114,7 @@ async function handleInvoiceOrCreditNoteRequest(req, res, { forceCreditNote = fa
     }
     const rawPaymentId = idValidation.value;
 
-    const authHeader = req.headers.authorization;
+    const authHeader = extractOptionalBearerAuthHeader(req.headers.authorization).header;
     const signedToken = req.query.token;
 
     let user = null;

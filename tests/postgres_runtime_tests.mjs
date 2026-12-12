@@ -160,7 +160,7 @@ async function runRuntimeTests() {
     assert.equal(authHasSelect, false, "Authenticated must be denied SELECT at baseline (SQLSTATE 42501)");
     await client.query("RESET ROLE;");
 
-    // Test service_role effective role, BYPASSRLS, and baseline table privileges (no grants in migrations)
+    // Test service_role effective role, BYPASSRLS, and Supabase-equivalent public table privileges
     await client.query("SET LOCAL ROLE service_role;");
     res = await client.query("SELECT current_user AS cu, (SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user) AS bypass;");
     assert.equal(res.rows[0].cu, "service_role");
@@ -168,7 +168,7 @@ async function runRuntimeTests() {
 
     for (const priv of ["SELECT", "INSERT", "DELETE"]) {
       res = await client.query(`SELECT has_table_privilege('service_role', 'public.student_bookmarks', '${priv}') AS priv;`);
-      assert.equal(res.rows[0].priv, false, `service_role must not have baseline ${priv} table privilege before explicit grant`);
+      assert.equal(res.rows[0].priv, true, `service_role must hold Supabase-equivalent ${priv} privilege on public.student_bookmarks`);
     }
     await client.query("RESET ROLE;");
     console.log("✅ Test 1.4 Passed.");

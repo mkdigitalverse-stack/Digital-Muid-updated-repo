@@ -8,6 +8,30 @@
  * and robust handling of special characters / customer details.
  */
 
+import { isStagingRuntime } from "./stagingSecurity.js";
+
+export const STAGING_INVOICE_WATERMARK = "STAGING TEST — NOT A VALID TAX INVOICE";
+
+/**
+ * Returns true ONLY when the supplied GSTIN is a valid 15-character GSTIN format
+ * carrying BOTH an unmistakable synthetic/test marker (TEST/STAG/DEMO/FAKE/MOCK/DUMM
+ * in the PAN alpha block) AND `0000` in the PAN serial block (Indian Income Tax PAN
+ * serials are 0001–9999 and never 0000). This eliminates even theoretical false-positive
+ * acceptance of a real production GSTIN during staging runtime.
+ */
+export function isSyntheticTestGstin(gstin) {
+  if (!gstin || typeof gstin !== "string") return false;
+  const clean = gstin.trim().toUpperCase();
+  if (!/^([0-9]{2})([A-Z]{5})([0-9]{4})[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/.test(clean)) {
+    return false;
+  }
+  const stateCode = clean.slice(0, 2);
+  if (!GST_STATE_CODES[stateCode]) return false;
+  const panAlpha = clean.slice(2, 7);
+  const panDigits = clean.slice(7, 11);
+  return /(TEST|STAG|DEMO|FAKE|MOCK|DUMM)/.test(panAlpha) && panDigits === "0000";
+}
+
 /**
  * Official Indian GST 2-digit State / Union Territory Codes.
  * First 2 digits of a 15-character GSTIN represent the registered State Code.
@@ -190,6 +214,14 @@ export function getAuthoritativeSupplierGstInfo(establishmentId = null) {
   if (!stateCode || !GST_STATE_CODES[stateCode]) {
     throw new SupplierGstConfigurationError(
       `Configured supplier GSTIN '${gstin}' has an invalid format or unrecognized GST state prefix.`
+    );
+  }
+
+  // Staging safety guard: reject real/production GSTINs whenever staging runtime is active.
+  // Production behavior (isStagingRuntime() === false) remains 100% unchanged.
+  if (isStagingRuntime() && !isSyntheticTestGstin(gstin)) {
+    throw new SupplierGstConfigurationError(
+      `SAFETY REJECTED: Real or non-synthetic supplier GSTIN '${gstin}' is prohibited in staging runtime. Configure a clearly synthetic test GSTIN (e.g. 09TESTB0000B1Z5) instead.`
     );
   }
 
@@ -413,6 +445,8 @@ export function buildAuthoritativeInvoiceModel(opts = {}) {
   const sgstAmount = isInterState ? 0 : Math.round((taxAmount - cgstAmount) * 100) / 100;
   const igstAmount = isInterState ? taxAmount : 0;
 
+  const stagingMode = isStagingRuntime();
+
   return {
     ...opts,
     invoiceNumber: opts.invoiceNumber || "INV-000000",
@@ -428,6 +462,9 @@ export function buildAuthoritativeInvoiceModel(opts = {}) {
     supplierState: supplierInfo.displayString,
     supplierStateCode: supplierInfo.stateCode,
     establishmentId: supplierInfo.establishmentId,
+    ...(stagingMode
+      ? { isStagingTestDocument: true, stagingWatermark: STAGING_INVOICE_WATERMARK }
+      : {}),
     isInterState,
     supplyType: pos.supplyType,
     billingAddress: opts.billingAddress,
@@ -529,6 +566,8 @@ export function buildAuthoritativeCreditNoteModel(opts = {}) {
   const sgstAmount = isInterState ? 0 : Math.round((taxAmount - cgstAmount) * 100) / 100;
   const igstAmount = isInterState ? taxAmount : 0;
 
+  const stagingMode = isStagingRuntime();
+
   return {
     ...opts,
     creditNoteNumber: opts.creditNoteNumber || "CN-000000",
@@ -544,6 +583,9 @@ export function buildAuthoritativeCreditNoteModel(opts = {}) {
     supplierState: supplierInfo.displayString,
     supplierStateCode: supplierInfo.stateCode,
     establishmentId: supplierInfo.establishmentId,
+    ...(stagingMode
+      ? { isStagingTestDocument: true, stagingWatermark: STAGING_INVOICE_WATERMARK }
+      : {}),
     isInterState,
     supplyType: pos.supplyType,
     billingAddress: opts.billingAddress,
@@ -635,7 +677,8 @@ function buildDocumentStream(model, docType = "INVOICE") {
     ? 0
     : (model.sgstAmount != null ? Number(model.sgstAmount) : Math.round((taxAmount - cgst) * 100) / 100);
 
-  const supplierInfo = getAuthoritativeSupplierGstInfo();
+  const supplierInfo = getAuthoritativeSupplierGstInfo(model.establishmentId || null);
+  const stagingMode = isStagingRuntime();
   const displayPos = model.placeOfSupply || model.customerState || model.billingAddress || `${supplierInfo.stateName} (${supplierInfo.stateCode})`;
 
   const sacCode =
@@ -646,6 +689,14 @@ function buildDocumentStream(model, docType = "INVOICE") {
       : "999293";
 
   let stream = "";
+
+  // Staging-only watermark banner and diagonal stamp (never rendered in production)
+  if (stagingMode) {
+    stream += `% Watermark: ${STAGING_INVOICE_WATERMARK}\n`;
+    stream += "q 0.99 0.92 0.92 rg 0.78 0.12 0.12 RG 1 w 40 808 515 20 re B Q\n";
+    stream += "BT /F2 10.5 Tf 0.72 0.08 0.08 rg 140 814 Td (STAGING TEST \\227 NOT A VALID TAX INVOICE) Tj ET\n";
+    stream += "q 0.88 0.25 0.25 rg 0.866 0.5 -0.5 0.866 110 345 cm BT /F2 20 Tf (STAGING TEST \\227 NOT A VALID TAX INVOICE) Tj ET Q\n";
+  }
 
   // 1. Top Brand Banner
   stream += "q 0.08 0.16 0.32 rg 40 760 515 45 re f Q\n";

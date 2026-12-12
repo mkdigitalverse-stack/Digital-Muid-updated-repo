@@ -52,6 +52,7 @@ import { ResourceEditorModal } from '../components/ResourceEditorModal';
 import { FrameworkEditorModal } from '../components/FrameworkEditorModal';
 import { FrameworkCategoriesModal } from '../components/FrameworkCategoriesModal';
 import { CourseEditorModal } from '../components/CourseEditorModal';
+import { evaluateCoursePricing, formatCoursePriceDisplay } from '../utils/coursePricing';
 
 interface AdminPageProps {
   navigate: (path: string) => void;
@@ -4739,7 +4740,19 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
                                 </div>
                               </td>
                               <td className="py-3.5 px-4 whitespace-nowrap font-mono text-slate-200">
-                                {crs.priceFormatted || (crs.price ? `₹${crs.price.toLocaleString('en-IN')}` : 'Enquire')}
+                                {(() => {
+                                  const pricing = evaluateCoursePricing(crs);
+                                  return (
+                                    <div className="flex items-baseline gap-1.5">
+                                      <span>{formatCoursePriceDisplay(pricing.effectivePrice)}</span>
+                                      {pricing.hasActiveDiscount && (
+                                        <span className="text-[10px] text-slate-500 line-through">
+                                          {formatCoursePriceDisplay(pricing.basePrice)}
+                                        </span>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
                               </td>
                               <td className="py-3.5 px-4 whitespace-nowrap">
                                 <button
@@ -4876,9 +4889,21 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
                         </p>
 
                         <div className="pt-2 flex items-center justify-between text-xs">
-                          <span className="font-mono text-emerald-300 font-bold">
-                            {crs.priceFormatted || (crs.price ? `₹${crs.price.toLocaleString('en-IN')}` : 'Enquire')}
-                          </span>
+                          {(() => {
+                            const pricing = evaluateCoursePricing(crs);
+                            return (
+                              <div className="flex items-baseline gap-2">
+                                <span className="font-mono text-emerald-300 font-bold">
+                                  {formatCoursePriceDisplay(pricing.effectivePrice)}
+                                </span>
+                                {pricing.hasActiveDiscount && (
+                                  <span className="font-mono text-[11px] text-slate-500 line-through">
+                                    {formatCoursePriceDisplay(pricing.basePrice)}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })()}
                           <span className="text-slate-500 text-[11px]">
                             {crs.deliveryMode || 'Cohort Program'}
                           </span>
