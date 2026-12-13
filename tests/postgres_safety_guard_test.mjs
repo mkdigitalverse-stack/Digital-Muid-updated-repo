@@ -452,15 +452,20 @@ testCatalogSqlSyntaxAndRowShape();
 // 20. Chronological migration stage partitioning & Phase B non-transactional statement splitting
 function testMigrationOrchestrationPartitioningAndPhaseBSplit() {
   const migrations = discoverAndValidateMigrations();
-  assert.equal(migrations.length, 34, "Expected all 34 repository migrations to be discovered");
+  const EXPECTED_MIGRATION_COUNT = 35;
+  const LATEST_MIGRATION = "20261213000001_add_paid_resource_pricing_columns.sql";
+
+  assert.equal(migrations.length, EXPECTED_MIGRATION_COUNT, `Expected all ${EXPECTED_MIGRATION_COUNT} repository migrations to be discovered`);
   assert.equal(migrations[0], "20260826000001_prevent_duplicate_active_bookings.sql", "Earliest migration must be 20260826000001");
-  assert.equal(migrations[migrations.length - 1], "20261210000001_remediate_subscribers_attribution_and_lead_rls.sql", "Latest migration must be 20261210000001");
+  assert.equal(migrations[migrations.length - 1], LATEST_MIGRATION, `Latest migration must be ${LATEST_MIGRATION}`);
+  assert.ok(migrations.includes(LATEST_MIGRATION), `Migration #35 (${LATEST_MIGRATION}) must be discovered`);
 
   const stages = partitionChronologicalMigrationStages(migrations);
   assert.equal(stages.prePhaseA.length, 18, "Expected 18 earlier migrations before Phase A");
   assert.equal(stages.phaseA, PHASE_A_MIGRATION);
   assert.equal(stages.phaseB, PHASE_B_MIGRATION);
-  assert.equal(stages.postPhaseB.length, 14, "Expected 14 later migrations after Phase B");
+  assert.equal(stages.postPhaseB.length, 15, "Expected 15 later migrations after Phase B");
+  assert.ok(stages.postPhaseB.includes(LATEST_MIGRATION), `Migration #35 must be partitioned into post-Phase-B`);
   assert.equal(stages.prePhaseA.length + 1 + 1 + stages.postPhaseB.length, migrations.length);
 
   // Fail closed if Phase A or Phase B is skipped/missing

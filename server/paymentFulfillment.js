@@ -320,6 +320,15 @@ export function getAuthoritativeResourcePricing(idOrSlug, resourceRecord = null)
     };
   }
 
+  const dbCurrency = String(resourceRecord?.currency || "INR").trim().toUpperCase();
+  if (resourceRecord?.currency && dbCurrency !== "INR") {
+    return {
+      accessType: "unverified",
+      price: 0,
+      currency: dbCurrency
+    };
+  }
+
   const dbAccessType = resourceRecord?.access_type ?? resourceRecord?.accessType;
   const normalizedDbAccessType = dbAccessType != null ? String(dbAccessType).trim().toLowerCase() : null;
   const rawDbPrice = resourceRecord?.price;
@@ -337,24 +346,34 @@ export function getAuthoritativeResourcePricing(idOrSlug, resourceRecord = null)
     return {
       accessType: "paid",
       price: strictDbPaise / 100,
-      currency: String(resourceRecord.currency || "INR").trim().toUpperCase()
+      currency: "INR"
     };
   }
 
-  if (known) {
-    return {
-      accessType: "paid",
-      price: known.price,
-      currency: known.currency
-    };
-  }
-
-  if (normalizedDbAccessType === "free" || (normalizedDbAccessType == null && numericDbPrice === 0)) {
+  if (normalizedDbAccessType === "free") {
     return {
       accessType: "free",
       price: 0,
-      currency: String(resourceRecord?.currency || "INR").trim().toUpperCase()
+      currency: "INR"
     };
+  }
+
+  // Fallback for legacy DB rows where access_type column has not been migrated or is NULL
+  if (normalizedDbAccessType == null) {
+    if (known) {
+      return {
+        accessType: "paid",
+        price: known.price,
+        currency: known.currency || "INR"
+      };
+    }
+    if (numericDbPrice === 0) {
+      return {
+        accessType: "free",
+        price: 0,
+        currency: "INR"
+      };
+    }
   }
 
   return {

@@ -22,7 +22,10 @@ import {
   Link2,
   Layers,
   CheckCircle2,
-  AlertCircle
+  AlertCircle,
+  IndianRupee,
+  ShieldAlert,
+  Lock
 } from 'lucide-react';
 import { Resource, ResourceType } from '../types';
 import { slugify } from '../services/articleService';
@@ -91,6 +94,12 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
   const [tags, setTags] = useState<string[]>([]);
   const [publishedAt, setPublishedAt] = useState('');
 
+  // Pricing & Access Type State (DigitalMuid V4.3 Paid Resource CMS)
+  const [accessType, setAccessType] = useState<'free' | 'paid'>('free');
+  const [price, setPrice] = useState<number | ''>('');
+  const [originalPrice, setOriginalPrice] = useState<number | ''>('');
+  const [pricingError, setPricingError] = useState<string | null>(null);
+
   // SEO State
   const [isSeoOpen, setIsSeoOpen] = useState(false);
   const [seoTitle, setSeoTitle] = useState('');
@@ -134,6 +143,21 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
           initialResource.publishedAt ||
             (initialResource.status === 'published' ? new Date().toISOString().split('T')[0] : '')
         );
+        const resolvedAccess =
+          initialResource.accessType ||
+          (typeof initialResource.price === 'number' && initialResource.price > 0 ? 'paid' : 'free');
+        setAccessType(resolvedAccess);
+        setPrice(
+          initialResource.price !== undefined && initialResource.price !== null
+            ? initialResource.price
+            : ''
+        );
+        setOriginalPrice(
+          initialResource.originalPrice !== undefined && initialResource.originalPrice !== null
+            ? initialResource.originalPrice
+            : ''
+        );
+        setPricingError(null);
         setSeoTitle(initialResource.seoTitle || '');
         setSeoDescription(initialResource.seoDescription || '');
         setActiveDeliveryTab(initialResource.externalUrl && !initialResource.fileUrl ? 'external' : 'file');
@@ -155,6 +179,10 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
         setIsFeatured(false);
         setTags(['Digital Growth', 'Strategy']);
         setPublishedAt(new Date().toISOString().split('T')[0]);
+        setAccessType('free');
+        setPrice('');
+        setOriginalPrice('');
+        setPricingError(null);
         setSeoTitle('');
         setSeoDescription('');
         setActiveDeliveryTab('file');
@@ -282,6 +310,15 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
   const buildPayload = (): Partial<Resource> => {
     const finalSlug = slugify(slug || title);
     const readingTime = typeof readingTimeMinutes === 'number' ? readingTimeMinutes : undefined;
+    const finalAccessType = accessType;
+    const numericPrice =
+      finalAccessType === 'paid' && typeof price === 'number' && !isNaN(price) && price > 0
+        ? Number(price.toFixed(2))
+        : 0;
+    const numericOriginalPrice =
+      finalAccessType === 'paid' && typeof originalPrice === 'number' && !isNaN(originalPrice) && originalPrice > 0
+        ? Number(originalPrice.toFixed(2))
+        : undefined;
 
     return {
       title: title.trim(),
@@ -291,6 +328,10 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
       resourceType,
       type: resourceType,
       category,
+      accessType: finalAccessType,
+      price: numericPrice,
+      originalPrice: numericOriginalPrice,
+      currency: 'INR',
       fileUrl: fileUrl.trim() || undefined,
       downloadUrl: fileUrl.trim() || undefined,
       externalUrl: externalUrl.trim() || undefined,
@@ -310,19 +351,40 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
     };
   };
 
-  const handleSaveDraft = async () => {
+  const validateResourceForm = (): boolean => {
     if (!title.trim()) {
       alert('Please provide a title for the resource.');
-      return;
+      return false;
     }
+
+    if (accessType === 'paid') {
+      const numPrice = Number(price);
+      if (price === '' || isNaN(numPrice) || numPrice <= 0) {
+        setPricingError('Please specify a valid selling price greater than ₹0 for paid resources.');
+        alert('Please specify a valid selling price greater than ₹0 for paid resources.');
+        return false;
+      }
+      if (originalPrice !== '' && originalPrice !== null && originalPrice !== undefined) {
+        const numOrig = Number(originalPrice);
+        if (!isNaN(numOrig) && numOrig < numPrice) {
+          setPricingError('Original price (comparison) must be greater than or equal to the selling price.');
+          alert('Original price (comparison) must be greater than or equal to the selling price.');
+          return false;
+        }
+      }
+    }
+
+    setPricingError(null);
+    return true;
+  };
+
+  const handleSaveDraft = async () => {
+    if (!validateResourceForm()) return;
     await onSave(buildPayload(), 'draft');
   };
 
   const handlePublish = async () => {
-    if (!title.trim()) {
-      alert('Please provide a title for the resource.');
-      return;
-    }
+    if (!validateResourceForm()) return;
     await onSave(buildPayload(), 'published');
   };
 
@@ -459,6 +521,135 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
                     ))}
                   </datalist>
                 </div>
+              </div>
+
+              {/* Access Type & Pricing (DigitalMuid V4.3 Paid Resource CMS) */}
+              <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-b border-slate-800/80 pb-3">
+                  <div className="flex items-center gap-2">
+                    <div className="w-7 h-7 rounded-lg bg-amber-500/10 text-amber-400 flex items-center justify-center border border-amber-500/20">
+                      <IndianRupee className="w-3.5 h-3.5" />
+                    </div>
+                    <div>
+                      <h4 className="text-xs font-bold text-white">Access Type & Pricing</h4>
+                      <p className="text-[10px] text-slate-400">Configure free community access or paid checkout</p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 bg-slate-900 p-0.5 rounded-xl border border-slate-800 text-xs self-start sm:self-auto">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccessType('free');
+                        setPricingError(null);
+                      }}
+                      className={`px-3 py-1 rounded-lg font-semibold transition-all cursor-pointer ${
+                        accessType === 'free'
+                          ? 'bg-amber-500 text-slate-950 shadow-sm'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Free Resource
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccessType('paid');
+                        setPricingError(null);
+                      }}
+                      className={`px-3 py-1 rounded-lg font-semibold transition-all cursor-pointer ${
+                        accessType === 'paid'
+                          ? 'bg-amber-500 text-slate-950 shadow-sm'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Paid Product (INR)
+                    </button>
+                  </div>
+                </div>
+
+                {accessType === 'paid' ? (
+                  <div className="space-y-3 pt-1">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                          Selling Price (₹ INR) <span className="text-rose-400">*</span>
+                        </label>
+                        <div className="relative">
+                          <span className="absolute left-3 top-1/2 -translate-y-1/2 text-amber-400 font-bold text-xs">
+                            ₹
+                          </span>
+                          <input
+                            type="number"
+                            min="1"
+                            step="1"
+                            value={price}
+                            onChange={(e) => {
+                              setPrice(e.target.value ? parseFloat(e.target.value) : '');
+                              setPricingError(null);
+                            }}
+                            placeholder="e.g. 199"
+                            className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                          />
+                        </div>
+                        <p className="text-[10px] text-slate-500 mt-1">Authoritative gateway checkout price</p>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                          Original / Strikethrough Price (₹ INR) <span className="text-slate-500 font-normal">(optional)</span>
+                        </label>
+                        <div className="relative">
+                          <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 font-bold text-xs">
+                            ₹
+                          </span>
+                          <input
+                            type="number"
+                            min="1"
+                            step="1"
+                            value={originalPrice}
+                            onChange={(e) => {
+                              setOriginalPrice(e.target.value ? parseFloat(e.target.value) : '');
+                              setPricingError(null);
+                            }}
+                            placeholder="e.g. 499"
+                            className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                          />
+                        </div>
+                        <p className="text-[10px] text-slate-500 mt-1">Comparison price displayed with strikethrough</p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-900/80 border border-slate-800 text-[11px]">
+                      <span className="text-slate-400">Payment Gateway Currency:</span>
+                      <span className="font-mono font-bold text-amber-300 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20">
+                        INR (₹) — Indian Rupee
+                      </span>
+                    </div>
+
+                    {/* Private Storage Security Guard Notice */}
+                    <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-[11px] text-amber-200/90 space-y-1">
+                      <div className="font-bold flex items-center gap-1.5 text-amber-300">
+                        <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span>Protected Master Asset Delivery Notice</span>
+                      </div>
+                      <p className="text-[10px] text-amber-200/80 leading-relaxed">
+                        Paid assets require server payment verification. Master files must be delivered via protected server storage (<code>server/protected_downloads/</code>) through authenticated download tokens. Never upload confidential paid master assets to public storage buckets.
+                      </p>
+                    </div>
+
+                    {pricingError && (
+                      <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                        <span>{pricingError}</span>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-400 flex items-center gap-1.5 pt-0.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>Free community resource: Users can download directly with email lead capture.</span>
+                  </div>
+                )}
               </div>
 
               {/* Description */}
@@ -907,15 +1098,38 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
 
                   {/* Action Button Preview */}
                   <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between">
-                    <div className="text-[11px] text-slate-500">
-                      By {author || 'Digital Muid'}
+                    <div className="space-y-0.5">
+                      <div className="text-[11px] text-slate-500">
+                        By {author || 'Digital Muid'}
+                      </div>
+                      {accessType === 'paid' && (
+                        <div className="flex items-center gap-1.5 text-xs">
+                          <span className="font-bold font-mono text-emerald-400 text-sm">
+                            ₹{typeof price === 'number' && price > 0 ? price : 0}
+                          </span>
+                          {typeof originalPrice === 'number' && originalPrice > 0 && (
+                            <span className="line-through text-slate-500 font-mono text-[10px]">
+                              ₹{originalPrice}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                     <button
                       type="button"
                       className="px-3.5 py-1.5 rounded-xl bg-amber-500 text-slate-950 text-xs font-bold flex items-center gap-1.5 shadow-md shadow-amber-500/20"
                     >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>{externalUrl ? 'Access Resource' : 'Download Free'}</span>
+                      {accessType === 'paid' ? (
+                        <>
+                          <Lock className="w-3.5 h-3.5" />
+                          <span>Buy Now • ₹{typeof price === 'number' && price > 0 ? price : 0}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Download className="w-3.5 h-3.5" />
+                          <span>{externalUrl ? 'Access Resource' : 'Download Free'}</span>
+                        </>
+                      )}
                     </button>
                   </div>
                 </div>
