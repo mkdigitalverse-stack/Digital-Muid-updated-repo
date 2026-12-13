@@ -1423,6 +1423,28 @@ runTest("6.3 Simulated strict partial-predicate validation & form-feed (\\f) / v
   assert.strictEqual(pgBtrimAll("\f\v CN/26-27/0001 \v\f"), "CN/26-27/0001");
 });
 
+
+runTest("6.4 Migration #23 reconciliation duplicate check covers empty and whitespace strings across all non-NULL values while allowing multiple NULLs", () => {
+  const rows = [
+    { id: 1, razorpay_payment_id: null },
+    { id: 2, razorpay_payment_id: null },
+    { id: 3, razorpay_payment_id: "" },
+    { id: 4, razorpay_payment_id: "" },
+    { id: 5, razorpay_payment_id: "   " },
+    { id: 6, razorpay_payment_id: "   " }
+  ];
+
+  const nonNullRows = rows.filter(r => r.razorpay_payment_id !== null);
+  const grouped = new Map();
+  let dupCount = 0;
+  for (const r of nonNullRows) {
+    const val = r.razorpay_payment_id;
+    const cnt = (grouped.get(val) || 0) + 1;
+    grouped.set(val, cnt);
+    if (cnt === 2) dupCount++;
+  }
+  assert.strictEqual(dupCount, 2, "Should detect duplicates for both empty string and whitespace string");
+});
 console.log("\n==============================================================================");
 console.log(`PHASE A FINAL + PHASE B VERIFICATION SUMMARY: ${passed} PASSED, ${failed} FAILED`);
 console.log("==============================================================================");

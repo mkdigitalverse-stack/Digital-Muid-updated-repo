@@ -18,6 +18,54 @@
 
 BEGIN;
 
+-- -0.5. Idempotent Reconciliation of resource_purchases_razorpay_payment_id_key unique constraint
+DO $$
+DECLARE
+  v_rp_oid OID := 'public.resource_purchases'::regclass;
+  v_pay_attnum SMALLINT;
+  v_con_rec RECORD;
+  v_dup_count INTEGER;
+BEGIN
+  SELECT a.attnum INTO v_pay_attnum
+  FROM pg_catalog.pg_attribute a
+  WHERE a.attrelid = v_rp_oid AND a.attname = 'razorpay_payment_id' AND NOT a.attisdropped;
+
+  IF v_pay_attnum IS NULL THEN
+    RAISE EXCEPTION 'Migration reconciliation halt: public.resource_purchases.razorpay_payment_id column not found.';
+  END IF;
+
+  SELECT c.conname, c.convalidated, c.conkey
+  INTO v_con_rec
+  FROM pg_catalog.pg_constraint c
+  WHERE c.conrelid = v_rp_oid
+    AND c.contype = 'u'
+    AND c.conname = 'resource_purchases_razorpay_payment_id_key';
+
+  IF FOUND THEN
+    IF v_con_rec.convalidated IS DISTINCT FROM TRUE THEN
+      RAISE EXCEPTION 'Migration reconciliation halt: Existing constraint resource_purchases_razorpay_payment_id_key is not validated.';
+    END IF;
+    IF v_con_rec.conkey IS DISTINCT FROM ARRAY[v_pay_attnum] THEN
+      RAISE EXCEPTION 'Migration reconciliation halt: Existing constraint resource_purchases_razorpay_payment_id_key key columns mismatch.';
+    END IF;
+  ELSE
+    SELECT COUNT(*) INTO v_dup_count
+    FROM (
+      SELECT razorpay_payment_id
+      FROM public.resource_purchases
+      WHERE razorpay_payment_id IS NOT NULL
+      GROUP BY razorpay_payment_id
+      HAVING COUNT(*) > 1
+    ) dup_pay;
+
+    IF v_dup_count > 0 THEN
+      RAISE EXCEPTION 'Migration reconciliation halt: Found % duplicate non-NULL razorpay_payment_id value(s) in public.resource_purchases. Cannot safely add unique constraint.', v_dup_count;
+    END IF;
+
+    EXECUTE 'ALTER TABLE public.resource_purchases ADD CONSTRAINT resource_purchases_razorpay_payment_id_key UNIQUE (razorpay_payment_id)';
+  END IF;
+END $$;
+
 -- 0. Fail-Closed Schema Compatibility Preflight
 DO $$
 DECLARE
