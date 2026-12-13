@@ -99,6 +99,7 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
   const [price, setPrice] = useState<number | ''>('');
   const [originalPrice, setOriginalPrice] = useState<number | ''>('');
   const [pricingError, setPricingError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
 
   // SEO State
   const [isSeoOpen, setIsSeoOpen] = useState(false);
@@ -148,16 +149,19 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
           (typeof initialResource.price === 'number' && initialResource.price > 0 ? 'paid' : 'free');
         setAccessType(resolvedAccess);
         setPrice(
-          initialResource.price !== undefined && initialResource.price !== null
+          resolvedAccess === 'paid' && typeof initialResource.price === 'number' && initialResource.price > 0
             ? initialResource.price
             : ''
         );
         setOriginalPrice(
-          initialResource.originalPrice !== undefined && initialResource.originalPrice !== null
+          resolvedAccess === 'paid' &&
+            typeof initialResource.originalPrice === 'number' &&
+            initialResource.originalPrice > 0
             ? initialResource.originalPrice
             : ''
         );
         setPricingError(null);
+        setFormError(null);
         setSeoTitle(initialResource.seoTitle || '');
         setSeoDescription(initialResource.seoDescription || '');
         setActiveDeliveryTab(initialResource.externalUrl && !initialResource.fileUrl ? 'external' : 'file');
@@ -183,6 +187,7 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
         setPrice('');
         setOriginalPrice('');
         setPricingError(null);
+        setFormError(null);
         setSeoTitle('');
         setSeoDescription('');
         setActiveDeliveryTab('file');
@@ -318,7 +323,7 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
     const numericOriginalPrice =
       finalAccessType === 'paid' && typeof originalPrice === 'number' && !isNaN(originalPrice) && originalPrice > 0
         ? Number(originalPrice.toFixed(2))
-        : undefined;
+        : null;
 
     return {
       title: title.trim(),
@@ -353,28 +358,31 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
 
   const validateResourceForm = (): boolean => {
     if (!title.trim()) {
-      alert('Please provide a title for the resource.');
+      setFormError('Please provide a title for the resource.');
       return false;
     }
 
     if (accessType === 'paid') {
       const numPrice = Number(price);
       if (price === '' || isNaN(numPrice) || numPrice <= 0) {
-        setPricingError('Please specify a valid selling price greater than ₹0 for paid resources.');
-        alert('Please specify a valid selling price greater than ₹0 for paid resources.');
+        const msg = 'Please specify a valid selling price greater than ₹0 for paid resources.';
+        setPricingError(msg);
+        setFormError(msg);
         return false;
       }
       if (originalPrice !== '' && originalPrice !== null && originalPrice !== undefined) {
         const numOrig = Number(originalPrice);
-        if (!isNaN(numOrig) && numOrig < numPrice) {
-          setPricingError('Original price (comparison) must be greater than or equal to the selling price.');
-          alert('Original price (comparison) must be greater than or equal to the selling price.');
+        if (isNaN(numOrig) || numOrig <= 0 || numOrig < numPrice) {
+          const msg = 'Original price (comparison) must be greater than or equal to the selling price.';
+          setPricingError(msg);
+          setFormError(msg);
           return false;
         }
       }
     }
 
     setPricingError(null);
+    setFormError(null);
     return true;
   };
 
@@ -581,11 +589,12 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
                           <input
                             type="number"
                             min="1"
-                            step="1"
+                            step="0.01"
                             value={price}
                             onChange={(e) => {
                               setPrice(e.target.value ? parseFloat(e.target.value) : '');
                               setPricingError(null);
+                              setFormError(null);
                             }}
                             placeholder="e.g. 199"
                             className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
@@ -605,11 +614,12 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
                           <input
                             type="number"
                             min="1"
-                            step="1"
+                            step="0.01"
                             value={originalPrice}
                             onChange={(e) => {
                               setOriginalPrice(e.target.value ? parseFloat(e.target.value) : '');
                               setPricingError(null);
+                              setFormError(null);
                             }}
                             placeholder="e.g. 499"
                             className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
@@ -1172,6 +1182,12 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
               >
                 Revert to Draft
               </button>
+            )}
+            {formError && (
+              <span className="text-xs text-rose-300 font-medium flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                {formError}
+              </span>
             )}
           </div>
 

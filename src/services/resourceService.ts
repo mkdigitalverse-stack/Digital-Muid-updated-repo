@@ -272,7 +272,7 @@ export const mapResourceToDbPayload = (r: Partial<Resource>): Record<string, any
   }
 
   if (r.accessType === 'free') {
-    payload.price = 0.00;
+    payload.price = null;
     payload.original_price = null;
     payload.currency = 'INR';
   } else {
@@ -667,8 +667,15 @@ export const resourceService = {
       return { success: false, error: 'This resource is temporarily unavailable. Please try again later.' };
     }
 
+    const rawExplicitAccess = String((resource as any).accessType ?? (resource as any).access_type ?? '')
+      .trim()
+      .toLowerCase();
+    const hasPositivePrice = typeof (resource as any).price === 'number' && (resource as any).price > 0;
+    const isExplicitFree = rawExplicitAccess === 'free' && !hasPositivePrice;
+    const hasPaidOptions = Boolean(options?.isAuthorized) || Boolean(options?.orderId && options?.paymentId);
+
     const isBundle = isParentBundleResource(resource.id) || isParentBundleResource(resource.slug);
-    if (isBundle) {
+    if (isBundle && (!isExplicitFree || hasPaidOptions)) {
       return {
         success: true,
         isBundle: true,
@@ -677,12 +684,12 @@ export const resourceService = {
     }
 
     const childMeta = findBundleChildMeta(resource.id) || findBundleChildMeta(resource.slug);
-    const isPaidResource =
-      (resource as any).accessType === 'paid' ||
-      (typeof (resource as any).price === 'number' && (resource as any).price > 0) ||
-      Boolean(childMeta) ||
-      Boolean(options?.isAuthorized) ||
-      Boolean(options?.orderId && options?.paymentId);
+    const isPaidResource = isExplicitFree
+      ? hasPaidOptions
+      : rawExplicitAccess === 'paid' ||
+        hasPositivePrice ||
+        Boolean(childMeta) ||
+        hasPaidOptions;
 
     const externalUrl = resource.externalUrl?.trim() || null;
     const rawFileUrl = (resource.fileUrl || resource.downloadUrl)?.trim() || null;

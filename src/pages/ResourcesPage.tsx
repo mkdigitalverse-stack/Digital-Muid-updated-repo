@@ -142,7 +142,7 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
     if (isParentBundleResource(res.id) || isParentBundleResource(res.slug)) return 299;
     const childMeta = findBundleChildMeta(res.id) || findBundleChildMeta(res.slug);
     if (childMeta) return childMeta.price;
-    return 99;
+    return 0;
   };
 
   const handleOpenPaidCheckout = (res: Resource) => {
@@ -532,13 +532,16 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
             const connectedFrameworks = findFrameworksForResource(res, frameworks, isAdminAuthenticated);
             const isParentBundle = isParentBundleResource(res.id) || isParentBundleResource(res.slug);
             const childMeta = findBundleChildMeta(res.id) || findBundleChildMeta(res.slug);
+            const rawAccessType = String((res as any).accessType ?? (res as any).access_type ?? '').trim().toLowerCase();
             const isPaid =
-              (res as any).access_type === 'paid' ||
-              (res as any).accessType === 'paid' ||
-              isParentBundle ||
-              Boolean(childMeta) ||
-              Number((res as any).price || 0) > 0;
+              rawAccessType === 'paid'
+                ? true
+                : rawAccessType === 'free'
+                ? Number((res as any).price || 0) > 0
+                : isParentBundle || Boolean(childMeta) || Number((res as any).price || 0) > 0;
             const paidPrice = resolvePaidResourcePrice(res);
+            const originalPaidPrice = Number((res as any).originalPrice ?? (res as any).original_price ?? 0);
+            const hasValidOriginalPrice = Number.isFinite(originalPaidPrice) && originalPaidPrice > paidPrice;
             const isAlreadyPurchased = hasPurchasedResource ? hasPurchasedResource(res.id) : false;
             const isThisDownloading = downloadingResourceId === res.id;
 
@@ -570,7 +573,10 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
                     {isPaid ? (
                       <span className="text-xs font-mono font-bold text-amber-900 bg-amber-100 px-2.5 py-1 rounded border border-amber-300 uppercase tracking-wider flex items-center gap-1.5">
                         <Lock className="w-3.5 h-3.5 text-amber-700" />
-                        {isParentBundle ? `Complete Bundle · ₹${paidPrice}` : `Premium Asset · ₹${paidPrice}`}
+                        <span>{isParentBundle ? `Complete Bundle · ₹${paidPrice}` : `Premium Asset · ₹${paidPrice}`}</span>
+                        {hasValidOriginalPrice && (
+                          <span className="line-through text-amber-700/70 font-normal">₹{originalPaidPrice}</span>
+                        )}
                       </span>
                     ) : (
                       <span className="text-xs font-mono font-bold text-amber-800 bg-amber-50 px-2.5 py-1 rounded border border-amber-200 uppercase tracking-wider">
@@ -961,8 +967,21 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
                 </div>
               </div>
               <div className="text-right">
-                <div className="text-2xl font-display font-bold text-slate-900 font-mono">
-                  ₹{resolvePaidResourcePrice(activePaidCheckoutResource)}
+                <div className="flex items-baseline justify-end gap-2">
+                  <div className="text-2xl font-display font-bold text-slate-900 font-mono">
+                    ₹{resolvePaidResourcePrice(activePaidCheckoutResource)}
+                  </div>
+                  {(() => {
+                    const currentPrice = resolvePaidResourcePrice(activePaidCheckoutResource);
+                    const origPrice = Number(
+                      (activePaidCheckoutResource as any).originalPrice ??
+                      (activePaidCheckoutResource as any).original_price ??
+                      0
+                    );
+                    return Number.isFinite(origPrice) && origPrice > currentPrice ? (
+                      <span className="text-sm line-through text-slate-400 font-mono">₹{origPrice}</span>
+                    ) : null;
+                  })()}
                 </div>
                 <div className="text-[10px] text-emerald-700 font-semibold uppercase">One-Time Payment</div>
               </div>
@@ -1048,7 +1067,11 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
                     }}
                     className="text-[#FF6B00] hover:underline font-semibold cursor-pointer"
                   >
-                    Or get all 4 files in the ₹299 Bundle &rarr;
+                    {(() => {
+                      const catalogBundle = resources.find((r) => isParentBundleResource(r.id) || isParentBundleResource(r.slug));
+                      const bundleBtnPrice = catalogBundle ? resolvePaidResourcePrice(catalogBundle) : 299;
+                      return `Or get all 4 files in the ₹${bundleBtnPrice > 0 ? bundleBtnPrice : 299} Bundle →`;
+                    })()}
                   </button>
                 </div>
               </div>

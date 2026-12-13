@@ -156,21 +156,47 @@ async function runRegressionSuite() {
     assert.deepEqual(payload.preview_points, ["Point 1", "Point 2"]);
     assert.deepEqual(payload.what_is_included, ["Workbook", "Templates"]);
 
-    // Test free resource serialization resets price to 0 and original_price to null
+    // Test free resource serialization resets price to null and original_price to null (satisfies chk_resources_price_positive)
     const inputFree = {
       title: "Free Checklist",
       accessType: "free" as const,
-      price: 150, // Residual client input should be zeroed out
+      price: 150, // Residual client input should be cleared
       originalPrice: 300
     };
 
     const freePayload = mapResourceToDbPayload(inputFree);
     assert.equal(freePayload.access_type, "free");
-    assert.equal(freePayload.price, 0.00);
+    assert.equal(freePayload.price, null);
     assert.equal(freePayload.original_price, null);
     assert.equal(freePayload.currency, "INR");
 
-    console.log("  ✅ [PASS] RT-04: mapResourceToDbPayload correctly serializes access_type, price, original_price, and metadata");
+    // Test clearing originalPrice on an existing paid resource explicitly sends original_price = null
+    const inputPaidClearedOrig = {
+      title: "Paid Guide Without Comparison Price",
+      accessType: "paid" as const,
+      price: 199,
+      originalPrice: null as unknown as number,
+      currency: "INR"
+    };
+
+    const clearedOrigPayload = mapResourceToDbPayload(inputPaidClearedOrig);
+    assert.equal(clearedOrigPayload.access_type, "paid");
+    assert.equal(clearedOrigPayload.price, 199.00);
+    assert.equal(clearedOrigPayload.original_price, null);
+    assert.equal(clearedOrigPayload.currency, "INR");
+
+    // Verify ResourceEditorModal passes explicit null when originalPrice is cleared and validates originalPrice >= price
+    const modalSource = fs.readFileSync(path.resolve(__dirname, "../src/components/ResourceEditorModal.tsx"), "utf-8");
+    assert.ok(
+      /const\s+numericOriginalPrice\s*=[\s\S]*?:\s*null\s*;/.test(modalSource),
+      "ResourceEditorModal must emit null (not undefined) when optional originalPrice is cleared"
+    );
+    assert.ok(
+      modalSource.includes("numOrig < numPrice"),
+      "ResourceEditorModal must keep originalPrice >= price validation intact"
+    );
+
+    console.log("  ✅ [PASS] RT-04: mapResourceToDbPayload correctly serializes paid/free price, cleared original_price=null, and metadata");
     passedCount++;
   }
 
@@ -445,9 +471,9 @@ async function runRegressionSuite() {
   }
 
   // --------------------------------------------------------------------------
-  // RT-14: Migration SQL File Static Verification
+  // RT-14: Migration SQL File Static Verification (Live-Safe Production Candidate)
   // --------------------------------------------------------------------------
-  console.log("Testing RT-14: Migration SQL file 20261213000001 assertions...");
+  console.log("Testing RT-14: Migration SQL file 20261213000001 live-safety assertions...");
   {
     const migrationPath = path.resolve(__dirname, "../supabase/migrations/20261213000001_add_paid_resource_pricing_columns.sql");
     assert.equal(fs.existsSync(migrationPath), true, "Migration file must exist in supabase/migrations/");
@@ -460,22 +486,29 @@ async function runRegressionSuite() {
     assert.ok(sqlLower.includes("original_price numeric(10,2)") || sqlLower.includes("original_price numeric(10, 2)"), "Must add original_price column");
     assert.ok(sqlLower.includes("currency varchar(3)") || sqlLower.includes("currency text"), "Must add currency column");
 
+    // Live safety: must drop NOT NULL on price before setting free rows' price = NULL
+    assert.ok(sqlLower.includes("alter column price drop not null"), "Must drop NOT NULL restriction on price so free resources can store NULL");
+    assert.ok(!/set\s+access_type\s*=\s*'paid'/i.test(sql), "Must NEVER force-convert free resources to paid via hardcoded UUID backfills");
+    assert.ok(!/set\s+access_type\s*=\s*'free'/i.test(sql), "Must NEVER silently downgrade paid resources to free");
+
     // Check for constraints
     assert.ok(sql.includes("chk_resources_access_type"), "Must add access_type check constraint");
     assert.ok(sql.includes("chk_resources_price_positive"), "Must add positive price check constraint");
+    assert.ok(sql.includes("chk_resources_original_price_positive"), "Must add positive original_price check constraint");
+    assert.ok(sql.includes("chk_resources_paid_price_required"), "Must enforce positive price on paid resources");
+    assert.ok(sql.includes("chk_resources_free_price_null"), "Must enforce price/original_price NULL on free resources");
     assert.ok(sql.includes("chk_resources_original_price_ge_price"), "Must add original_price >= price constraint");
     assert.ok(sql.includes("chk_resources_currency"), "Must enforce currency = 'INR'");
 
-    // Check for canonical backfills
-    assert.ok(sql.includes(BUNDLE_RESOURCE_ID), "Must backfill canonical bundle");
-    for (const child of BUNDLE_CHILD_ITEMS) {
-      assert.ok(sql.includes(child.id), `Must backfill canonical child deliverable ${child.slug}`);
-    }
+    // Check for PostgREST schema cache reload immediately after COMMIT
+    const commitIdx = sql.indexOf("COMMIT;");
+    const notifyIdx = sql.indexOf("NOTIFY pgrst, 'reload schema';");
+    assert.ok(commitIdx !== -1 && notifyIdx > commitIdx, "Migration 20261213000001 must execute NOTIFY pgrst, 'reload schema'; after COMMIT;");
 
     // Check for documented rollback section
     assert.ok(sql.includes("ROLLBACK PROCEDURE") || sql.includes("ROLLBACK"), "Must provide clear non-destructive rollback instructions");
 
-    console.log("  ✅ [PASS] RT-14: Migration SQL 20261213000001 schema, constraints, backfills, and rollback confirmed");
+    console.log("  ✅ [PASS] RT-14: Migration SQL 20261213000001 live-safety, DROP NOT NULL, preservation, constraints, schema reload, and rollback confirmed");
     passedCount++;
   }
 
@@ -495,8 +528,142 @@ async function runRegressionSuite() {
     passedCount++;
   }
 
+  // --------------------------------------------------------------------------
+  // RT-16: Explicit 'free' Access Preserved Even on Canonical IDs
+  // --------------------------------------------------------------------------
+  console.log("Testing RT-16: Explicit free status preserved even when ID matches canonical bundle/child...");
+  {
+    const freeCanonicalRow = {
+      id: BUNDLE_CHILD_ITEMS[1].id,
+      slug: BUNDLE_CHILD_ITEMS[1].slug,
+      title: "Canonical Resource Kept Free on Live",
+      status: "published",
+      access_type: "free",
+      price: null,
+      original_price: null,
+      currency: "INR"
+    };
+
+    const mapped = mapDbRowToResource(freeCanonicalRow);
+    assert.equal(mapped.accessType, "free");
+    assert.equal(mapped.price, 0);
+    assert.equal(mapped.originalPrice, undefined);
+
+    const serverPricing = getAuthoritativeResourcePricing(freeCanonicalRow.id, freeCanonicalRow);
+    assert.equal(serverPricing.accessType, "free");
+    assert.equal(serverPricing.price, 0);
+
+    const serviceSrc = fs.readFileSync(path.resolve(__dirname, "../src/services/resourceService.ts"), "utf-8");
+    assert.ok(
+      serviceSrc.includes("const isExplicitFree = rawExplicitAccess === 'free' && !hasPositivePrice"),
+      "deliverResource must respect explicit free accessType before applying canonical bundle/child paid gating"
+    );
+
+    const pageSrc = fs.readFileSync(path.resolve(__dirname, "../src/pages/ResourcesPage.tsx"), "utf-8");
+    assert.ok(
+      pageSrc.includes("rawAccessType === 'free'"),
+      "ResourcesPage must honor explicit free status before canonical fallback gating"
+    );
+
+    console.log("  ✅ [PASS] RT-16: Explicit free resources remain free across client mapping, delivery, and server pricing");
+    passedCount++;
+  }
+
+  // --------------------------------------------------------------------------
+  // RT-17: Live Paid Resource Prices (₹1,299, ₹299, ₹179) Preserved Without Overrides
+  // --------------------------------------------------------------------------
+  console.log("Testing RT-17: Live paid resource prices (₹1,299, ₹299, ₹179) preserved cleanly...");
+  {
+    const livePaidRows = [
+      { id: BUNDLE_RESOURCE_ID, slug: "meta-ads-campaign-planner-bundle", status: "published", access_type: "paid", price: 299, original_price: null, currency: "INR" },
+      { id: BUNDLE_CHILD_ITEMS[0].id, slug: BUNDLE_CHILD_ITEMS[0].slug, status: "published", access_type: "paid", price: 1299, original_price: null, currency: "INR" },
+      { id: BUNDLE_CHILD_ITEMS[2].id, slug: BUNDLE_CHILD_ITEMS[2].slug, status: "published", access_type: "paid", price: 179, original_price: 499, currency: "INR" }
+    ];
+
+    for (const row of livePaidRows) {
+      const mapped = mapDbRowToResource(row);
+      assert.equal(mapped.accessType, "paid");
+      assert.equal(mapped.price, row.price);
+
+      const serverPricing = getAuthoritativeResourcePricing(row.id, row);
+      assert.equal(serverPricing.accessType, "paid");
+      assert.equal(serverPricing.price, row.price);
+      assert.equal(toPaiseStrict(serverPricing.price), row.price * 100);
+    }
+
+    console.log("  ✅ [PASS] RT-17: Existing live paid prices (₹299, ₹1,299, ₹179) resolve identically on frontend and backend");
+    passedCount++;
+  }
+
+  // --------------------------------------------------------------------------
+  // RT-18: Free <-> Paid CMS Transition Serialization
+  // --------------------------------------------------------------------------
+  console.log("Testing RT-18: Free <-> Paid transitions serialize cleanly for Postgres constraints...");
+  {
+    // Paid -> Free clears price & original_price to null
+    const paidToFree = mapResourceToDbPayload({
+      accessType: "free",
+      price: 299,
+      originalPrice: 699,
+      currency: "INR"
+    });
+    assert.equal(paidToFree.access_type, "free");
+    assert.equal(paidToFree.price, null);
+    assert.equal(paidToFree.original_price, null);
+    assert.equal(paidToFree.currency, "INR");
+
+    // Free -> Paid sets positive decimal price and null original_price when omitted
+    const freeToPaid = mapResourceToDbPayload({
+      accessType: "paid",
+      price: 179,
+      originalPrice: null as unknown as number,
+      currency: "INR"
+    });
+    assert.equal(freeToPaid.access_type, "paid");
+    assert.equal(freeToPaid.price, 179);
+    assert.equal(freeToPaid.original_price, null);
+    assert.equal(freeToPaid.currency, "INR");
+
+    console.log("  ✅ [PASS] RT-18: Free <-> Paid transitions serialize constraint-compliant DB payloads");
+    passedCount++;
+  }
+
+  // --------------------------------------------------------------------------
+  // RT-19: ResourceEditorModal UX & Pricing Fixes
+  // --------------------------------------------------------------------------
+  console.log("Testing RT-19: ResourceEditorModal avoids alert() and handles decimal/free price state cleanly...");
+  {
+    const modalSource = fs.readFileSync(path.resolve(__dirname, "../src/components/ResourceEditorModal.tsx"), "utf-8");
+    assert.equal(/\balert\s*\(/.test(modalSource), false, "ResourceEditorModal must not call window.alert()");
+    assert.ok(modalSource.includes('step="0.01"'), "ResourceEditorModal price inputs must allow 2-decimal INR values");
+    assert.ok(
+      modalSource.includes("resolvedAccess === 'paid' && typeof initialResource.price === 'number' && initialResource.price > 0"),
+      "ResourceEditorModal must keep free resource initial price input empty instead of 0"
+    );
+
+    console.log("  ✅ [PASS] RT-19: ResourceEditorModal inline errors, decimal step, and free-price initialization verified");
+    passedCount++;
+  }
+
+  // --------------------------------------------------------------------------
+  // RT-20: BundleAccessPage & ResourcesPage Dynamic Catalog Pricing
+  // --------------------------------------------------------------------------
+  console.log("Testing RT-20: BundleAccessPage & ResourcesPage avoid stale hardcoded prices...");
+  {
+    const bundlePageSrc = fs.readFileSync(path.resolve(__dirname, "../src/pages/BundleAccessPage.tsx"), "utf-8");
+    assert.ok(bundlePageSrc.includes("displayBundlePrice"), "BundleAccessPage must derive price dynamically from catalog bundleResource");
+    assert.ok(bundlePageSrc.includes("displayBundleOriginalPrice"), "BundleAccessPage must derive optional originalPrice from catalog bundleResource");
+    assert.equal(bundlePageSrc.includes("₹699"), false, "BundleAccessPage must not hardcode ₹699 strikethrough price");
+
+    const resourcesPageSrc = fs.readFileSync(path.resolve(__dirname, "../src/pages/ResourcesPage.tsx"), "utf-8");
+    assert.equal(resourcesPageSrc.includes("return 99;"), false, "ResourcesPage resolvePaidResourcePrice must not fabricate ₹99 fallback");
+
+    console.log("  ✅ [PASS] RT-20: BundleAccessPage & ResourcesPage dynamic catalog pricing verified");
+    passedCount++;
+  }
+
   console.log("\n=============================================================");
-  console.log(`PAID RESOURCE CMS REGRESSION SUITE: ${passedCount}/15 TESTS PASSED`);
+  console.log(`PAID RESOURCE CMS REGRESSION SUITE: ${passedCount}/20 TESTS PASSED`);
   console.log("=============================================================\n");
 }
 

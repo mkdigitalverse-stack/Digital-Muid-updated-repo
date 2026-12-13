@@ -160,6 +160,16 @@ export const BundleAccessPage: React.FC<BundleAccessPageProps> = ({ navigate, sl
   const bundleResource = resources.find(
     (r) => r.id === BUNDLE_CANONICAL_ID || r.slug === 'meta-ads-campaign-planner-bundle'
   );
+  const displayBundleTitle = bundleResource?.title || 'Meta Ads Campaign Planner Bundle';
+  const displayBundlePrice =
+    typeof bundleResource?.price === 'number' && bundleResource.price > 0 ? bundleResource.price : 299;
+  const displayBundleOriginalPrice =
+    typeof bundleResource?.originalPrice === 'number' && bundleResource.originalPrice > displayBundlePrice
+      ? bundleResource.originalPrice
+      : null;
+  const displayBundleDiscountPct = displayBundleOriginalPrice
+    ? Math.round(((displayBundleOriginalPrice - displayBundlePrice) / displayBundleOriginalPrice) * 100)
+    : null;
 
   const verifyAndLoadBundle = async (overrideParams?: {
     orderId?: string | null;
@@ -198,10 +208,10 @@ export const BundleAccessPage: React.FC<BundleAccessPageProps> = ({ navigate, sl
           if (!alreadyTracked) {
             analytics.trackPaidResourcePurchase({
               resourceId: BUNDLE_CANONICAL_ID,
-              resourceTitle: 'Meta Ads Campaign Planner Bundle',
+              resourceTitle: displayBundleTitle,
               orderId: effectiveOrderId || `order_${Date.now()}`,
               paymentId: effectivePaymentId,
-              amount: 299,
+              amount: displayBundlePrice,
               currency: 'INR'
             });
             try {
@@ -374,7 +384,7 @@ export const BundleAccessPage: React.FC<BundleAccessPageProps> = ({ navigate, sl
         },
         {
           accessType: 'paid',
-          price: 299
+          price: displayBundlePrice
         }
       );
 
@@ -395,7 +405,7 @@ export const BundleAccessPage: React.FC<BundleAccessPageProps> = ({ navigate, sl
         amount: orderResult.amount,
         currency: orderResult.currency || 'INR',
         name: 'Digital MUID',
-        description: 'Meta Ads Campaign Planner Bundle (4 Tools)',
+        description: `${displayBundleTitle} (4 Tools)`,
         prefill: {
           name: checkoutName.trim(),
           email: checkoutEmail.trim(),
@@ -562,7 +572,7 @@ export const BundleAccessPage: React.FC<BundleAccessPageProps> = ({ navigate, sl
             Resources
           </button>
           <span>/</span>
-          <span className="text-slate-800 font-medium">Meta Ads Campaign Planner Bundle</span>
+          <span className="text-slate-800 font-medium">{displayBundleTitle}</span>
         </div>
 
         {/* Header Hero Banner */}
@@ -587,7 +597,7 @@ export const BundleAccessPage: React.FC<BundleAccessPageProps> = ({ navigate, sl
           </div>
 
           <h1 className="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight">
-            Meta Ads Campaign Planner Bundle
+            {displayBundleTitle}
           </h1>
           <p className="text-slate-600 max-w-3xl leading-relaxed text-sm sm:text-base">
             The complete 4-part operating system to plan, calculate, launch, and track profitable Facebook & Instagram
@@ -609,7 +619,7 @@ export const BundleAccessPage: React.FC<BundleAccessPageProps> = ({ navigate, sl
                     Payment Required to Access Bundle Deliverables
                   </h2>
                   <p className="text-sm text-slate-600 leading-relaxed">
-                    This bundle is a protected executive toolkit. A confirmed one-time purchase of ₹299 unlocks instant,
+                    This bundle is a protected executive toolkit. A confirmed one-time purchase of ₹{displayBundlePrice} unlocks instant,
                     unrestricted access to all four tools with verified website-controlled downloads.
                   </p>
                 </div>
@@ -666,9 +676,15 @@ export const BundleAccessPage: React.FC<BundleAccessPageProps> = ({ navigate, sl
                 <div className="text-center sm:text-left">
                   <span className="text-xs text-slate-500 font-medium">One-Time Lifetime Access</span>
                   <div className="flex items-baseline gap-2">
-                    <span className="text-2xl font-extrabold text-slate-900">₹299</span>
-                    <span className="text-sm line-through text-slate-400">₹699</span>
-                    <span className="text-xs font-semibold px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded">Save 57%</span>
+                    <span className="text-2xl font-extrabold text-slate-900">₹{displayBundlePrice}</span>
+                    {displayBundleOriginalPrice !== null && (
+                      <span className="text-sm line-through text-slate-400">₹{displayBundleOriginalPrice}</span>
+                    )}
+                    {displayBundleDiscountPct !== null && displayBundleDiscountPct > 0 && (
+                      <span className="text-xs font-semibold px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded">
+                        Save {displayBundleDiscountPct}%
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -677,7 +693,7 @@ export const BundleAccessPage: React.FC<BundleAccessPageProps> = ({ navigate, sl
                   className="w-full sm:w-auto px-8 py-3.5 bg-[#FF6B00] hover:bg-[#e05e00] text-white font-semibold rounded-xl shadow-sm transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <CreditCard className="w-4 h-4" />
-                  Unlock Complete Bundle (₹299)
+                  Unlock Complete Bundle (₹{displayBundlePrice})
                 </button>
               </div>
             </div>
@@ -773,7 +789,7 @@ export const BundleAccessPage: React.FC<BundleAccessPageProps> = ({ navigate, sl
                 </div>
                 <div>
                   <h3 className="font-bold text-slate-900 text-base">Unlock Complete Bundle</h3>
-                  <p className="text-xs text-slate-500">₹299 One-Time Payment</p>
+                  <p className="text-xs text-slate-500">₹{displayBundlePrice} One-Time Payment</p>
                 </div>
               </div>
               <button
@@ -843,7 +859,7 @@ export const BundleAccessPage: React.FC<BundleAccessPageProps> = ({ navigate, sl
                     </>
                   ) : (
                     <>
-                      <span>Proceed to Razorpay Checkout (₹299)</span>
+                      <span>Proceed to Razorpay Checkout (₹{displayBundlePrice})</span>
                       <ArrowRight className="w-4 h-4" />
                     </>
                   )}

@@ -24,7 +24,7 @@ BEGIN
 END $$;
 
 -- ------------------------------------------------------------------------------
--- 2. ADD COLUMNS (NON-BREAKING WITH SAFE DEFAULTS)
+-- 2. ADD COLUMNS & ALIGN NULLABILITY / DEFAULTS (LIVE-SAFE & IDEMPOTENT)
 -- ------------------------------------------------------------------------------
 ALTER TABLE public.resources
   ADD COLUMN IF NOT EXISTS access_type TEXT NOT NULL DEFAULT 'free',
@@ -32,81 +32,77 @@ ALTER TABLE public.resources
   ADD COLUMN IF NOT EXISTS original_price NUMERIC(10,2) DEFAULT NULL,
   ADD COLUMN IF NOT EXISTS currency VARCHAR(3) NOT NULL DEFAULT 'INR';
 
--- ------------------------------------------------------------------------------
--- 3. CANONICAL PRODUCT BACKFILL (STRICT PRIMARY KEY UUID MATCHING)
--- Reconciliation Rule: Only backfill canonical rows that have default/unassigned pricing,
--- preserving any administrator customizations that may have been saved.
--- ------------------------------------------------------------------------------
--- Parent Bundle: Meta Ads Campaign Planner Bundle (₹299 / original ₹999)
-UPDATE public.resources
-SET access_type = 'paid',
-    price = 299.00,
-    original_price = 999.00,
-    currency = 'INR',
-    updated_at = NOW()
-WHERE id = '2d50e5e3-711d-4461-a70d-0ed54dd29f17'::uuid
-  AND (access_type = 'free' OR price IS NULL);
-
--- Deliverable 1: Meta Ads Campaign Planner Workbook (₹129 / original ₹299)
-UPDATE public.resources
-SET access_type = 'paid',
-    price = 129.00,
-    original_price = 299.00,
-    currency = 'INR',
-    updated_at = NOW()
-WHERE id = '27ef2c04-4d4a-4dbe-a702-d4013b2542b9'::uuid
-  AND (access_type = 'free' OR price IS NULL);
-
--- Deliverable 2: Interactive Ad Budget & Break-Even Calculator (₹79 / original ₹399)
-UPDATE public.resources
-SET access_type = 'paid',
-    price = 79.00,
-    original_price = 399.00,
-    currency = 'INR',
-    updated_at = NOW()
-WHERE id = 'fafe5ffc-3323-4761-9d22-50a2588f6326'::uuid
-  AND (access_type = 'free' OR price IS NULL);
-
--- Deliverable 3: 10 High-Converting Meta Ads Copy Frameworks (₹79 / original ₹199)
-UPDATE public.resources
-SET access_type = 'paid',
-    price = 79.00,
-    original_price = 199.00,
-    currency = 'INR',
-    updated_at = NOW()
-WHERE id = '004d374c-d872-4bfe-bf54-8083504e9174'::uuid
-  AND (access_type = 'free' OR price IS NULL);
-
--- Deliverable 4: Pre-Launch & Tracking Audit Checklist (₹79 / original ₹199)
-UPDATE public.resources
-SET access_type = 'paid',
-    price = 79.00,
-    original_price = 199.00,
-    currency = 'INR',
-    updated_at = NOW()
-WHERE id = '6867ecdd-2797-40f0-bdc8-ead20600ac6c'::uuid
-  AND (access_type = 'free' OR price IS NULL);
+-- Existing live environments may already have price NUMERIC NOT NULL; drop NOT NULL
+-- so free resources can store NULL cleanly while keeping existing numeric column type.
+ALTER TABLE public.resources
+  ALTER COLUMN access_type SET DEFAULT 'free',
+  ALTER COLUMN price DROP NOT NULL,
+  ALTER COLUMN price SET DEFAULT NULL,
+  ALTER COLUMN original_price SET DEFAULT NULL,
+  ALTER COLUMN currency SET DEFAULT 'INR';
 
 -- ------------------------------------------------------------------------------
--- 4. SANITIZE ROWS TO SATISFY UPCOMING CONSTRAINTS
+-- 3. DATA NORMALIZATION & PRESERVATION (NEVER OVERWRITE LIVE STATUS OR PRICES)
 -- ------------------------------------------------------------------------------
--- Free resources must not have lingering prices
+-- Normalize whitespace/casing on access_type without changing free <-> paid status
 UPDATE public.resources
-SET price = NULL
-WHERE access_type = 'free' AND price IS NOT NULL;
+SET access_type = LOWER(BTRIM(access_type))
+WHERE access_type IS NOT NULL
+  AND access_type <> LOWER(BTRIM(access_type));
 
--- Resources marked paid without positive price fail-safe to free
+-- Normalize whitespace/casing on currency without fabricating or changing non-INR currencies
 UPDATE public.resources
-SET access_type = 'free', price = NULL
-WHERE access_type = 'paid' AND (price IS NULL OR price <= 0);
+SET currency = UPPER(BTRIM(currency))
+WHERE currency IS NOT NULL
+  AND currency <> UPPER(BTRIM(currency));
 
--- Ensure all currency entries are upper-case INR
+-- Free resources store price = NULL and original_price = NULL (e.g., migrating 0.00 -> NULL)
 UPDATE public.resources
-SET currency = 'INR'
-WHERE currency IS NULL OR currency <> 'INR';
+SET price = NULL,
+    original_price = NULL
+WHERE access_type = 'free'
+  AND (price IS NOT NULL OR original_price IS NOT NULL);
+
+-- Preflight fail-closed validation before adding CHECK constraints
+DO $$
+DECLARE
+  v_invalid_count INTEGER;
+BEGIN
+  SELECT count(*) INTO v_invalid_count
+  FROM public.resources
+  WHERE access_type IS NULL OR access_type NOT IN ('free', 'paid');
+
+  IF v_invalid_count > 0 THEN
+    RAISE EXCEPTION 'PREFLIGHT HALT: Found % resource(s) with invalid access_type.', v_invalid_count;
+  END IF;
+
+  SELECT count(*) INTO v_invalid_count
+  FROM public.resources
+  WHERE access_type = 'paid' AND (price IS NULL OR price <= 0);
+
+  IF v_invalid_count > 0 THEN
+    RAISE EXCEPTION 'PREFLIGHT HALT: Found % paid resource(s) with null or non-positive price.', v_invalid_count;
+  END IF;
+
+  SELECT count(*) INTO v_invalid_count
+  FROM public.resources
+  WHERE original_price IS NOT NULL AND (original_price <= 0 OR (price IS NOT NULL AND original_price < price));
+
+  IF v_invalid_count > 0 THEN
+    RAISE EXCEPTION 'PREFLIGHT HALT: Found % resource(s) with invalid original_price.', v_invalid_count;
+  END IF;
+
+  SELECT count(*) INTO v_invalid_count
+  FROM public.resources
+  WHERE currency IS NULL OR currency <> 'INR';
+
+  IF v_invalid_count > 0 THEN
+    RAISE EXCEPTION 'PREFLIGHT HALT: Found % resource(s) with missing or non-INR currency.', v_invalid_count;
+  END IF;
+END $$;
 
 -- ------------------------------------------------------------------------------
--- 5. VALIDATION CONSTRAINTS (IDEMPOTENT REPLACEMENT)
+-- 4. VALIDATION CONSTRAINTS (IDEMPOTENT REPLACEMENT)
 -- ------------------------------------------------------------------------------
 ALTER TABLE public.resources
   DROP CONSTRAINT IF EXISTS chk_resources_currency,
@@ -134,23 +130,60 @@ ALTER TABLE public.resources
     CHECK (access_type = 'free' OR (access_type = 'paid' AND price IS NOT NULL AND price > 0));
 
 ALTER TABLE public.resources
+  DROP CONSTRAINT IF EXISTS chk_resources_free_price_null,
+  ADD CONSTRAINT chk_resources_free_price_null
+    CHECK (access_type = 'paid' OR (access_type = 'free' AND price IS NULL AND original_price IS NULL));
+
+ALTER TABLE public.resources
   DROP CONSTRAINT IF EXISTS chk_resources_original_price_ge_price,
   ADD CONSTRAINT chk_resources_original_price_ge_price
     CHECK (original_price IS NULL OR price IS NULL OR original_price >= price);
 
 -- ------------------------------------------------------------------------------
--- 6. POST-MIGRATION INTEGRITY ASSERTIONS
+-- 5. POST-MIGRATION INTEGRITY ASSERTIONS
 -- ------------------------------------------------------------------------------
 DO $$
 DECLARE
   v_invalid_count INTEGER;
+  v_price_nullable TEXT;
+  v_orig_col_exists BOOLEAN;
 BEGIN
+  SELECT is_nullable INTO v_price_nullable
+  FROM information_schema.columns
+  WHERE table_schema = 'public'
+    AND table_name = 'resources'
+    AND column_name = 'price';
+
+  IF v_price_nullable IS DISTINCT FROM 'YES' THEN
+    RAISE EXCEPTION 'POST-CHECK HALT: public.resources.price must be nullable (got %).', COALESCE(v_price_nullable, 'missing');
+  END IF;
+
+  SELECT EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'resources'
+      AND column_name = 'original_price'
+  ) INTO v_orig_col_exists;
+
+  IF NOT v_orig_col_exists THEN
+    RAISE EXCEPTION 'POST-CHECK HALT: public.resources.original_price column was not created.';
+  END IF;
+
   SELECT count(*) INTO v_invalid_count
   FROM public.resources
   WHERE access_type = 'paid' AND (price IS NULL OR price <= 0);
 
   IF v_invalid_count > 0 THEN
     RAISE EXCEPTION 'POST-CHECK HALT: Found % paid resources with null or non-positive price.', v_invalid_count;
+  END IF;
+
+  SELECT count(*) INTO v_invalid_count
+  FROM public.resources
+  WHERE access_type = 'free' AND (price IS NOT NULL OR original_price IS NOT NULL);
+
+  IF v_invalid_count > 0 THEN
+    RAISE EXCEPTION 'POST-CHECK HALT: Found % free resources with non-null price or original_price.', v_invalid_count;
   END IF;
 
   SELECT count(*) INTO v_invalid_count
@@ -164,6 +197,8 @@ END $$;
 
 COMMIT;
 
+NOTIFY pgrst, 'reload schema';
+
 -- ==============================================================================
 -- NON-DESTRUCTIVE ROLLBACK PROCEDURE (MANUAL EXECUTION ONLY IF REVERT REQUIRED)
 -- ==============================================================================
@@ -173,6 +208,7 @@ COMMIT;
 --    SELECT id, slug, access_type, price, original_price, currency, NOW() AS backup_at
 --    FROM public.resources;
 -- 2. Drop constraints:
+--    ALTER TABLE public.resources DROP CONSTRAINT IF EXISTS chk_resources_free_price_null;
 --    ALTER TABLE public.resources DROP CONSTRAINT IF EXISTS chk_resources_paid_price_required;
 --    ALTER TABLE public.resources DROP CONSTRAINT IF EXISTS chk_resources_original_price_ge_price;
 --    ALTER TABLE public.resources DROP CONSTRAINT IF EXISTS chk_resources_original_price_positive;

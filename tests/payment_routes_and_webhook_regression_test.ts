@@ -161,6 +161,7 @@ function createHarness() {
     consultation_reservations: [] as any[],
     resource_purchases: [] as any[],
     payments: [] as any[],
+    credit_notes: [] as any[],
     leads: [] as any[],
     email_logs: [] as any[]
   };
@@ -5050,6 +5051,179 @@ async function runTests() {
       );
       assert.ok(paidResCheck.status === 403 || paidResCheck.status === 404);
       assert.equal(paidResCheck.body.success, false);
+    });
+
+    await test("14p. Refunded guest and user resource purchases fail closed even when resource_purchases row stayed active or gateway fallback is present", async () => {
+      const guestRefOrderId = "order_guest_refund_14p";
+      const guestRefPayId = "pay_guest_refund_14p";
+      const guestRefEmail = "refunded-guest@example.com";
+      const guestRefPhone = "+919876540001";
+
+      // Simulate guest refund where payments.status='refunded' while resource_purchases.status stayed 'active'
+      harness.state.resource_purchases.push({
+        id: "rp_guest_refund_14p",
+        user_id: null,
+        resource_id: BUNDLE_RESOURCE_ID,
+        amount: 499,
+        currency: "INR",
+        razorpay_order_id: guestRefOrderId,
+        razorpay_payment_id: guestRefPayId,
+        customer_name: "Refunded Guest",
+        customer_email: guestRefEmail,
+        customer_phone: guestRefPhone,
+        status: "active"
+      });
+      harness.state.payments.push({
+        id: "payrow_guest_refund_14p",
+        user_id: null,
+        item_type: "resource",
+        item_id: BUNDLE_RESOURCE_ID,
+        item_title: "Meta Ads Campaign Planner Bundle",
+        amount: 499,
+        currency: "INR",
+        razorpay_order_id: guestRefOrderId,
+        razorpay_payment_id: guestRefPayId,
+        status: "refunded"
+      });
+      // Even if Razorpay mock still shows captured, DB refund must block access
+      harness.razorpayOrders[guestRefOrderId] = {
+        id: guestRefOrderId,
+        amount: 49900,
+        currency: "INR",
+        notes: {
+          itemType: "resource",
+          resourceId: BUNDLE_RESOURCE_ID,
+          customerEmail: guestRefEmail,
+          customerPhone: guestRefPhone
+        }
+      };
+      harness.razorpayPayments[guestRefPayId] = {
+        id: guestRefPayId,
+        order_id: guestRefOrderId,
+        status: "captured",
+        amount: 49900,
+        currency: "INR",
+        email: guestRefEmail,
+        contact: guestRefPhone
+      };
+
+      const guestToken = generateGuestResourceToken({
+        paymentId: guestRefPayId,
+        orderId: guestRefOrderId,
+        resourceId: BUNDLE_RESOURCE_ID,
+        email: guestRefEmail,
+        phone: guestRefPhone,
+        nowMs: Date.now()
+      });
+
+      const statusRes = await fetch(
+        `${server.baseUrl}/api/payments/verify-purchase-status?resourceId=${encodeURIComponent(BUNDLE_RESOURCE_ID)}&orderId=${encodeURIComponent(guestRefOrderId)}&paymentId=${encodeURIComponent(guestRefPayId)}&token=${encodeURIComponent(guestToken)}`
+      );
+      const statusBody = await statusRes.json();
+      assert.equal(statusBody.verified, false);
+      assert.equal(statusBody.refunded, true);
+
+      const dlRes = await postJson(
+        server.baseUrl,
+        "/api/payments/get-resource-download-url",
+        {
+          resourceId: CHILD_RESOURCE_1_ID,
+          orderId: guestRefOrderId,
+          paymentId: guestRefPayId
+        },
+        { "x-resource-access-token": guestToken }
+      );
+      assert.equal(dlRes.status, 403);
+      assert.equal(dlRes.body.success, false);
+
+      const bundleRes = await postJson(
+        server.baseUrl,
+        "/api/payments/get-bundle-files",
+        {
+          bundleId: BUNDLE_RESOURCE_ID,
+          orderId: guestRefOrderId,
+          paymentId: guestRefPayId
+        },
+        { "x-resource-access-token": guestToken }
+      );
+      assert.equal(bundleRes.status, 403);
+      assert.equal(bundleRes.body.authorized, false);
+
+      // Gateway-only check: payment with amount_refunded >= amount must be rejected even if status says captured
+      const fullRefundGatewayOrderId = "order_gw_full_ref_14p";
+      const fullRefundGatewayPayId = "pay_gw_full_ref_14p";
+      harness.razorpayOrders[fullRefundGatewayOrderId] = {
+        id: fullRefundGatewayOrderId,
+        amount: 12900,
+        currency: "INR",
+        notes: {
+          itemType: "resource",
+          resourceId: CHILD_RESOURCE_1_ID,
+          userId: USER_1_ID
+        }
+      };
+      harness.razorpayPayments[fullRefundGatewayPayId] = {
+        id: fullRefundGatewayPayId,
+        order_id: fullRefundGatewayOrderId,
+        status: "captured",
+        amount: 12900,
+        amount_refunded: 12900,
+        refund_status: "full",
+        currency: "INR"
+      };
+
+      const gwDlRes = await postJson(
+        server.baseUrl,
+        "/api/payments/get-resource-download-url",
+        {
+          resourceId: CHILD_RESOURCE_1_ID,
+          orderId: fullRefundGatewayOrderId,
+          paymentId: fullRefundGatewayPayId
+        },
+        { Authorization: "Bearer jwt-user-1" }
+      );
+      assert.equal(gwDlRes.status, 403);
+      assert.equal(gwDlRes.body.success, false);
+
+      // Credit-notes full refund on an otherwise 'captured' user payment must also block step-3 user lookup
+      const cnUserOrderId = "order_cn_user_ref_14p";
+      const cnUserPayId = "pay_cn_user_ref_14p";
+      harness.state.payments.push({
+        id: "payrow_cn_user_ref_14p",
+        user_id: USER_2_ID,
+        item_type: "resource",
+        item_id: CHILD_RESOURCE_2_ID,
+        amount: 129,
+        currency: "INR",
+        razorpay_order_id: cnUserOrderId,
+        razorpay_payment_id: cnUserPayId,
+        status: "captured"
+      });
+      harness.state.resource_purchases.push({
+        id: "rp_cn_user_ref_14p",
+        user_id: USER_2_ID,
+        resource_id: CHILD_RESOURCE_2_ID,
+        amount: 129,
+        currency: "INR",
+        razorpay_order_id: cnUserOrderId,
+        razorpay_payment_id: cnUserPayId,
+        status: "active"
+      });
+      harness.state.credit_notes.push({
+        id: "cn_14p_01",
+        payment_id: cnUserPayId,
+        amount: 129,
+        status: "issued"
+      });
+
+      const userCnDlRes = await postJson(
+        server.baseUrl,
+        "/api/payments/get-resource-download-url",
+        { resourceId: CHILD_RESOURCE_2_ID },
+        { Authorization: "Bearer jwt-user-2" }
+      );
+      assert.equal(userCnDlRes.status, 403);
+      assert.equal(userCnDlRes.body.success, false);
     });
   } finally {
     await server.close();

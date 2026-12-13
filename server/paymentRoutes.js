@@ -743,13 +743,13 @@ router.post("/verify-course-payment", async (req, res) => {
     }
 
     const gatewayPayStatus = String(gatewayPayment.status || "").trim().toLowerCase();
-    if (gatewayPayStatus !== "captured") {
-      console.warn(`[Course Verification] Rejected payment ${cleanPaymentId}: gateway status=${gatewayPayStatus || "unknown"}`);
+    if (!isGatewayPaymentCapturedAndUnrefunded(gatewayPayment, expectedAmountInPaise)) {
+      console.warn(`[Course Verification] Rejected payment ${cleanPaymentId}: gateway status=${gatewayPayStatus || "unknown"}, amount_refunded=${gatewayPayment.amount_refunded ?? 0}`);
       return res.status(400).json({
         success: false,
         verified: false,
         fulfilled: false,
-        error: `Payment is not captured (current gateway status: ${gatewayPayStatus || "unknown"}).`
+        error: `Payment is not active/captured (current gateway status: ${gatewayPayStatus || "unknown"}).`
       });
     }
 
@@ -2839,13 +2839,13 @@ router.post("/verify-resource-payment", async (req, res) => {
       });
     }
 
-    if (String(rzpPayment.status || "").toLowerCase() !== "captured") {
-      console.warn(`[Resource Verification] Rejected uncaptured payment: status=${rzpPayment?.status}`);
+    if (!isGatewayPaymentCapturedAndUnrefunded(rzpPayment, expectedAmountInPaise)) {
+      console.warn(`[Resource Verification] Rejected uncaptured/refunded payment: status=${rzpPayment?.status}, amount_refunded=${rzpPayment?.amount_refunded ?? 0}`);
       return res.status(400).json({
         success: false,
         verified: false,
         fulfilled: false,
-        error: `Payment status is ${rzpPayment?.status || "unknown"}. Only captured payments can unlock resources.`
+        error: `Payment status is ${rzpPayment?.status || "unknown"}. Only captured unrefunded payments can unlock resources.`
       });
     }
 
@@ -3278,7 +3278,7 @@ router.post("/recover-lead", async (req, res) => {
           if (
             rzpPayment &&
             rzpOrder &&
-            String(rzpPayment.status || "").toLowerCase() === "captured" &&
+            isGatewayPaymentCapturedAndUnrefunded(rzpPayment, expectedAmountInPaise) &&
             rzpPayment.order_id === cleanOrderId &&
             rzpOrder.id === cleanOrderId &&
             String(rzpPayment.currency || "").toUpperCase() === "INR" &&
@@ -3705,6 +3705,76 @@ function resolveGatewayMatchedResourceId(orderResourceId, resourceRecord, expect
   return null;
 }
 
+function isGatewayPaymentRefunded(gatewayPayment) {
+  if (!gatewayPayment) return false;
+  const st = String(gatewayPayment.status || "").trim().toLowerCase();
+  if (st === "refunded") return true;
+  const refundStatus = String(gatewayPayment.refund_status || "").trim().toLowerCase();
+  if (refundStatus === "full") return true;
+  const totalAmount = Number(gatewayPayment.amount || 0);
+  const refundedAmount = Number(gatewayPayment.amount_refunded || 0);
+  if (Number.isFinite(refundedAmount) && Number.isFinite(totalAmount) && totalAmount > 0 && refundedAmount >= totalAmount) {
+    return true;
+  }
+  return false;
+}
+
+function isGatewayPaymentCapturedAndUnrefunded(gatewayPayment, expectedAmountPaise = null) {
+  if (!gatewayPayment) return false;
+  const st = String(gatewayPayment.status || "").trim().toLowerCase();
+  if (st !== "captured") return false;
+  if (isGatewayPaymentRefunded(gatewayPayment)) return false;
+  const refundedAmount = Number(gatewayPayment.amount_refunded || 0);
+  if (expectedAmountPaise != null && Number.isFinite(refundedAmount) && refundedAmount >= expectedAmountPaise) {
+    return false;
+  }
+  return true;
+}
+
+async function isResourceTransactionRevoked(supabaseServer, paymentRecord, purchaseRecord, fallbackPaymentId = null) {
+  if (purchaseRecord) {
+    const purStatus = String(purchaseRecord.status || "").trim().toLowerCase();
+    if (purStatus !== "active") {
+      return true;
+    }
+  }
+
+  if (paymentRecord) {
+    const payStatus = String(paymentRecord.status || "").trim().toLowerCase();
+    if (payStatus !== "captured") {
+      return true;
+    }
+    const payAmountPaise = toPaiseStrict(paymentRecord.amount) || 0;
+    const directRefundPaise = toPaiseStrict(paymentRecord.refund_amount) || 0;
+    if (payAmountPaise > 0 && directRefundPaise >= payAmountPaise) {
+      return true;
+    }
+    const rzpPayId = String(paymentRecord.razorpay_payment_id || fallbackPaymentId || "").trim();
+    if (rzpPayId && supabaseServer) {
+      try {
+        const { data: creditNotes } = await supabaseServer
+          .from("credit_notes")
+          .select("amount, status")
+          .eq("payment_id", rzpPayId);
+        if (Array.isArray(creditNotes) && creditNotes.length > 0 && payAmountPaise > 0) {
+          const refundedPaise = creditNotes.reduce((sum, cn) => {
+            const st = String(cn?.status || "issued").trim().toLowerCase();
+            if (st === "cancelled" || st === "void") return sum;
+            return sum + (toPaiseStrict(cn?.amount) || 0);
+          }, 0);
+          if (refundedPaise >= payAmountPaise) {
+            return true;
+          }
+        }
+      } catch {
+        // Non-fatal when credit_notes relation is absent in minimal harnesses
+      }
+    }
+  }
+
+  return false;
+}
+
 /**
  * GET /api/payments/verify-purchase-status
  *
@@ -3786,6 +3856,7 @@ router.get("/verify-purchase-status", async (req, res) => {
 
     const isAdminCaller = Boolean(authenticatedUser && checkIsAdmin(authenticatedUser));
     let ownershipDenied = false;
+    let txRevoked = false;
     let guestAuthError = null;
 
     // 2. Check dual-identifier verification when orderId + paymentId (or guest token) are supplied
@@ -3797,17 +3868,15 @@ router.get("/verify-purchase-status", async (req, res) => {
           .eq("razorpay_payment_id", cleanPaymentId)
           .eq("razorpay_order_id", cleanOrderId)
           .in("resource_id", accessSpec.allAllowedIds)
-          .eq("status", "active")
           .eq("currency", "INR")
           .maybeSingle(),
         supabaseServer
           .from("payments")
-          .select("id, user_id, status, amount, currency, razorpay_order_id, razorpay_payment_id, item_id, item_type")
+          .select("id, user_id, status, refund_amount, amount, currency, razorpay_order_id, razorpay_payment_id, item_id, item_type")
           .eq("razorpay_payment_id", cleanPaymentId)
           .eq("razorpay_order_id", cleanOrderId)
           .in("item_id", accessSpec.allAllowedIds)
           .eq("item_type", "resource")
-          .eq("status", "captured")
           .eq("currency", "INR")
           .maybeSingle()
       ]);
@@ -3824,8 +3893,12 @@ router.get("/verify-purchase-status", async (req, res) => {
         else if (!own.isGuest) isUserOwnedRecord = true;
       }
 
-      if (!ownershipDenied) {
-        if (purchaseRecord) {
+      if (!ownershipDenied && (purchaseRecord || paymentRecord)) {
+        txRevoked = await isResourceTransactionRevoked(supabaseServer, paymentRecord, purchaseRecord, cleanPaymentId);
+      }
+
+      if (!ownershipDenied && !txRevoked) {
+        if (purchaseRecord && String(purchaseRecord.status || "").trim().toLowerCase() === "active") {
           const purResId = String(purchaseRecord.resource_id || "").trim();
           const hasUserOwner = Boolean(purchaseRecord.user_id && String(purchaseRecord.user_id).trim());
           const expectedPaise = hasUserOwner
@@ -3861,7 +3934,7 @@ router.get("/verify-purchase-status", async (req, res) => {
           }
         }
 
-        if (!guestAuthError && paymentRecord) {
+        if (!guestAuthError && paymentRecord && String(paymentRecord.status || "").trim().toLowerCase() === "captured") {
           const payResId = String(paymentRecord.item_id || "").trim();
           const hasUserOwner = Boolean(paymentRecord.user_id && String(paymentRecord.user_id).trim());
           const expectedPaise = hasUserOwner
@@ -3898,10 +3971,11 @@ router.get("/verify-purchase-status", async (req, res) => {
         }
       }
 
-      // Gateway reconciliation fallback (published paid resources only, strict integer paise + ownership/guest token)
+      // Gateway reconciliation fallback (published paid resources only, strict integer paise + ownership/guest token + not revoked in DB)
       const razorpay = getRazorpayClient();
       if (
         !ownershipDenied &&
+        !txRevoked &&
         !guestAuthError &&
         razorpay &&
         accessSpec.expectedPaiseById.size > 0 &&
@@ -3913,10 +3987,22 @@ router.get("/verify-purchase-status", async (req, res) => {
             razorpay.payments.fetch(cleanPaymentId),
             razorpay.orders.fetch(cleanOrderId)
           ]);
+          if (rzpPayment && isGatewayPaymentRefunded(rzpPayment)) {
+            const refundOwnership = rzpOrder
+              ? evaluateRecordOwnership(rzpOrder.notes?.userId, authenticatedUser)
+              : { allowed: true };
+            if (!refundOwnership.allowed) {
+              ownershipDenied = true;
+            } else {
+              txRevoked = true;
+            }
+          }
           if (
+            !ownershipDenied &&
+            !txRevoked &&
             rzpPayment &&
             rzpOrder &&
-            String(rzpPayment.status || "").toLowerCase() === "captured" &&
+            isGatewayPaymentCapturedAndUnrefunded(rzpPayment) &&
             String(rzpPayment.currency || "").toUpperCase() === "INR" &&
             String(rzpOrder.currency || "").toUpperCase() === "INR" &&
             rzpPayment.order_id === cleanOrderId &&
@@ -3981,8 +4067,8 @@ router.get("/verify-purchase-status", async (req, res) => {
         }
       }
 
-      // If unauthenticated guest supplied transaction IDs but did not satisfy token authorization, fail closed 403
-      if (!authenticatedUser && !ownershipDenied && !guestAuthError) {
+      // If unauthenticated guest supplied transaction IDs but did not satisfy token authorization (and tx wasn't already revoked), fail closed 403
+      if (!authenticatedUser && !ownershipDenied && !txRevoked && !guestAuthError) {
         const fallbackGuestCheck = authorizeGuestResourceTransaction({
           req,
           paymentId: cleanPaymentId,
@@ -4020,7 +4106,16 @@ router.get("/verify-purchase-status", async (req, res) => {
       });
     }
 
-    // 3. Authenticated user ownership lookup (only when no ownership denial occurred)
+    if (txRevoked) {
+      return res.json({
+        success: true,
+        verified: false,
+        refunded: true,
+        message: "This resource payment has been refunded or revoked."
+      });
+    }
+
+    // 3. Authenticated user ownership lookup (only when no ownership denial or tx revocation occurred)
     if (authenticatedUser) {
       if (checkIsAdmin(authenticatedUser)) {
         return res.json({
@@ -4034,15 +4129,39 @@ router.get("/verify-purchase-status", async (req, res) => {
       }
 
       if (accessSpec.allAllowedIds.length > 0) {
-        const { data: userPurchases } = await supabaseServer
-          .from("resource_purchases")
-          .select("id, status, amount, currency, razorpay_order_id, razorpay_payment_id, resource_id")
-          .eq("user_id", authenticatedUser.id)
-          .in("resource_id", accessSpec.allAllowedIds)
-          .eq("status", "active")
-          .eq("currency", "INR");
+        const [{ data: userPurchases }, { data: userPayments }] = await Promise.all([
+          supabaseServer
+            .from("resource_purchases")
+            .select("id, status, amount, currency, razorpay_order_id, razorpay_payment_id, resource_id")
+            .eq("user_id", authenticatedUser.id)
+            .in("resource_id", accessSpec.allAllowedIds)
+            .eq("currency", "INR"),
+          supabaseServer
+            .from("payments")
+            .select("id, status, refund_amount, amount, currency, razorpay_order_id, razorpay_payment_id, item_id")
+            .eq("user_id", authenticatedUser.id)
+            .eq("item_type", "resource")
+            .in("item_id", accessSpec.allAllowedIds)
+            .eq("currency", "INR")
+        ]);
+
+        const revokedPaymentIds = new Set();
+        for (const row of userPurchases || []) {
+          if (String(row.status || "").trim().toLowerCase() !== "active" && row.razorpay_payment_id) {
+            revokedPaymentIds.add(String(row.razorpay_payment_id).trim());
+          }
+        }
+        for (const row of userPayments || []) {
+          if (await isResourceTransactionRevoked(supabaseServer, row, null, row.razorpay_payment_id)) {
+            if (row.razorpay_payment_id) {
+              revokedPaymentIds.add(String(row.razorpay_payment_id).trim());
+            }
+          }
+        }
 
         const validPurchase = (userPurchases || []).find((row) => {
+          if (String(row.status || "").trim().toLowerCase() !== "active") return false;
+          if (row.razorpay_payment_id && revokedPaymentIds.has(String(row.razorpay_payment_id).trim())) return false;
           const expPaise = combinedPaiseMap.get(String(row.resource_id || "").trim());
           return expPaise && toPaiseStrict(row.amount) === expPaise;
         });
@@ -4059,16 +4178,9 @@ router.get("/verify-purchase-status", async (req, res) => {
           });
         }
 
-        const { data: userPayments } = await supabaseServer
-          .from("payments")
-          .select("id, status, amount, currency, razorpay_order_id, razorpay_payment_id, item_id")
-          .eq("user_id", authenticatedUser.id)
-          .eq("item_type", "resource")
-          .in("item_id", accessSpec.allAllowedIds)
-          .eq("status", "captured")
-          .eq("currency", "INR");
-
         const validPayment = (userPayments || []).find((row) => {
+          if (String(row.status || "").trim().toLowerCase() !== "captured") return false;
+          if (row.razorpay_payment_id && revokedPaymentIds.has(String(row.razorpay_payment_id).trim())) return false;
           const expPaise = combinedPaiseMap.get(String(row.item_id || "").trim());
           return expPaise && toPaiseStrict(row.amount) === expPaise;
         });
@@ -4190,18 +4302,18 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
     const isAdminCaller = Boolean(authenticatedUser && checkIsAdmin(authenticatedUser));
     let isAuthorized = false;
     let ownershipDenied = false;
+    let txRevoked = false;
 
     // 2. Dual-identifier verification against DB ledger & Razorpay gateway
     if (cleanPaymentId && cleanOrderId && accessSpec.allAllowedIds.length > 0) {
       const [{ data: pRecord }, { data: purRecord }] = await Promise.all([
         supabaseServer
           .from("payments")
-          .select("id, status, amount, currency, razorpay_order_id, razorpay_payment_id, item_id, item_type, user_id")
+          .select("id, status, refund_amount, amount, currency, razorpay_order_id, razorpay_payment_id, item_id, item_type, user_id")
           .eq("razorpay_payment_id", cleanPaymentId)
           .eq("razorpay_order_id", cleanOrderId)
           .in("item_id", accessSpec.allAllowedIds)
           .eq("item_type", "resource")
-          .eq("status", "captured")
           .eq("currency", "INR")
           .maybeSingle(),
         supabaseServer
@@ -4210,7 +4322,6 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
           .eq("razorpay_payment_id", cleanPaymentId)
           .eq("razorpay_order_id", cleanOrderId)
           .in("resource_id", accessSpec.allAllowedIds)
-          .eq("status", "active")
           .eq("currency", "INR")
           .maybeSingle()
       ]);
@@ -4222,7 +4333,11 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
         ownershipDenied = true;
       }
 
-      if (!ownershipDenied && pRecord) {
+      if (!ownershipDenied && (pRecord || purRecord)) {
+        txRevoked = await isResourceTransactionRevoked(supabaseServer, pRecord, purRecord, cleanPaymentId);
+      }
+
+      if (!ownershipDenied && !txRevoked && pRecord) {
         const payResId = String(pRecord.item_id || "").trim();
         const hasUserOwner = Boolean(pRecord.user_id && String(pRecord.user_id).trim());
         const hasValidPositivePaidAmount = Boolean(toPaiseStrict(pRecord.amount) && toPaiseStrict(pRecord.amount) > 0);
@@ -4230,7 +4345,7 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
           pRecord.razorpay_order_id === cleanOrderId &&
           pRecord.razorpay_payment_id === cleanPaymentId &&
           String(pRecord.currency || "").toUpperCase() === "INR" &&
-          pRecord.status === "captured" &&
+          String(pRecord.status || "").trim().toLowerCase() === "captured" &&
           hasValidPositivePaidAmount
         ) {
           if (hasUserOwner || isAdminCaller) {
@@ -4254,7 +4369,7 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
         }
       }
 
-      if (!isAuthorized && !ownershipDenied && purRecord) {
+      if (!isAuthorized && !ownershipDenied && !txRevoked && purRecord) {
         const purResId = String(purRecord.resource_id || "").trim();
         const hasUserOwner = Boolean(purRecord.user_id && String(purRecord.user_id).trim());
         const hasValidPositivePaidAmount = Boolean(toPaiseStrict(purRecord.amount) && toPaiseStrict(purRecord.amount) > 0);
@@ -4262,7 +4377,7 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
           purRecord.razorpay_order_id === cleanOrderId &&
           purRecord.razorpay_payment_id === cleanPaymentId &&
           String(purRecord.currency || "").toUpperCase() === "INR" &&
-          purRecord.status === "active" &&
+          String(purRecord.status || "").trim().toLowerCase() === "active" &&
           hasValidPositivePaidAmount
         ) {
           if (hasUserOwner || isAdminCaller) {
@@ -4286,10 +4401,11 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
         }
       }
 
-      // Gateway fallback (published paid resources only, strict integer paise + ownership + guest token)
+      // Gateway fallback (published paid resources only, strict integer paise + ownership + guest token + not revoked in DB)
       if (
         !isAuthorized &&
         !ownershipDenied &&
+        !txRevoked &&
         accessSpec.expectedPaiseById.size > 0 &&
         cleanPaymentId.startsWith("pay_") &&
         cleanOrderId.startsWith("order_")
@@ -4301,10 +4417,22 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
               razorpay.payments.fetch(cleanPaymentId),
               razorpay.orders.fetch(cleanOrderId)
             ]);
+            if (rzpPayment && isGatewayPaymentRefunded(rzpPayment)) {
+              const refundOwnership = rzpOrder
+                ? evaluateRecordOwnership(rzpOrder.notes?.userId, authenticatedUser)
+                : { allowed: true };
+              if (!refundOwnership.allowed) {
+                ownershipDenied = true;
+              } else {
+                txRevoked = true;
+              }
+            }
             if (
+              !ownershipDenied &&
+              !txRevoked &&
               rzpPayment &&
               rzpOrder &&
-              String(rzpPayment.status || "").toLowerCase() === "captured" &&
+              isGatewayPaymentCapturedAndUnrefunded(rzpPayment) &&
               String(rzpPayment.currency || "").toUpperCase() === "INR" &&
               String(rzpOrder.currency || "").toUpperCase() === "INR" &&
               rzpPayment.order_id === cleanOrderId &&
@@ -4359,36 +4487,53 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
       }
     }
 
-    // 3. Check authenticated user ownership (unless explicit ownership mismatch occurred)
-    if (!isAuthorized && !ownershipDenied && authenticatedUser) {
+    // 3. Check authenticated user ownership (unless explicit ownership mismatch or tx revocation occurred)
+    if (!isAuthorized && !ownershipDenied && !txRevoked && authenticatedUser) {
       if (checkIsAdmin(authenticatedUser)) {
         isAuthorized = true;
       } else if (accessSpec.allAllowedIds.length > 0) {
-        const { data: userPayments } = await supabaseServer
-          .from("payments")
-          .select("id, currency, amount, item_id")
-          .eq("user_id", authenticatedUser.id)
-          .eq("item_type", "resource")
-          .in("item_id", accessSpec.allAllowedIds)
-          .eq("status", "captured")
-          .eq("currency", "INR");
+        const [{ data: userPayments }, { data: userPurchases }] = await Promise.all([
+          supabaseServer
+            .from("payments")
+            .select("id, status, refund_amount, currency, amount, item_id, razorpay_payment_id")
+            .eq("user_id", authenticatedUser.id)
+            .eq("item_type", "resource")
+            .in("item_id", accessSpec.allAllowedIds)
+            .eq("currency", "INR"),
+          supabaseServer
+            .from("resource_purchases")
+            .select("id, status, currency, amount, resource_id, razorpay_payment_id")
+            .eq("user_id", authenticatedUser.id)
+            .in("resource_id", accessSpec.allAllowedIds)
+            .eq("currency", "INR")
+        ]);
+
+        const revokedPaymentIds = new Set();
+        for (const row of userPurchases || []) {
+          if (String(row.status || "").trim().toLowerCase() !== "active" && row.razorpay_payment_id) {
+            revokedPaymentIds.add(String(row.razorpay_payment_id).trim());
+          }
+        }
+        for (const row of userPayments || []) {
+          if (await isResourceTransactionRevoked(supabaseServer, row, null, row.razorpay_payment_id)) {
+            if (row.razorpay_payment_id) {
+              revokedPaymentIds.add(String(row.razorpay_payment_id).trim());
+            }
+          }
+        }
 
         const validUserPay = (userPayments || []).some((row) => {
+          if (String(row.status || "").trim().toLowerCase() !== "captured") return false;
+          if (row.razorpay_payment_id && revokedPaymentIds.has(String(row.razorpay_payment_id).trim())) return false;
           return Boolean(toPaiseStrict(row.amount) && toPaiseStrict(row.amount) > 0);
         });
 
         if (validUserPay) {
           isAuthorized = true;
         } else {
-          const { data: userPurchases } = await supabaseServer
-            .from("resource_purchases")
-            .select("id, currency, amount, resource_id")
-            .eq("user_id", authenticatedUser.id)
-            .in("resource_id", accessSpec.allAllowedIds)
-            .eq("status", "active")
-            .eq("currency", "INR");
-
           const validUserPur = (userPurchases || []).some((row) => {
+            if (String(row.status || "").trim().toLowerCase() !== "active") return false;
+            if (row.razorpay_payment_id && revokedPaymentIds.has(String(row.razorpay_payment_id).trim())) return false;
             return Boolean(toPaiseStrict(row.amount) && toPaiseStrict(row.amount) > 0);
           });
 
@@ -4399,10 +4544,12 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
       }
     }
 
-    if (!isAuthorized || ownershipDenied) {
+    if (!isAuthorized || ownershipDenied || txRevoked) {
       return res.status(403).json({
         success: false,
-        error: "Unauthorized: A confirmed payment is required to access this paid asset."
+        error: txRevoked
+          ? "Unauthorized: This resource payment has been refunded or revoked."
+          : "Unauthorized: A confirmed payment is required to access this paid asset."
       });
     }
 
@@ -4573,18 +4720,18 @@ async function handleBundleFilesRequest(req, res) {
     const isAdminCaller = Boolean(authenticatedUser && checkIsAdmin(authenticatedUser));
     let isAuthorized = false;
     let ownershipDenied = false;
+    let txRevoked = false;
 
     // 2. Dual-identifier purchase verification (DB ledger then authoritative Razorpay gateway fallback)
     if (cleanPaymentId && cleanOrderId) {
       const [{ data: pRecord }, { data: purRecord }] = await Promise.all([
         supabaseServer
           .from("payments")
-          .select("id, user_id, status, item_id, item_type, razorpay_payment_id, razorpay_order_id, currency, amount")
+          .select("id, user_id, status, refund_amount, item_id, item_type, razorpay_payment_id, razorpay_order_id, currency, amount")
           .eq("razorpay_payment_id", cleanPaymentId)
           .eq("razorpay_order_id", cleanOrderId)
           .eq("item_id", BUNDLE_RESOURCE_ID)
           .eq("item_type", "resource")
-          .eq("status", "captured")
           .eq("currency", "INR")
           .maybeSingle(),
         supabaseServer
@@ -4593,7 +4740,6 @@ async function handleBundleFilesRequest(req, res) {
           .eq("razorpay_payment_id", cleanPaymentId)
           .eq("razorpay_order_id", cleanOrderId)
           .eq("resource_id", BUNDLE_RESOURCE_ID)
-          .eq("status", "active")
           .eq("currency", "INR")
           .maybeSingle()
       ]);
@@ -4606,14 +4752,19 @@ async function handleBundleFilesRequest(req, res) {
         ownershipDenied = true;
       }
 
+      if (!ownershipDenied && (pRecord || purRecord)) {
+        txRevoked = await isResourceTransactionRevoked(supabaseServer, pRecord, purRecord, cleanPaymentId);
+      }
+
       if (
         !ownershipDenied &&
+        !txRevoked &&
         pRecord &&
         pRecord.razorpay_payment_id === cleanPaymentId &&
         pRecord.razorpay_order_id === cleanOrderId &&
         pRecord.item_id === BUNDLE_RESOURCE_ID &&
         pRecord.item_type === "resource" &&
-        pRecord.status === "captured" &&
+        String(pRecord.status || "").trim().toLowerCase() === "captured" &&
         String(pRecord.currency || "").toUpperCase() === "INR" &&
         Boolean(toPaiseStrict(pRecord.amount) && toPaiseStrict(pRecord.amount) > 0)
       ) {
@@ -4641,11 +4792,12 @@ async function handleBundleFilesRequest(req, res) {
       if (
         !isAuthorized &&
         !ownershipDenied &&
+        !txRevoked &&
         purRecord &&
         purRecord.razorpay_payment_id === cleanPaymentId &&
         purRecord.razorpay_order_id === cleanOrderId &&
         purRecord.resource_id === BUNDLE_RESOURCE_ID &&
-        purRecord.status === "active" &&
+        String(purRecord.status || "").trim().toLowerCase() === "active" &&
         String(purRecord.currency || "").toUpperCase() === "INR" &&
         Boolean(toPaiseStrict(purRecord.amount) && toPaiseStrict(purRecord.amount) > 0)
       ) {
@@ -4670,8 +4822,8 @@ async function handleBundleFilesRequest(req, res) {
         }
       }
 
-      // 2c. Authoritative Razorpay gateway fallback (fails closed without trusting payment.notes or orderId+paymentId alone)
-      if (!isAuthorized && !ownershipDenied && cleanPaymentId.startsWith("pay_") && cleanOrderId.startsWith("order_")) {
+      // 2c. Authoritative Razorpay gateway fallback (fails closed if DB record revoked or without payment.notes trust)
+      if (!isAuthorized && !ownershipDenied && !txRevoked && cleanPaymentId.startsWith("pay_") && cleanOrderId.startsWith("order_")) {
         const razorpay = getRazorpayClient();
         if (razorpay) {
           try {
@@ -4680,8 +4832,19 @@ async function handleBundleFilesRequest(req, res) {
               razorpay.orders.fetch(cleanOrderId)
             ]);
 
-            if (rzpPayment && rzpOrder) {
-              const paymentCaptured = String(rzpPayment.status || "").trim().toLowerCase() === "captured";
+            if (rzpPayment && isGatewayPaymentRefunded(rzpPayment)) {
+              const refundOwnership = rzpOrder
+                ? evaluateRecordOwnership(rzpOrder.notes?.userId, authenticatedUser)
+                : { allowed: true };
+              if (!refundOwnership.allowed) {
+                ownershipDenied = true;
+              } else {
+                txRevoked = true;
+              }
+            }
+
+            if (!ownershipDenied && !txRevoked && rzpPayment && rzpOrder) {
+              const paymentCaptured = isGatewayPaymentCapturedAndUnrefunded(rzpPayment, expectedAmountInPaise);
               const paymentOrderMatches = rzpPayment.order_id === cleanOrderId;
               const orderIdMatches = rzpOrder.id === cleanOrderId;
               const paymentCurrencyMatches = String(rzpPayment.currency || "").trim().toUpperCase() === "INR";
@@ -4740,38 +4903,55 @@ async function handleBundleFilesRequest(req, res) {
       }
     }
 
-    // 3. Check authenticated user ownership (unless explicit ownership mismatch occurred on supplied credentials)
-    if (!isAuthorized && !ownershipDenied && authenticatedUser) {
+    // 3. Check authenticated user ownership (unless explicit ownership mismatch or tx revocation occurred)
+    if (!isAuthorized && !ownershipDenied && !txRevoked && authenticatedUser) {
       if (checkIsAdmin(authenticatedUser)) {
         isAuthorized = true;
       } else {
-        const { data: userPayments } = await supabaseServer
-          .from("payments")
-          .select("id, amount, currency")
-          .eq("user_id", authenticatedUser.id)
-          .eq("item_type", "resource")
-          .eq("item_id", BUNDLE_RESOURCE_ID)
-          .eq("status", "captured")
-          .eq("currency", "INR");
+        const [{ data: userPayments }, { data: userPurchases }] = await Promise.all([
+          supabaseServer
+            .from("payments")
+            .select("id, status, refund_amount, amount, currency, razorpay_payment_id")
+            .eq("user_id", authenticatedUser.id)
+            .eq("item_type", "resource")
+            .eq("item_id", BUNDLE_RESOURCE_ID)
+            .eq("currency", "INR"),
+          supabaseServer
+            .from("resource_purchases")
+            .select("id, status, amount, currency, razorpay_payment_id")
+            .eq("user_id", authenticatedUser.id)
+            .eq("resource_id", BUNDLE_RESOURCE_ID)
+            .eq("currency", "INR")
+        ]);
 
-        const hasValidUserPayment = (userPayments || []).some(
-          (row) => String(row.currency || "").toUpperCase() === "INR" && Boolean(toPaiseStrict(row.amount) && toPaiseStrict(row.amount) > 0)
-        );
+        const revokedPaymentIds = new Set();
+        for (const row of userPurchases || []) {
+          if (String(row.status || "").trim().toLowerCase() !== "active" && row.razorpay_payment_id) {
+            revokedPaymentIds.add(String(row.razorpay_payment_id).trim());
+          }
+        }
+        for (const row of userPayments || []) {
+          if (await isResourceTransactionRevoked(supabaseServer, row, null, row.razorpay_payment_id)) {
+            if (row.razorpay_payment_id) {
+              revokedPaymentIds.add(String(row.razorpay_payment_id).trim());
+            }
+          }
+        }
+
+        const hasValidUserPayment = (userPayments || []).some((row) => {
+          if (String(row.status || "").trim().toLowerCase() !== "captured") return false;
+          if (row.razorpay_payment_id && revokedPaymentIds.has(String(row.razorpay_payment_id).trim())) return false;
+          return String(row.currency || "").toUpperCase() === "INR" && Boolean(toPaiseStrict(row.amount) && toPaiseStrict(row.amount) > 0);
+        });
 
         if (hasValidUserPayment) {
           isAuthorized = true;
         } else {
-          const { data: userPurchases } = await supabaseServer
-            .from("resource_purchases")
-            .select("id, amount, currency")
-            .eq("user_id", authenticatedUser.id)
-            .eq("resource_id", BUNDLE_RESOURCE_ID)
-            .eq("status", "active")
-            .eq("currency", "INR");
-
-          const hasValidUserPurchase = (userPurchases || []).some(
-            (row) => String(row.currency || "").toUpperCase() === "INR" && Boolean(toPaiseStrict(row.amount) && toPaiseStrict(row.amount) > 0)
-          );
+          const hasValidUserPurchase = (userPurchases || []).some((row) => {
+            if (String(row.status || "").trim().toLowerCase() !== "active") return false;
+            if (row.razorpay_payment_id && revokedPaymentIds.has(String(row.razorpay_payment_id).trim())) return false;
+            return String(row.currency || "").toUpperCase() === "INR" && Boolean(toPaiseStrict(row.amount) && toPaiseStrict(row.amount) > 0);
+          });
 
           if (hasValidUserPurchase) {
             isAuthorized = true;
@@ -4780,11 +4960,13 @@ async function handleBundleFilesRequest(req, res) {
       }
     }
 
-    if (!isAuthorized || ownershipDenied) {
+    if (!isAuthorized || ownershipDenied || txRevoked) {
       return res.status(403).json({
         success: false,
         authorized: false,
-        error: "Unauthorized: A confirmed purchase of the Meta Ads Campaign Planner Bundle is required to access these assets.",
+        error: txRevoked
+          ? "Unauthorized: This bundle purchase has been refunded or revoked."
+          : "Unauthorized: A confirmed purchase of the Meta Ads Campaign Planner Bundle is required to access these assets.",
         bundle: bundleMetadata
       });
     }

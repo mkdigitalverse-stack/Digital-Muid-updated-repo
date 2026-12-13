@@ -1425,6 +1425,7 @@ runTest("6.3 Simulated strict partial-predicate validation & form-feed (\\f) / v
 
 
 runTest("6.4 Migration #23 reconciliation duplicate check covers empty and whitespace strings across all non-NULL values while allowing multiple NULLs", () => {
+  // 1. Preserved behavioral simulation: duplicate empty & whitespace-only strings detected; multiple NULLs allowed
   const rows = [
     { id: 1, razorpay_payment_id: null },
     { id: 2, razorpay_payment_id: null },
@@ -1444,6 +1445,112 @@ runTest("6.4 Migration #23 reconciliation duplicate check covers empty and white
     if (cnt === 2) dupCount++;
   }
   assert.strictEqual(dupCount, 2, "Should detect duplicates for both empty string and whitespace string");
+
+  // 2. Direct static SQL verification against the actual Migration #23 file
+  const migration23RawSql = fs.readFileSync(
+    path.resolve("supabase/migrations/20261116000003_atomic_resource_payment_fulfillment.sql"),
+    "utf8"
+  );
+  const migration23Sql = stripComments(migration23RawSql);
+  const doBlocks = migration23Sql.match(/DO\s+\$\$[\s\S]*?END\s+\$\$;/gi) || [];
+
+  // 3. Conditional reconciliation block for resource_purchases_razorpay_payment_id_key
+  const reconciliationIdx = doBlocks.findIndex(
+    (block) =>
+      /FROM\s+pg_catalog\.pg_constraint\s+c/i.test(block) &&
+      /c\.conrelid\s*=\s*v_rp_oid/i.test(block) &&
+      /c\.contype\s*=\s*'u'/i.test(block) &&
+      /c\.conname\s*=\s*'resource_purchases_razorpay_payment_id_key'/i.test(block) &&
+      /\bIF\s+FOUND\s+THEN\b[\s\S]*?\bELSE\b[\s\S]*?\bEND\s+IF\s*;/i.test(block)
+  );
+  assert.ok(
+    reconciliationIdx !== -1,
+    "Migration #23 must contain a conditional reconciliation DO block for resource_purchases_razorpay_payment_id_key"
+  );
+  const reconciliationBlock = doBlocks[reconciliationIdx];
+
+  const branchMatch = reconciliationBlock.match(
+    /\bIF\s+FOUND\s+THEN\b([\s\S]*?)\bELSE\b([\s\S]*)\bEND\s+IF\s*;\s*END\s+\$\$;/i
+  );
+  assert.ok(branchMatch, "Reconciliation block must contain IF FOUND ... ELSE ... END IF conditional branches");
+  const [, foundBranch, elseBranch] = branchMatch;
+
+  assert.ok(
+    /v_con_rec\.convalidated\s+IS\s+DISTINCT\s+FROM\s+TRUE/i.test(foundBranch) &&
+      /v_con_rec\.conkey\s+IS\s+DISTINCT\s+FROM\s+ARRAY\[v_pay_attnum\]/i.test(foundBranch),
+    "Reconciliation IF FOUND branch must verify convalidated and conkey for existing constraint"
+  );
+
+  // 4 & 5. Duplicate-detection query examines all non-NULL razorpay_payment_id values without btrim/non-empty exclusions
+  const dupQueryMatch = elseBranch.match(
+    /SELECT\s+COUNT\(\s*\*\s*\)\s+INTO\s+v_dup_count\s+FROM\s*\(([\s\S]*?)\)\s*[a-z_][a-z0-9_]*\s*;/i
+  );
+  assert.ok(dupQueryMatch, "Reconciliation ELSE branch must contain duplicate-detection COUNT(*) subquery");
+  const dupSubquery = dupQueryMatch[1];
+
+  assert.ok(
+    /SELECT\s+razorpay_payment_id\s+FROM\s+public\.resource_purchases\b/i.test(dupSubquery),
+    "Duplicate-detection query must examine razorpay_payment_id from public.resource_purchases"
+  );
+  assert.ok(
+    /WHERE\s+razorpay_payment_id\s+IS\s+NOT\s+NULL\b/i.test(dupSubquery),
+    "Duplicate-detection query must include WHERE razorpay_payment_id IS NOT NULL"
+  );
+  assert.ok(
+    /GROUP\s+BY\s+razorpay_payment_id\b/i.test(dupSubquery),
+    "Duplicate-detection query must group by razorpay_payment_id"
+  );
+  assert.ok(
+    /HAVING\s+COUNT\(\s*\*\s*\)\s*>\s*1\b/i.test(dupSubquery),
+    "Duplicate-detection query must detect duplicates using HAVING COUNT(*) > 1"
+  );
+  assert.strictEqual(
+    /\b(?:pg_catalog\.)?(?:btrim|ltrim|rtrim|trim|nullif)\b/i.test(dupSubquery),
+    false,
+    "Duplicate-detection query must NOT exclude whitespace-only values using btrim or trim functions"
+  );
+  assert.strictEqual(
+    /(?:<>|!=|=)\s*''/.test(dupSubquery),
+    false,
+    "Duplicate-detection query must NOT contain a non-empty-string condition"
+  );
+  assert.ok(
+    /WHERE\s+razorpay_payment_id\s+IS\s+NOT\s+NULL\s+GROUP\s+BY\s+razorpay_payment_id\s+HAVING\s+COUNT\(\s*\*\s*\)\s*>\s*1\b/i.test(
+      dupSubquery
+    ),
+    "Duplicate-detection WHERE clause must filter exclusively on razorpay_payment_id IS NOT NULL before GROUP BY"
+  );
+
+  // 6. Genuine PostgreSQL UNIQUE constraint creation via ALTER TABLE ... ADD CONSTRAINT
+  assert.ok(
+    /ALTER\s+TABLE\s+public\.resource_purchases\s+ADD\s+CONSTRAINT\s+resource_purchases_razorpay_payment_id_key\s+UNIQUE\s*\(\s*razorpay_payment_id\s*\)/i.test(
+      elseBranch
+    ),
+    "Reconciliation ELSE branch must create genuine UNIQUE constraint via ALTER TABLE public.resource_purchases ADD CONSTRAINT resource_purchases_razorpay_payment_id_key UNIQUE (razorpay_payment_id)"
+  );
+
+  // 7. Original preflight remains intact after reconciliation and verifies the required constraint
+  const preflightIdx = doBlocks.findIndex(
+    (block, idx) =>
+      idx > reconciliationIdx &&
+      /FROM\s+pg_catalog\.pg_constraint\s+c/i.test(block) &&
+      /c\.conrelid\s*=\s*v_rp_oid/i.test(block) &&
+      /c\.contype\s*=\s*'u'/i.test(block) &&
+      /c\.conname\s*=\s*'resource_purchases_razorpay_payment_id_key'/i.test(block) &&
+      /IF\s+NOT\s+FOUND\s+THEN[\s\S]*?Migration preflight halt: Required unique constraint resource_purchases_razorpay_payment_id_key not found\./i.test(
+        block
+      ) &&
+      /v_con_rec\.convalidated\s+IS\s+DISTINCT\s+FROM\s+TRUE[\s\S]*?Migration preflight halt: Constraint resource_purchases_razorpay_payment_id_key is not validated\./i.test(
+        block
+      ) &&
+      /v_con_rec\.conkey\s+IS\s+DISTINCT\s+FROM\s+ARRAY\[v_pay_attnum\][\s\S]*?Migration preflight halt: Constraint resource_purchases_razorpay_payment_id_key key columns mismatch\./i.test(
+        block
+      )
+  );
+  assert.ok(
+    preflightIdx > reconciliationIdx,
+    "Original Migration #23 preflight block must remain intact after reconciliation and verify resource_purchases_razorpay_payment_id_key"
+  );
 });
 console.log("\n==============================================================================");
 console.log(`PHASE A FINAL + PHASE B VERIFICATION SUMMARY: ${passed} PASSED, ${failed} FAILED`);
