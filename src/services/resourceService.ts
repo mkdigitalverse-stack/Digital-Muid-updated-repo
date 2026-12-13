@@ -99,14 +99,24 @@ export const mapDbRowToResource = (row: any): Resource => {
   const isBundle = isParentBundleResource(idStr) || isParentBundleResource(slugStr);
   const childMeta = findBundleChildMeta(idStr) || findBundleChildMeta(slugStr);
 
-  const accessType: 'free' | 'paid' =
-    rawAccessType === 'paid' || (typeof rawPrice === 'number' && rawPrice > 0) || isBundle || Boolean(childMeta)
-      ? 'paid'
-      : 'free';
+  let accessType: 'free' | 'paid' = 'free';
+  if (rawAccessType === 'paid') {
+    accessType = 'paid';
+  } else if (rawAccessType === 'free') {
+    accessType = 'free';
+  } else {
+    // Missing column in legacy schema: detect via price, bundle ID, or canonical child metadata
+    accessType =
+      (typeof rawPrice === 'number' && rawPrice > 0) || isBundle || Boolean(childMeta)
+        ? 'paid'
+        : 'free';
+  }
 
   const resolvedPrice =
-    typeof rawPrice === 'number' && !Number.isNaN(rawPrice) && rawPrice > 0
-      ? rawPrice
+    accessType === 'free'
+      ? 0
+      : typeof rawPrice === 'number' && !Number.isNaN(rawPrice) && rawPrice > 0
+      ? Number(rawPrice.toFixed(2))
       : isBundle
       ? 299
       : childMeta
@@ -114,8 +124,10 @@ export const mapDbRowToResource = (row: any): Resource => {
       : 0;
 
   const resolvedOriginalPrice =
-    typeof rawOriginalPrice === 'number' && !Number.isNaN(rawOriginalPrice) && rawOriginalPrice > 0
-      ? rawOriginalPrice
+    accessType === 'free'
+      ? undefined
+      : typeof rawOriginalPrice === 'number' && !Number.isNaN(rawOriginalPrice) && rawOriginalPrice > 0
+      ? Number(rawOriginalPrice.toFixed(2))
       : isBundle
       ? 999
       : childMeta
@@ -252,6 +264,51 @@ export const mapResourceToDbPayload = (r: Partial<Resource>): Record<string, any
 
   if (r.seoDescription !== undefined) {
     payload.seo_description = r.seoDescription ? r.seoDescription.trim() : null;
+  }
+
+  // Pricing & Access Type serialization for DigitalMuid V4.3 Paid Resource CMS
+  if (r.accessType !== undefined) {
+    payload.access_type = r.accessType === 'paid' ? 'paid' : 'free';
+  }
+
+  if (r.accessType === 'free') {
+    payload.price = 0.00;
+    payload.original_price = null;
+    payload.currency = 'INR';
+  } else {
+    if (r.price !== undefined) {
+      if (r.price === null || r.price === 0) {
+        payload.price = 0.00;
+      } else {
+        const numPrice = Number(r.price);
+        payload.price = Number.isFinite(numPrice) && numPrice >= 0 ? Number(numPrice.toFixed(2)) : 0.00;
+      }
+    }
+
+    if (r.originalPrice !== undefined) {
+      if (r.originalPrice === null || r.originalPrice === 0) {
+        payload.original_price = null;
+      } else {
+        const numOrig = Number(r.originalPrice);
+        payload.original_price = Number.isFinite(numOrig) && numOrig > 0 ? Number(numOrig.toFixed(2)) : null;
+      }
+    }
+
+    if (r.currency !== undefined || r.accessType === 'paid') {
+      payload.currency = 'INR';
+    }
+  }
+
+  if (r.previewPoints !== undefined) {
+    payload.preview_points = Array.isArray(r.previewPoints)
+      ? r.previewPoints.map((p) => String(p).trim()).filter(Boolean)
+      : [];
+  }
+
+  if (r.whatIsIncluded !== undefined) {
+    payload.what_is_included = Array.isArray(r.whatIsIncluded)
+      ? r.whatIsIncluded.map((item) => String(item).trim()).filter(Boolean)
+      : [];
   }
 
   payload.updated_at = new Date().toISOString();

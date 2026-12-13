@@ -452,6 +452,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
   // Resources CMS State
   const [resourceSearch, setResourceSearch] = useState('');
   const [resourceStatusFilter, setResourceStatusFilter] = useState<'all' | 'published' | 'draft' | 'archived'>('all');
+  const [resourceAccessFilter, setResourceAccessFilter] = useState<'all' | 'free' | 'paid'>('all');
   const [resourceTypeFilter, setResourceTypeFilter] = useState<string>('all');
   const [resourceCategoryFilter, setResourceCategoryFilter] = useState<string>('all');
   const [resourceViewMode, setResourceViewMode] = useState<'table' | 'grid'>('table');
@@ -3475,6 +3476,23 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
                 ))}
               </div>
 
+              {/* Access Type Filter (Free vs Paid) */}
+              <div className="flex items-center bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs">
+                {(['all', 'free', 'paid'] as const).map((acc) => (
+                  <button
+                    key={acc}
+                    onClick={() => setResourceAccessFilter(acc)}
+                    className={`px-3 py-1 rounded-lg capitalize text-xs transition-colors ${
+                      resourceAccessFilter === acc
+                        ? 'bg-amber-500 text-slate-950 font-bold shadow-sm'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {acc === 'all' ? 'All Access' : acc}
+                  </button>
+                ))}
+              </div>
+
               {/* Resource Type Filter */}
               <select
                 value={resourceTypeFilter}
@@ -3542,13 +3560,19 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
                 res.status === resourceStatusFilter ||
                 (resourceStatusFilter === 'draft' && !res.status);
 
+              const isPaid = res.accessType === 'paid' || (typeof res.price === 'number' && res.price > 0);
+              const matchesAccess =
+                resourceAccessFilter === 'all' ||
+                (resourceAccessFilter === 'paid' && isPaid) ||
+                (resourceAccessFilter === 'free' && !isPaid);
+
               const matchesType =
                 resourceTypeFilter === 'all' || (res.resourceType || res.type) === resourceTypeFilter;
 
               const matchesCategory =
                 resourceCategoryFilter === 'all' || res.category === resourceCategoryFilter;
 
-              return matchesSearch && matchesStatus && matchesType && matchesCategory;
+              return matchesSearch && matchesStatus && matchesAccess && matchesType && matchesCategory;
             });
 
             if (filteredResources.length === 0) {
@@ -3581,6 +3605,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
                         <tr>
                           <th className="py-3.5 px-4">Resource</th>
                           <th className="py-3.5 px-4">Type & Category</th>
+                          <th className="py-3.5 px-4">Access & Price</th>
                           <th className="py-3.5 px-4">Status</th>
                           <th className="py-3.5 px-4">Format & Downloads</th>
                           <th className="py-3.5 px-4 text-right">Actions</th>
@@ -3592,6 +3617,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
                           const thumb = res.thumbnailUrl || res.coverImage;
                           const resTitle = res.title || res.name;
                           const resType = res.resourceType || res.type || 'Guide';
+                          const isPaid = res.accessType === 'paid' || (typeof res.price === 'number' && res.price > 0);
 
                           return (
                             <tr key={res.id} className="hover:bg-slate-800/40 transition-colors group">
@@ -3636,6 +3662,28 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
                                   </span>
                                   <div className="text-[11px] text-slate-400">{res.category}</div>
                                 </div>
+                              </td>
+                              <td className="py-3.5 px-4 whitespace-nowrap">
+                                {isPaid ? (
+                                  <div className="space-y-0.5">
+                                    <div className="flex items-center gap-1.5 font-bold font-mono text-emerald-400">
+                                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 text-[10px] font-sans border border-emerald-500/20 font-semibold">
+                                        Paid
+                                      </span>
+                                      <span>₹{res.price || 0}</span>
+                                      {res.originalPrice && res.originalPrice > (res.price || 0) && (
+                                        <span className="text-[10px] text-slate-500 line-through font-mono">₹{res.originalPrice}</span>
+                                      )}
+                                    </div>
+                                    <div className="text-[10px] text-slate-500 font-mono">INR</div>
+                                  </div>
+                                ) : (
+                                  <div>
+                                    <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] font-medium border border-slate-700">
+                                      Free
+                                    </span>
+                                  </div>
+                                )}
                               </td>
                               <td className="py-3.5 px-4 whitespace-nowrap">
                                 <button
@@ -3759,9 +3807,20 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
                         </div>
 
                         <div className="flex items-center justify-between text-xs">
-                          <span className="px-2.5 py-0.5 rounded-md bg-amber-500/10 text-amber-300 font-semibold border border-amber-500/20">
-                            {res.category}
-                          </span>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="px-2.5 py-0.5 rounded-md bg-amber-500/10 text-amber-300 font-semibold border border-amber-500/20">
+                              {res.category}
+                            </span>
+                            {res.accessType === 'paid' || (typeof res.price === 'number' && res.price > 0) ? (
+                              <span className="px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 font-mono text-xs font-bold border border-emerald-500/30">
+                                ₹{res.price || 0}
+                              </span>
+                            ) : (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] text-slate-400 bg-slate-800/80 border border-slate-700">
+                                Free
+                              </span>
+                            )}
+                          </div>
                           {res.status === 'published' ? (
                             <span className="text-emerald-400 font-medium flex items-center gap-1">
                               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>

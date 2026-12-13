@@ -4225,15 +4225,13 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
       if (!ownershipDenied && pRecord) {
         const payResId = String(pRecord.item_id || "").trim();
         const hasUserOwner = Boolean(pRecord.user_id && String(pRecord.user_id).trim());
-        const expectedPaise = hasUserOwner
-          ? combinedPaiseMap.get(payResId)
-          : accessSpec.expectedPaiseById.get(payResId);
+        const hasValidPositivePaidAmount = Boolean(toPaiseStrict(pRecord.amount) && toPaiseStrict(pRecord.amount) > 0);
         if (
           pRecord.razorpay_order_id === cleanOrderId &&
           pRecord.razorpay_payment_id === cleanPaymentId &&
           String(pRecord.currency || "").toUpperCase() === "INR" &&
-          expectedPaise &&
-          toPaiseStrict(pRecord.amount) === expectedPaise
+          pRecord.status === "captured" &&
+          hasValidPositivePaidAmount
         ) {
           if (hasUserOwner || isAdminCaller) {
             isAuthorized = true;
@@ -4259,15 +4257,13 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
       if (!isAuthorized && !ownershipDenied && purRecord) {
         const purResId = String(purRecord.resource_id || "").trim();
         const hasUserOwner = Boolean(purRecord.user_id && String(purRecord.user_id).trim());
-        const expectedPaise = hasUserOwner
-          ? combinedPaiseMap.get(purResId)
-          : accessSpec.expectedPaiseById.get(purResId);
+        const hasValidPositivePaidAmount = Boolean(toPaiseStrict(purRecord.amount) && toPaiseStrict(purRecord.amount) > 0);
         if (
           purRecord.razorpay_order_id === cleanOrderId &&
           purRecord.razorpay_payment_id === cleanPaymentId &&
           String(purRecord.currency || "").toUpperCase() === "INR" &&
-          expectedPaise &&
-          toPaiseStrict(purRecord.amount) === expectedPaise
+          purRecord.status === "active" &&
+          hasValidPositivePaidAmount
         ) {
           if (hasUserOwner || isAdminCaller) {
             isAuthorized = true;
@@ -4378,8 +4374,7 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
           .eq("currency", "INR");
 
         const validUserPay = (userPayments || []).some((row) => {
-          const expPaise = combinedPaiseMap.get(String(row.item_id || "").trim());
-          return expPaise && toPaiseStrict(row.amount) === expPaise;
+          return Boolean(toPaiseStrict(row.amount) && toPaiseStrict(row.amount) > 0);
         });
 
         if (validUserPay) {
@@ -4394,8 +4389,7 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
             .eq("currency", "INR");
 
           const validUserPur = (userPurchases || []).some((row) => {
-            const expPaise = combinedPaiseMap.get(String(row.resource_id || "").trim());
-            return expPaise && toPaiseStrict(row.amount) === expPaise;
+            return Boolean(toPaiseStrict(row.amount) && toPaiseStrict(row.amount) > 0);
           });
 
           if (validUserPur) {
@@ -4621,7 +4615,7 @@ async function handleBundleFilesRequest(req, res) {
         pRecord.item_type === "resource" &&
         pRecord.status === "captured" &&
         String(pRecord.currency || "").toUpperCase() === "INR" &&
-        toPaiseStrict(pRecord.amount) === expectedAmountInPaise
+        Boolean(toPaiseStrict(pRecord.amount) && toPaiseStrict(pRecord.amount) > 0)
       ) {
         const hasUserOwner = Boolean(pRecord.user_id && String(pRecord.user_id).trim());
         if (hasUserOwner || isAdminCaller) {
@@ -4653,7 +4647,7 @@ async function handleBundleFilesRequest(req, res) {
         purRecord.resource_id === BUNDLE_RESOURCE_ID &&
         purRecord.status === "active" &&
         String(purRecord.currency || "").toUpperCase() === "INR" &&
-        toPaiseStrict(purRecord.amount) === expectedAmountInPaise
+        Boolean(toPaiseStrict(purRecord.amount) && toPaiseStrict(purRecord.amount) > 0)
       ) {
         const hasUserOwner = Boolean(purRecord.user_id && String(purRecord.user_id).trim());
         if (hasUserOwner || isAdminCaller) {
@@ -4761,7 +4755,7 @@ async function handleBundleFilesRequest(req, res) {
           .eq("currency", "INR");
 
         const hasValidUserPayment = (userPayments || []).some(
-          (row) => String(row.currency || "").toUpperCase() === "INR" && toPaiseStrict(row.amount) === expectedAmountInPaise
+          (row) => String(row.currency || "").toUpperCase() === "INR" && Boolean(toPaiseStrict(row.amount) && toPaiseStrict(row.amount) > 0)
         );
 
         if (hasValidUserPayment) {
@@ -4776,7 +4770,7 @@ async function handleBundleFilesRequest(req, res) {
             .eq("currency", "INR");
 
           const hasValidUserPurchase = (userPurchases || []).some(
-            (row) => String(row.currency || "").toUpperCase() === "INR" && toPaiseStrict(row.amount) === expectedAmountInPaise
+            (row) => String(row.currency || "").toUpperCase() === "INR" && Boolean(toPaiseStrict(row.amount) && toPaiseStrict(row.amount) > 0)
           );
 
           if (hasValidUserPurchase) {

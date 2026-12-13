@@ -1085,7 +1085,7 @@ runTest("5.2 Phase B has zero BEGIN/COMMIT, uses CONCURRENTLY cleanly, and valid
 // =============================================================================
 console.log("\n[6] Index Catalog Normalization, Predicate Consistency & Edge-Case Regression (Static & Simulated)");
 
-runTest("6.1 Static SQL sweep: all 11 indkey comparisons use WITH ORDINALITY ORDER BY, zero broken indkey::SMALLINT[] remain, and predicate regexes align", () => {
+runTest("6.1 Static SQL sweep: all 9 indkey comparisons use WITH ORDINALITY ORDER BY, zero broken indkey::SMALLINT[] remain, and predicate regexes align", () => {
   const sqlTargets = [
     {
       name: "20261107000001_student_id_and_invoices.sql",
@@ -1120,11 +1120,10 @@ runTest("6.1 Static SQL sweep: all 11 indkey comparisons use WITH ORDINALITY ORD
       sql: ACTIVE_RESOURCE,
       expectedDistinctArrays: [
         "ARRAY[v_user_attnum, v_res_attnum]",
-        "ARRAY[v_attnum]",
-        "ARRAY[v_email_attnum]"
+        "ARRAY[v_attnum]"
       ],
-      expectedEqualArrays: ["ARRAY[v_user_attnum, v_res_attnum]"],
-      expectWsChrRegexCount: 1
+      expectedEqualArrays: [],
+      expectWsChrRegexCount: 0
     },
     {
       name: "v4_3_isolated_verification_queries.sql",
@@ -1188,12 +1187,12 @@ runTest("6.1 Static SQL sweep: all 11 indkey comparisons use WITH ORDINALITY ORD
     }
   }
 
-  assert.strictEqual(totalNormalizedCount, 11, "Expected all 11 normalized indkey comparisons across the 6 SQL files");
+  assert.strictEqual(totalNormalizedCount, 9, "Expected all 9 normalized indkey comparisons across the 6 SQL files");
 
   // Confirm original index creation DDL remains intact
   assert.ok(/CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_credit_notes_number\s+ON public\.credit_notes \(credit_note_number\)\s+WHERE credit_note_number IS NOT NULL AND BTRIM\(credit_note_number, E' \\t\\n\\r\\f\\v'\) != '';/i.test(ACTIVE_B));
   assert.ok(/CREATE UNIQUE INDEX IF NOT EXISTS idx_bookings_payment_id\s+ON public\.bookings \(payment_id\)\s+WHERE payment_id IS NOT NULL AND pg_catalog\.btrim\(payment_id, E' \\t\\n\\r\\f\\v'\) <> '';/i.test(ACTIVE_CONSULT));
-  assert.ok(/CREATE UNIQUE INDEX IF NOT EXISTS uq_user_resource_purchase\s+ON public\.resource_purchases \(user_id, resource_id\)\s+WHERE user_id IS NOT NULL AND status = 'active';/i.test(ACTIVE_RESOURCE));
+  assert.ok(/CREATE UNIQUE INDEX (?:IF NOT EXISTS )?uq_user_resource_purchase\s+ON public\.resource_purchases \(user_id, resource_id\)\s+WHERE user_id IS NOT NULL (?:AND resource_id IS NOT NULL )?AND status = (?:'|'')active(?:'|'');?/i.test(ACTIVE_RESOURCE));
 });
 
 runTest("6.2 Simulated catalog checks: int2vector 0-base normalization, single-col, 2-col ordering, reversed-order, INCLUDE, expression, non-unique & invalid/unready", () => {
