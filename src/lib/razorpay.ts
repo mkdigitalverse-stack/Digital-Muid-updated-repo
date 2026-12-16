@@ -57,7 +57,7 @@ export function loadRazorpayCheckoutScript(): Promise<boolean> {
       return;
     }
 
-    if (window.Razorpay) {
+    if (window.Razorpay && typeof window.Razorpay === 'function') {
       resolve(true);
       return;
     }
@@ -65,12 +65,29 @@ export function loadRazorpayCheckoutScript(): Promise<boolean> {
     const SCRIPT_URL = 'https://checkout.razorpay.com/v1/checkout.js';
     const existingScript = document.querySelector(`script[src="${SCRIPT_URL}"]`);
 
+    let isResolved = false;
+    const timeoutId = setTimeout(() => {
+      if (!isResolved) {
+        isResolved = true;
+        console.warn('[Razorpay Loader] Script loading timed out after 10s.');
+        resolve(false);
+      }
+    }, 10000);
+
+    const finish = (status: boolean) => {
+      if (!isResolved) {
+        isResolved = true;
+        clearTimeout(timeoutId);
+        resolve(status);
+      }
+    };
+
     if (existingScript) {
-      if (window.Razorpay) {
-        resolve(true);
+      if (window.Razorpay && typeof window.Razorpay === 'function') {
+        finish(true);
       } else {
-        existingScript.addEventListener('load', () => resolve(true), { once: true });
-        existingScript.addEventListener('error', () => resolve(false), { once: true });
+        existingScript.addEventListener('load', () => finish(true), { once: true });
+        existingScript.addEventListener('error', () => finish(false), { once: true });
       }
       return;
     }
@@ -78,10 +95,10 @@ export function loadRazorpayCheckoutScript(): Promise<boolean> {
     const script = document.createElement('script');
     script.src = SCRIPT_URL;
     script.async = true;
-    script.onload = () => resolve(true);
+    script.onload = () => finish(true);
     script.onerror = () => {
       console.error('[Razorpay Loader] Failed to load Razorpay Checkout SDK script.');
-      resolve(false);
+      finish(false);
     };
 
     document.body.appendChild(script);

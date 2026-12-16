@@ -311,7 +311,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
       const scriptLoaded = await loadRazorpayCheckoutScript();
       if (!scriptLoaded || typeof window.Razorpay !== 'function') {
         setCheckoutStatus('checkout_failed');
-        setCheckoutError('Payment gateway interface failed to load. Please check your network connection and retry.');
+        setCheckoutError('Razorpay checkout could not be loaded. Please check your browser connection or privacy extensions and try again.');
         setIsProcessingCheckout(false);
         return;
       }

@@ -672,7 +672,7 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
                       className="flex-1 py-3 rounded-xl bg-gradient-to-r from-[#FF6B00] to-[#E05300] hover:from-[#e66000] hover:to-[#c84800] text-white font-bold text-xs transition-all flex items-center justify-center gap-2 cursor-pointer shadow-xs"
                     >
                       <Lock className="w-4 h-4 text-white/90" />
-                      <span>{isParentBundle ? `Unlock 4-File Bundle — ₹${paidPrice}` : `Unlock Asset — ₹${paidPrice}`}</span>
+                      <span>{isParentBundle ? `Pay ₹${paidPrice} & Download Bundle` : `Pay ₹${paidPrice} & Download`}</span>
                     </button>
                   ) : (
                     <button
