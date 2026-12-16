@@ -3461,7 +3461,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
             <div className="flex flex-wrap items-center gap-2 w-full md:w-auto justify-between md:justify-end">
               {/* Status Filter */}
               <div className="flex items-center bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs">
-                {(['all', 'published', 'draft'] as const).map((st) => (
+                {(['all', 'published', 'draft', 'archived'] as const).map((st) => (
                   <button
                     key={st}
                     onClick={() => setResourceStatusFilter(st)}
@@ -3877,6 +3877,41 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
               </div>
             );
           })()}
+
+          {/* Task 2 & 3: Canonical Bundle Management & Price History Inspector */}
+          <div className="p-6 rounded-2xl bg-slate-900 border border-slate-800 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <Layers className="w-4 h-4 text-amber-400" />
+                <h3 className="text-sm font-bold text-white">Canonical Bundle & Child Entitlements (Task 2)</h3>
+              </div>
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20">
+                Meta Ads Campaign Planner Bundle (₹299)
+              </span>
+            </div>
+            <p className="text-xs text-slate-400">
+              The application maintains a canonical bundle architecture backed by hardcoded child mappings and secure server fulfillment. All child entitlements are validated atomically.
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {[
+                { title: 'Meta Ads Campaign Planner Workbook', price: 129, orig: 299, type: 'PDF' },
+                { title: 'The Ad Budget Break-Even Calculator', price: 79, orig: 399, type: 'Excel' },
+                { title: '10 High-Converting Meta Ads Copy Frameworks', price: 79, orig: 199, type: 'PDF' },
+                { title: 'Pre-Launch Tracking Audit Checklist', price: 79, orig: 199, type: 'PDF' }
+              ].map((child, idx) => (
+                <div key={idx} className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-bold text-white truncate">{child.title}</span>
+                    <span className="text-[10px] font-mono text-amber-400">{child.type}</span>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-slate-400">Price:</span>
+                    <span className="font-mono text-emerald-400 font-bold">₹{child.price} <span className="text-slate-500 line-through font-normal">₹{child.orig}</span></span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
       )}
 

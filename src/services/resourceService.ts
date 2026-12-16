@@ -3,6 +3,8 @@ import { Resource } from '../types';
 import { slugify } from './articleService';
 import { generateResourcePdfBlob } from '../utils/pdfGenerator';
 import { getStoredGuestResourceToken } from './paymentService';
+import { authService } from './authService';
+
 
 export const BUNDLE_RESOURCE_ID = '2d50e5e3-711d-4461-a70d-0ed54dd29f17';
 export const BUNDLE_SLUG = 'meta-ads-campaign-planner-bundle';
@@ -1124,6 +1126,117 @@ export const resourceService = {
     } catch (err: any) {
       console.error('[ResourceService] Unexpected exception fetching resource purchases:', err);
       return { data: [], error: err };
+    }
+  },
+
+  /**
+   * Price Change Audit Log helpers (Task 1 & 3)
+   * Enforces verified administrator authentication. Non-admin users are strictly denied.
+   * Local storage fallback is clearly identified as temporary and non-authoritative client cache.
+   */
+  async recordPriceChange(entry: {
+    resourceId: string;
+    resourceTitle?: string;
+    resourceSlug?: string;
+    previousPrice?: number;
+    newPrice?: number;
+    previousAccessType?: string;
+    newAccessType?: string;
+  }): Promise<{ success: boolean; error?: string }> {
+    try {
+      let verifiedUserId: string | null = null;
+      let verifiedUserEmail: string | null = null;
+
+      if (isSupabaseConfigured()) {
+        const { data: { user }, error: authErr } = await supabase.auth.getUser();
+        if (authErr || !user) {
+          return { success: false, error: 'Unauthorized: Authentication required to record price history audit logs.' };
+        }
+        const isAdmin = await authService.checkIsAdmin(user);
+        if (!isAdmin) {
+          return { success: false, error: 'Unauthorized: Admin privileges required to record price history audit logs.' };
+        }
+        verifiedUserId = user.id;
+        verifiedUserEmail = user.email || null;
+      }
+
+      if (!verifiedUserEmail || !verifiedUserEmail.trim()) {
+        return { success: false, error: 'Unauthorized: Verified session administrator email is required.' };
+      }
+
+      const auditPayload = {
+        resource_id: entry.resourceId,
+        resource_title: entry.resourceTitle || null,
+        resource_slug: entry.resourceSlug || null,
+        previous_price: entry.previousPrice ?? null,
+        new_price: entry.newPrice ?? null,
+        previous_access_type: entry.previousAccessType || 'free',
+        new_access_type: entry.newAccessType || 'free',
+        admin_user_id: verifiedUserId,
+        admin_email: verifiedUserEmail.trim(),
+        changed_at: new Date().toISOString()
+      };
+
+      // Non-authoritative temporary client-side cache fallback
+      try {
+        const existingKey = `digital_muid_price_audit_${entry.resourceId}`;
+        const existingHistory = JSON.parse(localStorage.getItem(existingKey) || '[]');
+        existingHistory.unshift(auditPayload);
+        localStorage.setItem(existingKey, JSON.stringify(existingHistory.slice(0, 50)));
+      } catch (localErr) {
+        console.warn('[Price Audit Notice] Local storage temporary cache fallback failed:', localErr);
+      }
+
+      if (isSupabaseConfigured()) {
+        const { error: dbErr } = await supabase.from('resource_price_audit_logs').insert([auditPayload]);
+        if (dbErr) {
+          console.warn('[Price Audit Warning] Database audit log table unavailable (using non-authoritative local fallback):', dbErr.message);
+          return { success: false, error: `Database audit insert failed: ${dbErr.message}` };
+        }
+      }
+
+      return { success: true };
+    } catch (err: any) {
+      const errMsg = err?.message || 'Failed to record price change audit log';
+      console.error('[Price Audit Error] Unexpected error recording price change:', err);
+      return { success: false, error: errMsg };
+    }
+  },
+
+  async getPriceHistory(resourceId: string): Promise<{ data: any[]; error?: string }> {
+    try {
+      if (isSupabaseConfigured()) {
+        const { data: { user }, error: authErr } = await supabase.auth.getUser();
+        if (authErr || !user) {
+          return { data: [], error: 'Unauthorized: Authentication required to view price audit history.' };
+        }
+        const isAdmin = await authService.checkIsAdmin(user);
+        if (!isAdmin) {
+          return { data: [], error: 'Unauthorized: Admin privileges required to view price audit history.' };
+        }
+      }
+
+      if (isSupabaseConfigured()) {
+        const { data, error } = await supabase
+          .from('resource_price_audit_logs')
+          .select('*')
+          .eq('resource_id', resourceId)
+          .order('changed_at', { ascending: false });
+        if (!error && data) {
+          return { data };
+        }
+        if (error) {
+          console.warn('[Price Audit Warning] Database audit log query notice (falling back to local cache):', error.message);
+        }
+      }
+
+      // Non-authoritative temporary local storage cache fallback
+      const existingKey = `digital_muid_price_audit_${resourceId}`;
+      const localHistory = JSON.parse(localStorage.getItem(existingKey) || '[]');
+      return { data: localHistory, error: isSupabaseConfigured() ? 'Database audit table unmigrated; returning temporary local cache.' : undefined };
+    } catch (err: any) {
+      const errMsg = err?.message || 'Failed to retrieve price history';
+      return { data: [], error: errMsg };
     }
   },
 

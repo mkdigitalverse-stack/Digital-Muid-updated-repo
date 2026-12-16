@@ -17,7 +17,7 @@ export async function runJourneyBTests(): Promise<TestResult[]> {
   let consultationOrderId = "";
   let consultationPaymentId = "pay_consult_001";
   const bookingDate = "2026-12-15";
-  const bookingTime = "14:00";
+  const bookingTime = "11:00";
 
   // TEST B1: Initiate Paid Consultation Order
   try {
