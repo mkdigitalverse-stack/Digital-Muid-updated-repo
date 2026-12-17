@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
 import { Download, CheckCircle2, ArrowRight, ShieldCheck, X, ExternalLink, Search, Clock, Star, Loader2, Layers, Bookmark, Lock, CreditCard, AlertCircle } from 'lucide-react';
 import { Resource } from '../types';
@@ -14,6 +14,23 @@ import {
 } from '../services/paymentService';
 import { loadRazorpayCheckoutScript, getClientRazorpayKeyId } from '../lib/razorpay';
 import { findFrameworksForResource } from '../utils/frameworkRelationships';
+
+/**
+ * Authoritative frontend determination of whether a catalog resource is a paid product.
+ * Returns true if explicitly marked paid, belongs to the parent bundle, matches bundle children,
+ * or specifies an explicit INR price > 0.
+ */
+export const isResourcePaid = (res: Resource | null | undefined): boolean => {
+  if (!res) return false;
+  const isParentBundle = isParentBundleResource(res.id) || isParentBundleResource(res.slug);
+  const childMeta = findBundleChildMeta(res.id) || findBundleChildMeta(res.slug);
+  const rawAccessType = String((res as any).accessType ?? (res as any).access_type ?? '').trim().toLowerCase();
+  return rawAccessType === 'paid'
+    ? true
+    : rawAccessType === 'free'
+    ? Number((res as any).price || 0) > 0
+    : isParentBundle || Boolean(childMeta) || Number((res as any).price || 0) > 0;
+};
 
 interface ResourcesPageProps {
   navigate: (path: string) => void;
@@ -65,23 +82,14 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
 
-  // Filter published resources for public display
-  const publishedResources = resources.filter(
-    (r) => r.status === 'published' || !r.status
-  );
+  // Track last handled selectedResourceId to prevent repeated checkout openings and effect loops
+  const lastHandledResourceIdRef = useRef<string | null>(null);
 
-  // If passed from parent
-  React.useEffect(() => {
-    if (selectedResourceId) {
-      const res = publishedResources.find((r) => r.id === selectedResourceId || r.slug === selectedResourceId);
-      if (res) {
-        setActiveDownloadResource(res);
-        if (currentUser && !isAdminAuthenticated) {
-          setIsCompleted(true);
-        }
-      }
-    }
-  }, [selectedResourceId, publishedResources, currentUser, isAdminAuthenticated]);
+  // Memoize published resources for stable dependency references
+  const publishedResources = useMemo(
+    () => resources.filter((r) => r.status === 'published' || !r.status),
+    [resources]
+  );
 
   const handleToggleResourceBookmark = async (resourceId: string) => {
     if (!currentUser) {
@@ -90,50 +98,6 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
       return;
     }
     await toggleBookmark('resource', resourceId);
-  };
-
-  const handleDownloadClick = async (res: Resource) => {
-    // Authenticated students bypass the public lead-capture form and directly access/deliver the resource
-    if (isAuthenticatedStudent) {
-      setActiveDownloadResource(res);
-      setIsCompleted(true);
-      setFormError(null);
-      setDownloadError(null);
-      setIsDownloading(true);
-
-      try {
-        // Record download in CRM/history asynchronously without blocking
-        recordResourceDownload(
-          res.id,
-          currentUser?.email || '',
-          userProfile?.fullName || 'Student',
-          userProfile?.phone || 'Student Member',
-          userProfile?.title || 'Student'
-        ).catch((err) => {
-          console.warn('[ResourcesPage] Could not auto-record student download:', err);
-        });
-
-        const deliveryRes = await resourceService.deliverResource(res);
-        if (!deliveryRes.success) {
-          setDownloadError(deliveryRes.error || "We're unable to open this resource right now. Please try again.");
-          notify(deliveryRes.error || "Unable to open resource", "error");
-        } else {
-          notify(`Student Access: Delivering ${res.title || res.name || 'resource'}...`, "success");
-        }
-      } catch (err: any) {
-        console.error('[ResourcesPage] Error delivering resource to student:', err);
-        setDownloadError("We're unable to open this resource right now. Please try again.");
-      } finally {
-        setIsDownloading(false);
-      }
-      return;
-    }
-
-    // Anonymous visitors keep the existing lead-capture flow unchanged
-    setActiveDownloadResource(res);
-    setIsCompleted(false);
-    setFormError(null);
-    setDownloadError(null);
   };
 
   const resolvePaidResourcePrice = (res: Resource): number => {
@@ -145,7 +109,7 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
     return 0;
   };
 
-  const handleOpenPaidCheckout = (res: Resource) => {
+  const handleOpenPaidCheckout = useCallback((res: Resource) => {
     if (isParentBundleResource(res.id) || isParentBundleResource(res.slug)) {
       navigate(`/resources/bundle/${BUNDLE_SLUG}?checkout=true`);
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -156,15 +120,16 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
     setPaidCheckoutPhone(userProfile?.phone || '');
     setPaidCheckoutError(null);
     setActivePaidCheckoutResource(res);
-  };
+  }, [navigate, userProfile?.fullName, userProfile?.phone, currentUser?.email]);
 
   const handleClosePaidCheckoutModal = () => {
     if (isProcessingPaidOrder) return;
     setActivePaidCheckoutResource(null);
     setPaidCheckoutError(null);
+    if (onCloseModal) onCloseModal();
   };
 
-  const handleDeliverPurchasedPaidResource = async (res: Resource) => {
+  const handleDeliverPurchasedPaidResource = useCallback(async (res: Resource) => {
     if (isParentBundleResource(res.id) || isParentBundleResource(res.slug)) {
       navigate(`/resources/bundle/${BUNDLE_SLUG}`);
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -209,7 +174,112 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
     } finally {
       setDownloadingResourceId(null);
     }
+  }, [studentResourcePurchases, navigate, notify]);
+
+  const handleDownloadClick = async (res: Resource) => {
+    const isPaid = isResourcePaid(res);
+    const isPurchased = Boolean(
+      hasPurchasedResource && (hasPurchasedResource(res.id) || (res.slug && hasPurchasedResource(res.slug)))
+    );
+
+    // Paid resource must always route to paid checkout or purchased asset delivery
+    if (isPaid) {
+      if (isPurchased) {
+        handleDeliverPurchasedPaidResource(res);
+      } else {
+        handleOpenPaidCheckout(res);
+      }
+      return;
+    }
+
+    // Authenticated students bypass the public lead-capture form and directly access/deliver the FREE resource
+    if (isAuthenticatedStudent) {
+      setActiveDownloadResource(res);
+      setIsCompleted(true);
+      setFormError(null);
+      setDownloadError(null);
+      setIsDownloading(true);
+
+      try {
+        // Record download in CRM/history asynchronously without blocking
+        recordResourceDownload(
+          res.id,
+          currentUser?.email || '',
+          userProfile?.fullName || 'Student',
+          userProfile?.phone || 'Student Member',
+          userProfile?.title || 'Student'
+        ).catch((err) => {
+          console.warn('[ResourcesPage] Could not auto-record student download:', err);
+        });
+
+        const deliveryRes = await resourceService.deliverResource(res);
+        if (!deliveryRes.success) {
+          setDownloadError(deliveryRes.error || "We're unable to open this resource right now. Please try again.");
+          notify(deliveryRes.error || "Unable to open resource", "error");
+        } else {
+          notify(`Student Access: Delivering ${res.title || res.name || 'resource'}...`, "success");
+        }
+      } catch (err: any) {
+        console.error('[ResourcesPage] Error delivering resource to student:', err);
+        setDownloadError("We're unable to open this resource right now. Please try again.");
+      } finally {
+        setIsDownloading(false);
+      }
+      return;
+    }
+
+    // Anonymous visitors keep the existing lead-capture flow unchanged for FREE resources
+    setActiveDownloadResource(res);
+    setIsCompleted(false);
+    setFormError(null);
+    setDownloadError(null);
   };
+
+  // Handle direct navigation or props-passed resource selection
+  useEffect(() => {
+    if (!selectedResourceId) {
+      lastHandledResourceIdRef.current = null;
+      return;
+    }
+
+    // Prevent duplicate modal openings and infinite loops for the same resource
+    if (lastHandledResourceIdRef.current === selectedResourceId) {
+      return;
+    }
+
+    const res = publishedResources.find(
+      (r) => r.id === selectedResourceId || r.slug === selectedResourceId
+    );
+    if (!res) return;
+
+    lastHandledResourceIdRef.current = selectedResourceId;
+
+    const isPaid = isResourcePaid(res);
+    const isPurchased = Boolean(
+      hasPurchasedResource && (hasPurchasedResource(res.id) || (res.slug && hasPurchasedResource(res.slug)))
+    );
+
+    if (isPaid) {
+      if (isPurchased) {
+        handleDeliverPurchasedPaidResource(res);
+      } else {
+        handleOpenPaidCheckout(res);
+      }
+    } else {
+      setActiveDownloadResource(res);
+      setIsCompleted(Boolean(currentUser && !isAdminAuthenticated));
+      setFormError(null);
+      setDownloadError(null);
+    }
+  }, [
+    selectedResourceId,
+    publishedResources,
+    hasPurchasedResource,
+    currentUser,
+    isAdminAuthenticated,
+    handleOpenPaidCheckout,
+    handleDeliverPurchasedPaidResource
+  ]);
 
   const handleStartIndividualPaidResourcePayment = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -383,6 +453,12 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
 
   const handleTriggerDownload = async () => {
     if (!activeDownloadResource) return;
+    if (isResourcePaid(activeDownloadResource)) {
+      const resToCheckout = activeDownloadResource;
+      handleModalClose();
+      handleOpenPaidCheckout(resToCheckout);
+      return;
+    }
     setIsDownloading(true);
     setDownloadError(null);
 
@@ -402,6 +478,12 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
   const handleSubmitLead = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeDownloadResource) return;
+    if (isResourcePaid(activeDownloadResource)) {
+      const resToCheckout = activeDownloadResource;
+      handleModalClose();
+      handleOpenPaidCheckout(resToCheckout);
+      return;
+    }
 
     if (!name.trim()) {
       setFormError('Please enter your name.');
@@ -532,17 +614,13 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
             const connectedFrameworks = findFrameworksForResource(res, frameworks, isAdminAuthenticated);
             const isParentBundle = isParentBundleResource(res.id) || isParentBundleResource(res.slug);
             const childMeta = findBundleChildMeta(res.id) || findBundleChildMeta(res.slug);
-            const rawAccessType = String((res as any).accessType ?? (res as any).access_type ?? '').trim().toLowerCase();
-            const isPaid =
-              rawAccessType === 'paid'
-                ? true
-                : rawAccessType === 'free'
-                ? Number((res as any).price || 0) > 0
-                : isParentBundle || Boolean(childMeta) || Number((res as any).price || 0) > 0;
+            const isPaid = isResourcePaid(res);
             const paidPrice = resolvePaidResourcePrice(res);
             const originalPaidPrice = Number((res as any).originalPrice ?? (res as any).original_price ?? 0);
             const hasValidOriginalPrice = Number.isFinite(originalPaidPrice) && originalPaidPrice > paidPrice;
-            const isAlreadyPurchased = hasPurchasedResource ? hasPurchasedResource(res.id) : false;
+            const isAlreadyPurchased = Boolean(
+              hasPurchasedResource && (hasPurchasedResource(res.id) || (res.slug && hasPurchasedResource(res.slug)))
+            );
             const isThisDownloading = downloadingResourceId === res.id;
 
             return (
@@ -767,7 +845,65 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
               </button>
             </div>
 
-            {isCompleted || isAuthenticatedStudent ? (
+            {isResourcePaid(activeDownloadResource) ? (
+              <div className="text-center py-6 space-y-6">
+                <div className="w-16 h-16 rounded-full bg-orange-50 text-[#FF6B00] flex items-center justify-center mx-auto border border-orange-200 shadow-xs">
+                  <Lock className="w-8 h-8" />
+                </div>
+
+                <div className="space-y-2">
+                  <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider bg-orange-50 text-[#FF6B00] border border-orange-200 font-interface">
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>Paid Toolkit</span>
+                  </div>
+                  <h3 className="text-2xl font-display font-bold text-slate-900">
+                    {activeDownloadResource.title || activeDownloadResource.name}
+                  </h3>
+                  <p className="text-slate-600 text-xs max-w-sm mx-auto">
+                    {Boolean(hasPurchasedResource && (hasPurchasedResource(activeDownloadResource.id) || (activeDownloadResource.slug && hasPurchasedResource(activeDownloadResource.slug))))
+                      ? 'You have purchased this toolkit. Click below to access your files.'
+                      : 'This is a premium toolkit that requires payment before access.'}
+                  </p>
+                </div>
+
+                <div className="pt-2 flex flex-col sm:flex-row gap-3 justify-center items-center">
+                  {Boolean(hasPurchasedResource && (hasPurchasedResource(activeDownloadResource.id) || (activeDownloadResource.slug && hasPurchasedResource(activeDownloadResource.slug)))) ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const resToDeliver = activeDownloadResource;
+                        handleModalClose();
+                        handleDeliverPurchasedPaidResource(resToDeliver);
+                      }}
+                      className="w-full sm:flex-1 py-3.5 px-6 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>Access Purchased Asset</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const resToBuy = activeDownloadResource;
+                        handleModalClose();
+                        handleOpenPaidCheckout(resToBuy);
+                      }}
+                      className="w-full sm:flex-1 py-3.5 px-6 rounded-xl bg-gradient-to-r from-[#FF6B00] to-[#E05300] hover:from-[#e66000] hover:to-[#c84800] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer"
+                    >
+                      <Lock className="w-4 h-4" />
+                      <span>Pay ₹{resolvePaidResourcePrice(activeDownloadResource)} & Unlock</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleModalClose}
+                    className="w-full sm:w-auto px-5 py-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            ) : isCompleted || isAuthenticatedStudent ? (
               <div className="text-center py-6 space-y-6">
                 <div className="w-16 h-16 rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto border border-emerald-200 shadow-xs">
                   <CheckCircle2 className="w-10 h-10" />

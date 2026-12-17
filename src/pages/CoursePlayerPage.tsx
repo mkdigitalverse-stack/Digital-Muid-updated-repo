@@ -30,7 +30,11 @@ import {
   Layers,
   ExternalLink,
   FileText,
-  Award
+  Award,
+  Home,
+  LayoutDashboard,
+  Phone,
+  ArrowRight
 } from 'lucide-react';
 import { CourseCertificateCelebrationModal } from '../components/CourseCertificateCelebrationModal';
 import { Certificate } from '../types';
@@ -81,8 +85,52 @@ export const CoursePlayerPage: React.FC<CoursePlayerPageProps> = ({ slug, naviga
   const [playbackAuth, setPlaybackAuth] = useState<PlaybackAuthorization | null>(null);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
 
-  // Mobile Syllabus Drawer State
+  // Mobile Syllabus and Navigation Drawer States
   const [isMobileSyllabusOpen, setIsMobileSyllabusOpen] = useState<boolean>(false);
+  const [isMobileNavOpen, setIsMobileNavOpen] = useState<boolean>(false);
+
+  // Lock body scroll when mobile drawers are open
+  useEffect(() => {
+    if (isMobileNavOpen || isMobileSyllabusOpen) {
+      document.body.style.overflow = 'hidden';
+      document.body.style.touchAction = 'none';
+    } else {
+      document.body.style.overflow = '';
+      document.body.style.touchAction = '';
+    }
+    return () => {
+      document.body.style.overflow = '';
+      document.body.style.touchAction = '';
+    };
+  }, [isMobileNavOpen, isMobileSyllabusOpen]);
+
+  // Handle Escape key to close mobile drawers
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsMobileNavOpen(false);
+        setIsMobileSyllabusOpen(false);
+      }
+    };
+    if (isMobileNavOpen || isMobileSyllabusOpen) {
+      document.addEventListener('keydown', handleKeyDown);
+    }
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isMobileNavOpen, isMobileSyllabusOpen]);
+
+  // Auto-close mobile drawers on desktop breakpoint
+  useEffect(() => {
+    const handleResize = () => {
+      if (window.innerWidth >= 1024) {
+        setIsMobileNavOpen(false);
+        setIsMobileSyllabusOpen(false);
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
 
   // Tab State: Overview vs Course Materials & Downloads
   const [activeTab, setActiveTab] = useState<'overview' | 'materials'>('overview');
@@ -715,13 +763,14 @@ export const CoursePlayerPage: React.FC<CoursePlayerPageProps> = ({ slug, naviga
   return (
     <div id="course-player-container" className="min-h-screen bg-[#070D18] text-slate-100 flex flex-col">
       {/* 1. TOP PLAYER HEADER */}
-      <header className="h-16 bg-[#0B1526] border-b border-slate-800 px-4 sm:px-6 flex items-center justify-between shrink-0 sticky top-0 z-30">
-        <div className="flex items-center gap-3 min-w-0">
+      <header className="h-16 bg-[#0B1526] border-b border-slate-800 px-3 sm:px-6 flex items-center justify-between shrink-0 sticky top-0 z-30">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
           <button
             type="button"
             onClick={() => navigate('/my-courses')}
             className="p-2 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors cursor-pointer shrink-0"
             title="Return to My Courses"
+            aria-label="Return to My Courses"
           >
             <ChevronLeft className="w-4 h-4" />
           </button>
@@ -731,18 +780,18 @@ export const CoursePlayerPage: React.FC<CoursePlayerPageProps> = ({ slug, naviga
                 Masterclass
               </span>
               {isAdminAuthenticated && (
-                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[9px] font-bold uppercase">
-                  Admin Preview
+                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[9px] font-bold uppercase shrink-0">
+                  Admin
                 </span>
               )}
             </div>
-            <h1 className="text-sm sm:text-base font-bold text-white truncate max-w-xs sm:max-w-md md:max-w-lg">
+            <h1 className="text-xs sm:text-base font-bold text-white truncate max-w-[120px] xs:max-w-[180px] sm:max-w-md md:max-w-lg">
               {course.title}
             </h1>
           </div>
         </div>
 
-        <div className="flex items-center gap-3 sm:gap-4 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
           {/* Overall Course Progress Bar (Desktop) */}
           <div className="hidden md:flex items-center gap-3">
             <div className="text-right">
@@ -777,25 +826,54 @@ export const CoursePlayerPage: React.FC<CoursePlayerPageProps> = ({ slug, naviga
                   });
                 }
               }}
-              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-amber-500/20 to-orange-500/20 border border-amber-500/40 hover:border-amber-400 text-amber-300 hover:text-white flex items-center gap-1.5 text-xs font-bold transition-all cursor-pointer shadow-sm active:scale-95"
+              className="px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-amber-500/20 to-orange-500/20 border border-amber-500/40 hover:border-amber-400 text-amber-300 hover:text-white flex items-center gap-1.5 text-xs font-bold transition-all cursor-pointer shadow-sm active:scale-95"
               title="View Official Certificate of Completion"
+              aria-label="View Official Certificate of Completion"
             >
               <Award className="w-4 h-4 text-amber-400" />
               <span className="hidden sm:inline">Certificate Earned</span>
             </button>
           )}
 
-          {/* Mobile Syllabus Toggle Button */}
+          {/* Mobile Syllabus Toggle Button (< lg) */}
           <button
+            id="player-mobile-syllabus-btn"
             type="button"
-            onClick={() => setIsMobileSyllabusOpen(true)}
-            className="lg:hidden p-2 rounded-xl bg-slate-800 text-slate-300 hover:text-white flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider cursor-pointer"
+            onClick={() => {
+              setIsMobileSyllabusOpen((prev) => !prev);
+              setIsMobileNavOpen(false);
+            }}
+            className="lg:hidden p-2 sm:px-3 sm:py-2 rounded-xl bg-slate-800/90 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center gap-1.5 text-xs font-semibold cursor-pointer border border-slate-700/60 active:scale-95 transition-all"
+            title="Course Syllabus"
+            aria-label="Toggle course syllabus"
+            aria-expanded={isMobileSyllabusOpen}
           >
-            <Menu className="w-4 h-4 text-[#FF6B00]" />
+            <BookOpen className="w-4 h-4 text-[#FF6B00]" />
             <span className="hidden sm:inline">Syllabus</span>
           </button>
 
-          {/* Quick Exit Link */}
+          {/* Mobile Navigation Menu Toggle Button (< lg) */}
+          <button
+            id="player-mobile-nav-toggle-btn"
+            type="button"
+            onClick={() => {
+              setIsMobileNavOpen((prev) => !prev);
+              setIsMobileSyllabusOpen(false);
+            }}
+            className="lg:hidden p-2 rounded-xl bg-slate-800/90 hover:bg-slate-700 text-slate-200 hover:text-white flex items-center justify-center min-w-[38px] min-h-[38px] cursor-pointer border border-slate-700/60 active:scale-95 transition-all focus:outline-none focus:ring-2 focus:ring-[#FF6B00]"
+            title="Navigation Menu"
+            aria-label={isMobileNavOpen ? 'Close navigation menu' : 'Open navigation menu'}
+            aria-expanded={isMobileNavOpen}
+            aria-controls="player-mobile-nav-drawer"
+          >
+            {isMobileNavOpen ? (
+              <X className="w-4 h-4 text-[#FF6B00]" />
+            ) : (
+              <Menu className="w-4 h-4 text-white" />
+            )}
+          </button>
+
+          {/* Quick Exit Link (Desktop) */}
           <button
             type="button"
             onClick={() => navigate('/dashboard')}
@@ -1383,13 +1461,28 @@ export const CoursePlayerPage: React.FC<CoursePlayerPageProps> = ({ slug, naviga
                   {courseStats.completedLessons}/{courseStats.totalLessons} Completed ({courseStats.progressPercent}%)
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setIsMobileSyllabusOpen(false)}
-                className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white transition-colors cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMobileSyllabusOpen(false);
+                    setIsMobileNavOpen(true);
+                  }}
+                  className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:text-white transition-colors cursor-pointer text-xs flex items-center gap-1 border border-slate-700/60"
+                  title="Open site menu"
+                  aria-label="Open site menu"
+                >
+                  <Menu className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsMobileSyllabusOpen(false)}
+                  className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white transition-colors cursor-pointer"
+                  aria-label="Close syllabus"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             {/* Mobile Materials Quick Link */}
@@ -1502,6 +1595,237 @@ export const CoursePlayerPage: React.FC<CoursePlayerPageProps> = ({ slug, naviga
                   </div>
                 );
               })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 4. COMPACT MOBILE NAVIGATION DRAWER */}
+      {isMobileNavOpen && (
+        <div
+          id="player-mobile-nav-drawer"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Course Player Navigation Menu"
+          className="fixed inset-0 z-50 lg:hidden flex"
+        >
+          {/* Backdrop */}
+          <div
+            className="fixed inset-0 bg-black/80 backdrop-blur-sm transition-opacity"
+            onClick={() => setIsMobileNavOpen(false)}
+            aria-hidden="true"
+          />
+
+          {/* Drawer Content */}
+          <div className="relative ml-auto w-full max-w-xs sm:max-w-sm bg-[#07111F] border-l border-slate-800 h-full flex flex-col z-10 shadow-2xl p-5 overflow-y-auto justify-between animate-in slide-in-from-right duration-200">
+            {/* Top Section */}
+            <div className="space-y-4">
+              {/* Brand and Close */}
+              <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMobileNavOpen(false);
+                    navigate('/');
+                  }}
+                  className="flex items-center gap-2 cursor-pointer text-left focus:outline-none"
+                  aria-label="Digital Muid Home"
+                >
+                  <div className="w-7 h-7 rounded bg-[#1877F2] flex items-center justify-center text-white font-bold text-xs shadow-md">
+                    M
+                  </div>
+                  <div>
+                    <div className="text-xs font-bold text-white flex items-center gap-1.5 font-display tracking-tight">
+                      <span>DIGITAL MUID</span>
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#FF6B00]"></span>
+                    </div>
+                    <span className="text-[9px] text-slate-400 font-interface uppercase tracking-wider">
+                      Navigation
+                    </span>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setIsMobileNavOpen(false)}
+                  className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white transition-colors cursor-pointer focus:outline-none focus:ring-1 focus:ring-[#FF6B00]"
+                  aria-label="Close navigation menu"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Current Masterclass Actions (Return to Course / Syllabus) */}
+              <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-mono font-bold uppercase text-[#FF6B00] tracking-wider">
+                    Current Masterclass
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400">
+                    {courseStats.progressPercent}%
+                  </span>
+                </div>
+                <div className="text-xs font-semibold text-white line-clamp-2">
+                  {course.title}
+                </div>
+                <div className="pt-1 flex flex-col gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMobileNavOpen(false);
+                      navigate(`/learn/${course.slug}`);
+                    }}
+                    className="w-full text-left py-2 px-2.5 rounded-lg text-xs font-semibold bg-[#FF6B00]/15 text-[#FF6B00] hover:bg-[#FF6B00]/25 flex items-center justify-between cursor-pointer transition-colors"
+                  >
+                    <span>Course Overview & Details</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMobileNavOpen(false);
+                      setIsMobileSyllabusOpen(true);
+                    }}
+                    className="w-full text-left py-2 px-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white flex items-center justify-between cursor-pointer transition-colors"
+                  >
+                    <span className="flex items-center gap-2">
+                      <BookOpen className="w-3.5 h-3.5 text-[#FF6B00]" />
+                      <span>View Lessons & Syllabus ({courseStats.completedLessons}/{courseStats.totalLessons})</span>
+                    </span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Main Navigation Links */}
+              <div className="space-y-1">
+                <div className="text-[10px] font-bold uppercase text-slate-400 font-interface px-1 pb-1">
+                  Main Menu
+                </div>
+
+                {/* Home */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMobileNavOpen(false);
+                    navigate('/');
+                  }}
+                  className="w-full text-left px-3 py-2.5 rounded-xl text-xs font-medium text-slate-200 hover:bg-slate-800/80 hover:text-white flex items-center justify-between cursor-pointer transition-colors"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Home className="w-4 h-4 text-slate-400" />
+                    <span>Home</span>
+                  </span>
+                  <ArrowRight className="w-3.5 h-3.5 text-slate-500" />
+                </button>
+
+                {/* Courses & Masterclasses */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMobileNavOpen(false);
+                    navigate('/learn');
+                  }}
+                  className="w-full text-left px-3 py-2.5 rounded-xl text-xs font-medium text-slate-200 hover:bg-slate-800/80 hover:text-white flex items-center justify-between cursor-pointer transition-colors"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <GraduationCap className="w-4 h-4 text-[#FF6B00]" />
+                    <span>Courses & Masterclasses</span>
+                  </span>
+                  <ArrowRight className="w-3.5 h-3.5 text-slate-500" />
+                </button>
+
+                {/* Toolkits & Resources */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMobileNavOpen(false);
+                    navigate('/resources');
+                  }}
+                  className="w-full text-left px-3 py-2.5 rounded-xl text-xs font-medium text-slate-200 hover:bg-slate-800/80 hover:text-white flex items-center justify-between cursor-pointer transition-colors"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Download className="w-4 h-4 text-[#FF6B00]" />
+                    <span>Toolkits & Resources</span>
+                  </span>
+                  <ArrowRight className="w-3.5 h-3.5 text-slate-500" />
+                </button>
+
+                {/* Student Dashboard */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMobileNavOpen(false);
+                    navigate('/dashboard');
+                  }}
+                  className="w-full text-left px-3 py-2.5 rounded-xl text-xs font-medium text-slate-200 hover:bg-slate-800/80 hover:text-white flex items-center justify-between cursor-pointer transition-colors"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <LayoutDashboard className="w-4 h-4 text-[#FF6B00]" />
+                    <span>Student Dashboard</span>
+                  </span>
+                  <ArrowRight className="w-3.5 h-3.5 text-slate-500" />
+                </button>
+
+                {/* My Enrolled Courses */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMobileNavOpen(false);
+                    navigate('/my-courses');
+                  }}
+                  className="w-full text-left px-3 py-2.5 rounded-xl text-xs font-medium text-slate-200 hover:bg-slate-800/80 hover:text-white flex items-center justify-between cursor-pointer transition-colors"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <BookOpen className="w-4 h-4 text-[#1877F2]" />
+                    <span>My Enrolled Courses</span>
+                  </span>
+                  <ArrowRight className="w-3.5 h-3.5 text-slate-500" />
+                </button>
+
+                {/* Contact Us */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMobileNavOpen(false);
+                    navigate('/contact');
+                  }}
+                  className="w-full text-left px-3 py-2.5 rounded-xl text-xs font-medium text-slate-200 hover:bg-slate-800/80 hover:text-white flex items-center justify-between cursor-pointer transition-colors"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Phone className="w-4 h-4 text-emerald-400" />
+                    <span>Contact Us</span>
+                  </span>
+                  <ArrowRight className="w-3.5 h-3.5 text-slate-500" />
+                </button>
+              </div>
+            </div>
+
+            {/* Bottom Section: Consultation & Exit */}
+            <div className="pt-4 border-t border-slate-800 space-y-2 mt-4">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsMobileNavOpen(false);
+                  navigate('/business-growth-consultation');
+                }}
+                className="w-full py-2.5 px-3 rounded-xl bg-[#FF6B00] hover:bg-[#e66000] text-white text-xs font-bold uppercase tracking-wider text-center flex items-center justify-center gap-2 cursor-pointer shadow-md active:scale-98 transition-all"
+              >
+                <span>Book 1-on-1 Consultation</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setIsMobileNavOpen(false);
+                  navigate('/my-courses');
+                }}
+                className="w-full py-2 px-3 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Exit Player to My Courses</span>
+              </button>
             </div>
           </div>
         </div>
