@@ -745,7 +745,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
                               ) : (
                                 <button
                                   type="button"
-                                  onClick={() => setIsEnrollModalOpen(true)}
+                                  onClick={() => handleOpenEnrollModal('checkout')}
                                   className="inline-flex items-center gap-1 text-[10px] text-slate-500 font-medium font-mono bg-slate-50 hover:bg-slate-100 px-2 py-0.5 rounded border border-slate-200 transition-colors cursor-pointer"
                                   title="Enrolled students only"
                                 >
