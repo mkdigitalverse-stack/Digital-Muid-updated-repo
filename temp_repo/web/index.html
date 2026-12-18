@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en" class="scroll-smooth">
+  <head>
+    <script>
+      (function() {
+        function isWsError(err) {
+          if (!err) return false;
+          var msg = (err.message || err.reason?.message || err.reason || err) + '';
+          return msg.indexOf('WebSocket') !== -1 || msg.indexOf('vite:ws') !== -1 || msg.indexOf('ws://') !== -1 || msg.indexOf('wss://') !== -1;
+        }
+        window.addEventListener('unhandledrejection', function(event) {
+          if (isWsError(event.reason)) {
+            event.preventDefault();
+            if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+          }
+        }, true);
+        window.addEventListener('error', function(event) {
+          if (isWsError(event.error || event.message)) {
+            event.preventDefault();
+            if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+          }
+        }, true);
+      })();
+    </script>
+    <!-- Google Tag Manager -->
+    <script>(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
+    new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
+    j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
+    'https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);
+    })(window,document,'script','dataLayer','GTM-M6GRBJX');</script>
+    <!-- End Google Tag Manager -->
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Website Design & Development Services | DigitalMUID</title>
+    <meta name="description" content="Professional website design and custom development by DigitalMUID. We build high-converting business websites, LMS portals, booking systems, and e-commerce platforms." />
+    <meta property="og:title" content="Website Design & Development Services | DigitalMUID" />
+    <meta property="og:description" content="Custom business websites, LMS portals, booking platforms, and web applications built for speed, conversion, and scale." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="canonical" href="https://digitalmuid.in/web" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,100..1000;1,9..40,100..1000&family=Inter:ital,opsz,wght@0,14..32,100..900;1,14..32,100..900&family=Sora:wght@100..800&display=swap" rel="stylesheet">
+    <!-- Razorpay Checkout SDK Preload -->
+    <script src="https://checkout.razorpay.com/v1/checkout.js" async></script>
+    <!-- Single Page Application redirect decoder for static hosting -->
+    <script>
+      (function(l) {
+        if (l.search[1] === '/') {
+          var decoded = l.search.slice(1).split('&').map(function(s) { 
+            return s.replace(/~and~/g, '&')
+          }).join('?');
+          window.history.replaceState(null, null,
+              l.pathname.slice(0, -1) + decoded + l.hash
+          );
+        }
+      }(window.location))
+    </script>
+    <script type="module" crossorigin src="/assets/index-DgSmm4pZ.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-DJbVFlVi.css">
+    <meta property="og:url" content="https://digitalmuid.in/web" />
+    <meta name="twitter:title" content="Website Design & Development Services | DigitalMUID" />
+  <meta name="twitter:description" content="Custom business websites, LMS portals, booking platforms, and web applications built for speed, conversion, and scale." />
+  
+  <script type="application/ld+json" id="server-seo-jsonld">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "ProfessionalService",
+      "@id": "https://digitalmuid.in/#organization",
+      "name": "DigitalMUID Web Design & Development",
+      "url": "https://digitalmuid.in/web",
+      "description": "Professional website design and custom web development services for ambitious brands, founders, and growing enterprises.",
+      "serviceType": "Website Design, Web Development, LMS Systems, Booking Platforms, E-Commerce Portals",
+      "areaServed": "Worldwide",
+      "provider": {
+        "@type": "Person",
+        "name": "Digital Muid"
+      }
+    },
+    {
+      "@type": "WebPage",
+      "@id": "https://digitalmuid.in/web#webpage",
+      "url": "https://digitalmuid.in/web",
+      "name": "Website Design & Development Services | DigitalMUID",
+      "description": "Professional website design and custom development by DigitalMUID. We build high-converting business websites, LMS portals, booking systems, and e-commerce platforms."
+    }
+  ]
+}
+  </script>
+</head>
+  <body class="bg-[#07111F] text-slate-100 font-sans antialiased selection:bg-[#FF6B00] selection:text-white">
+    <!-- Google Tag Manager (noscript) -->
+    <noscript><iframe src="https://www.googletagmanager.com/ns.html?id=GTM-M6GRBJX"
+    height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
+    <!-- End Google Tag Manager (noscript) -->
+    <div id="root">
+  <div id="ssr-semantic-content" class="sr-crawler-content" style="opacity: 0.99;">
+<article>
+        <header>
+          <h1>Website Design & Custom Web Development Services</h1>
+          <p>We build high-converting business websites, LMS portals, booking platforms, and custom digital applications designed for authority, speed, and real revenue generation.</p>
+        </header>
+        <section>
+          <h2>Core Web Solutions & Deliverables</h2>
+          <ul>
+            <li><strong>New Business Websites:</strong> Clean, high-converting digital foundations with modern typography, fast loading speeds, and responsive mobile architecture.</li>
+            <li><strong>Website Redesigns:</strong> Modernize legacy, slow, or low-converting websites into authoritative brand assets.</li>
+            <li><strong>LMS & E-Learning Portals:</strong> Course player interfaces, student dashboards, secure video streaming, and automated certificate verification.</li>
+            <li><strong>Online Booking & Consultation Systems:</strong> Real-time calendar synchronization, payment gateways (Razorpay/Stripe), and client scheduling.</li>
+            <li><strong>E-Commerce & Digital Commerce:</strong> Scalable product catalogs, secure checkout flows, and automated customer notifications.</li>
+            <li><strong>Custom Web Applications:</strong> Bespoke full-stack React, TypeScript, and modern API-driven web systems.</li>
+          </ul>
+        </section>
+        <section>
+          <h2>Our Development Standards</h2>
+          <p>Every website built by DigitalMUID adheres to strict production engineering: Lighthouse scores above 90, sub-second load times, mobile-first responsive layout, search engine structured data, and hardened SSL security.</p>
+        </section>
+        <section>
+          <h2>Start Your Project Enquiry</h2>
+          <p>Discuss your project scope, timeline, and custom requirements directly with our engineering team.</p>
+          <p><a href="/contact">Submit a Project Enquiry</a> or <a href="/business-growth-consultation">Schedule an Advisory Consultation</a>.</p>
+        </section>
+      </article>
+  </div>
+</div>
+  </body>
+</html>
+
