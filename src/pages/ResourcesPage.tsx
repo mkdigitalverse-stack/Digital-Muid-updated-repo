@@ -59,8 +59,6 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
     studentResourcePurchases
   } = useApp();
 
-  const isAuthenticatedStudent = Boolean(currentUser && !isAdminAuthenticated);
-
   const [activeDownloadResource, setActiveDownloadResource] = useState<Resource | null>(null);
   const [activePaidCheckoutResource, setActivePaidCheckoutResource] = useState<Resource | null>(null);
   const [paidCheckoutName, setPaidCheckoutName] = useState('');
@@ -192,47 +190,16 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
       return;
     }
 
-    // Authenticated students bypass the public lead-capture form and directly access/deliver the FREE resource
-    if (isAuthenticatedStudent) {
-      setActiveDownloadResource(res);
-      setIsCompleted(true);
-      setFormError(null);
-      setDownloadError(null);
-      setIsDownloading(true);
-
-      try {
-        // Record download in CRM/history asynchronously without blocking
-        recordResourceDownload(
-          res.id,
-          currentUser?.email || '',
-          userProfile?.fullName || 'Student',
-          userProfile?.phone || 'Student Member',
-          userProfile?.title || 'Student'
-        ).catch((err) => {
-          console.warn('[ResourcesPage] Could not auto-record student download:', err);
-        });
-
-        const deliveryRes = await resourceService.deliverResource(res);
-        if (!deliveryRes.success) {
-          setDownloadError(deliveryRes.error || "We're unable to open this resource right now. Please try again.");
-          notify(deliveryRes.error || "Unable to open resource", "error");
-        } else {
-          notify(`Student Access: Delivering ${res.title || res.name || 'resource'}...`, "success");
-        }
-      } catch (err: any) {
-        console.error('[ResourcesPage] Error delivering resource to student:', err);
-        setDownloadError("We're unable to open this resource right now. Please try again.");
-      } finally {
-        setIsDownloading(false);
-      }
-      return;
-    }
-
-    // Anonymous visitors keep the existing lead-capture flow unchanged for FREE resources
+    // Both authenticated students and anonymous visitors must complete the lead-capture flow for FREE resources
     setActiveDownloadResource(res);
     setIsCompleted(false);
     setFormError(null);
     setDownloadError(null);
+    if (currentUser || userProfile) {
+      setName(userProfile?.fullName || currentUser?.user_metadata?.full_name || currentUser?.user_metadata?.name || '');
+      setEmail(currentUser?.email || '');
+      setMobile(userProfile?.phone || '');
+    }
   };
 
   // Handle direct navigation or props-passed resource selection
@@ -267,15 +234,21 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
       }
     } else {
       setActiveDownloadResource(res);
-      setIsCompleted(Boolean(currentUser && !isAdminAuthenticated));
+      setIsCompleted(false);
       setFormError(null);
       setDownloadError(null);
+      if (currentUser || userProfile) {
+        setName(userProfile?.fullName || currentUser?.user_metadata?.full_name || currentUser?.user_metadata?.name || '');
+        setEmail(currentUser?.email || '');
+        setMobile(userProfile?.phone || '');
+      }
     }
   }, [
     selectedResourceId,
     publishedResources,
     hasPurchasedResource,
     currentUser,
+    userProfile,
     isAdminAuthenticated,
     handleOpenPaidCheckout,
     handleDeliverPurchasedPaidResource
@@ -760,9 +733,7 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
                     >
                       <Download className="w-4 h-4" />
                       <span>
-                        {isAuthenticatedStudent
-                          ? (res.externalUrl ? '1-Click Student Access' : `Instant Download (${fileMeta})`)
-                          : (res.externalUrl ? 'Access Toolkit' : `Download Free (${fileMeta})`)}
+                        {res.externalUrl ? 'Access Toolkit' : `Download Free (${fileMeta})`}
                       </span>
                     </button>
                   )}
@@ -903,31 +874,21 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
                   </button>
                 </div>
               </div>
-            ) : isCompleted || isAuthenticatedStudent ? (
+            ) : isCompleted ? (
               <div className="text-center py-6 space-y-6">
                 <div className="w-16 h-16 rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto border border-emerald-200 shadow-xs">
                   <CheckCircle2 className="w-10 h-10" />
                 </div>
 
                 <div className="space-y-2">
-                  {isAuthenticatedStudent ? (
-                    <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider bg-emerald-50 text-emerald-700 border border-emerald-200 font-interface">
-                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Student Verified Access</span>
-                    </div>
-                  ) : null}
                   <h3 className="text-2xl font-display font-bold text-slate-900">
                     {activeDownloadResource.title || activeDownloadResource.name}
                   </h3>
                   <p className="text-slate-800 text-sm font-semibold">
-                    {isAuthenticatedStudent
-                      ? `Welcome, ${userProfile?.fullName?.split(' ')[0] || 'Student'}! Your toolkit is ready.`
-                      : "You're In! 🎉"}
+                    You're In! 🎉
                   </p>
                   <p className="text-slate-600 text-xs">
-                    {isAuthenticatedStudent
-                      ? 'Lead capture is bypassed for enrolled students. Click below to access your toolkit directly.'
-                      : 'Click below to access your free resource.'}
+                    Click below to access your free resource.
                   </p>
                 </div>
 
