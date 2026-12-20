@@ -22,14 +22,33 @@ import { findFrameworksForResource } from '../utils/frameworkRelationships';
  */
 export const isResourcePaid = (res: Resource | null | undefined): boolean => {
   if (!res) return false;
-  const isParentBundle = isParentBundleResource(res.id) || isParentBundleResource(res.slug);
-  const childMeta = findBundleChildMeta(res.id) || findBundleChildMeta(res.slug);
-  const rawAccessType = String((res as any).accessType ?? (res as any).access_type ?? '').trim().toLowerCase();
-  return rawAccessType === 'paid'
-    ? true
-    : rawAccessType === 'free'
-    ? Number((res as any).price || 0) > 0
-    : isParentBundle || Boolean(childMeta) || Number((res as any).price || 0) > 0;
+
+  const isParentBundle =
+    isParentBundleResource(res.id) ||
+    isParentBundleResource(res.slug);
+
+  const childMeta =
+    findBundleChildMeta(res.id) ||
+    findBundleChildMeta(res.slug);
+
+  // Parent bundles and bundle children must always be paid.
+  if (isParentBundle || Boolean(childMeta)) return true;
+
+  const rawAccessType = String(
+    (res as any).accessType ??
+    (res as any).access_type ??
+    ''
+  ).trim().toLowerCase();
+
+  const explicitPrice = Number((res as any).price || 0);
+
+  if (rawAccessType === 'paid') return true;
+
+  if (rawAccessType === 'free') {
+    return explicitPrice > 0;
+  }
+
+  return explicitPrice > 0;
 };
 
 interface ResourcesPageProps {
@@ -58,6 +77,8 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
     fetchStudentPayments,
     studentResourcePurchases
   } = useApp();
+
+  const isAuthenticatedStudent = Boolean(currentUser && !isAdminAuthenticated);
 
   const [activeDownloadResource, setActiveDownloadResource] = useState<Resource | null>(null);
   const [activePaidCheckoutResource, setActivePaidCheckoutResource] = useState<Resource | null>(null);
@@ -190,21 +211,32 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
       return;
     }
 
-    // Both authenticated students and anonymous visitors must complete the lead-capture flow for FREE resources
+    if (isAuthenticatedStudent) {
+      setDownloadingResourceId(res.id);
+      try {
+        const delivery = await resourceService.deliverResource(res);
+        if (delivery.success) {
+          notify(`Delivering ${res.title || res.name || 'resource'}...`, 'success');
+        } else {
+          notify(delivery.error || 'Unable to download resource. Please try again.', 'error');
+        }
+      } catch (err: any) {
+        notify(err?.message || 'Unable to download resource.', 'error');
+      } finally {
+        setDownloadingResourceId(null);
+      }
+      return;
+    }
+
+    // Anonymous visitors must complete the lead-capture flow for FREE resources
     setActiveDownloadResource(res);
     setIsCompleted(false);
     setFormError(null);
     setDownloadError(null);
+    setName('');
+    setEmail('');
+    setMobile('');
     setProfession('');
-    if (currentUser || userProfile) {
-      setName(userProfile?.fullName || currentUser?.user_metadata?.full_name || currentUser?.user_metadata?.name || '');
-      setEmail(currentUser?.email || '');
-      setMobile(userProfile?.phone || '');
-    } else {
-      setName('');
-      setEmail('');
-      setMobile('');
-    }
   };
 
   // Handle direct navigation or props-passed resource selection
@@ -237,21 +269,28 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
       } else {
         handleOpenPaidCheckout(res);
       }
+    } else if (isAuthenticatedStudent) {
+      setDownloadingResourceId(res.id);
+      resourceService.deliverResource(res).then((delivery) => {
+        if (delivery.success) {
+          notify(`Delivering ${res.title || res.name || 'resource'}...`, 'success');
+        } else {
+          notify(delivery.error || 'Unable to download resource. Please try again.', 'error');
+        }
+      }).catch((err: any) => {
+        notify(err?.message || 'Unable to download resource.', 'error');
+      }).finally(() => {
+        setDownloadingResourceId(null);
+      });
     } else {
       setActiveDownloadResource(res);
       setIsCompleted(false);
       setFormError(null);
       setDownloadError(null);
+      setName('');
+      setEmail('');
+      setMobile('');
       setProfession('');
-      if (currentUser || userProfile) {
-        setName(userProfile?.fullName || currentUser?.user_metadata?.full_name || currentUser?.user_metadata?.name || '');
-        setEmail(currentUser?.email || '');
-        setMobile(userProfile?.phone || '');
-      } else {
-        setName('');
-        setEmail('');
-        setMobile('');
-      }
     }
   }, [
     selectedResourceId,
@@ -259,6 +298,7 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
     hasPurchasedResource,
     currentUser,
     userProfile,
+    isAuthenticatedStudent,
     isAdminAuthenticated,
     handleOpenPaidCheckout,
     handleDeliverPurchasedPaidResource
