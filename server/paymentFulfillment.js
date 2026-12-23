@@ -278,6 +278,331 @@ export function classifyRpcExecutionFailure(err, expectedRpcName, migrationHint,
 // AUTHORITATIVE PAID RESOURCES CATALOG & PRICING
 // Guarantees authoritative fail-closed pricing even if DB schema cache lacks columns
 // ==============================================================================
+export const BUNDLE_RESOURCE_UUID = "2d50e5e3-711d-4461-a70d-0ed54dd29f17";
+export const BUNDLE_RESOURCE_SLUG = "meta-ads-campaign-planner-bundle";
+
+/**
+ * Explicit server-side compatibility allowlist for already-recorded historical ₹1
+ * promotional purchases of the Meta Ads Campaign Planner Bundle.
+ *
+ * Authorization requires an exact match of:
+ * - paymentId
+ * - orderId (configured inline or via the entry's orderIdEnv env var; fails closed if unset)
+ * - canonical bundle resourceId
+ * - owner userId
+ * - currency ("INR")
+ * - amountPaise (100)
+ * - captured payment / active purchase status and unrefunded state
+ *
+ * New or unrelated ₹1 transactions are strictly rejected.
+ */
+export const AUTHORIZED_HISTORICAL_BUNDLE_PROMO_PAYMENTS = Object.freeze({
+  pay_TvIaF7lBajQqS2: Object.freeze({
+    paymentId: "pay_TvIaF7lBajQqS2",
+    orderId: "order_TvIa7bFk8diZtk",
+    orderIdEnv: "HISTORICAL_BUNDLE_ORDER_ID_PAY_TVIAF7LBAJQQS2",
+    resourceId: BUNDLE_RESOURCE_UUID,
+    amountPaise: 100,
+    currency: "INR",
+    userId: "eb31b478-7f46-42b9-a6b7-861bb974cf04"
+  }),
+  pay_TtGrshgFXL5We7: Object.freeze({
+    paymentId: "pay_TtGrshgFXL5We7",
+    orderId: "order_TtGrWbg8gyMdFv",
+    orderIdEnv: "HISTORICAL_BUNDLE_ORDER_ID_PAY_TTGRSHGFXL5WE7",
+    resourceId: BUNDLE_RESOURCE_UUID,
+    amountPaise: 100,
+    currency: "INR",
+    userId: "c7dc1a9c-3ce5-4aca-96c0-a3641b85de16"
+  })
+});
+
+function resolveHistoricalPromoOrderId(entry) {
+  if (!entry || typeof entry !== "object") return "";
+  if (typeof entry.orderId === "string" && entry.orderId.trim()) {
+    return entry.orderId.trim();
+  }
+  if (typeof entry.orderIdEnv === "string" && entry.orderIdEnv.trim()) {
+    const fromEnv = process.env[entry.orderIdEnv.trim()];
+    if (typeof fromEnv === "string" && fromEnv.trim()) {
+      return fromEnv.trim();
+    }
+  }
+  return "";
+}
+
+export function isBundleResourceIdentifier(idOrSlug, resourceRecord = null) {
+  const clean = String(idOrSlug || "").trim();
+  return (
+    clean === BUNDLE_RESOURCE_UUID ||
+    clean === BUNDLE_RESOURCE_SLUG ||
+    resourceRecord?.id === BUNDLE_RESOURCE_UUID ||
+    resourceRecord?.slug === BUNDLE_RESOURCE_SLUG
+  );
+}
+
+export function isAuthorizedHistoricalBundlePromoPayment({
+  resourceId,
+  resourceRecord = null,
+  paymentId = null,
+  orderId = null,
+  userId = null,
+  currency = null,
+  amountPaise = 100,
+  paymentStatus = undefined,
+  purchaseStatus = undefined,
+  isRefunded = false,
+  historicalAllowlist = AUTHORIZED_HISTORICAL_BUNDLE_PROMO_PAYMENTS
+} = {}) {
+  if (isRefunded === true) {
+    return false;
+  }
+
+  if (!isBundleResourceIdentifier(resourceId, resourceRecord)) {
+    return false;
+  }
+
+  const cleanResourceId = String(resourceId || "").trim();
+  if (cleanResourceId && cleanResourceId !== BUNDLE_RESOURCE_UUID && cleanResourceId !== BUNDLE_RESOURCE_SLUG) {
+    return false;
+  }
+
+  const cleanCurrency = String(currency || "").trim().toUpperCase();
+  if (cleanCurrency !== "INR") {
+    return false;
+  }
+
+  const cleanPaymentId = String(paymentId || "").trim();
+  if (!cleanPaymentId || !historicalAllowlist || typeof historicalAllowlist !== "object") {
+    return false;
+  }
+
+  const entry = Object.prototype.hasOwnProperty.call(historicalAllowlist, cleanPaymentId)
+    ? historicalAllowlist[cleanPaymentId]
+    : null;
+  if (
+    !entry ||
+    entry.resourceId !== BUNDLE_RESOURCE_UUID ||
+    entry.amountPaise !== 100 ||
+    String(entry.currency || "INR").trim().toUpperCase() !== "INR"
+  ) {
+    return false;
+  }
+
+  const parsedAmountPaise = Number(amountPaise);
+  if (!Number.isSafeInteger(parsedAmountPaise) || parsedAmountPaise !== entry.amountPaise) {
+    return false;
+  }
+
+  // Exact Razorpay order ID binding — fail closed when unconfigured, missing, or mismatched.
+  const expectedOrderId = resolveHistoricalPromoOrderId(entry);
+  const cleanOrderId = String(orderId || "").trim();
+  if (!expectedOrderId || !cleanOrderId || cleanOrderId !== expectedOrderId) {
+    return false;
+  }
+
+  const cleanUserId = String(userId || "").trim();
+  if (!entry.userId || !cleanUserId || cleanUserId !== entry.userId) {
+    return false;
+  }
+
+  const hasPaymentStatus = paymentStatus !== undefined && paymentStatus !== null;
+  const hasPurchaseStatus = purchaseStatus !== undefined && purchaseStatus !== null;
+  if (!hasPaymentStatus && !hasPurchaseStatus) {
+    return false;
+  }
+  if (hasPaymentStatus && String(paymentStatus).trim().toLowerCase() !== "captured") {
+    return false;
+  }
+  if (hasPurchaseStatus && String(purchaseStatus).trim().toLowerCase() !== "active") {
+    return false;
+  }
+
+  return true;
+}
+
+export function getAllowedResourcePaise(
+  pricing,
+  idOrSlug,
+  resourceRecord = null,
+  {
+    paymentId = null,
+    orderId = null,
+    userId = null,
+    currency = "INR",
+    paymentStatus = undefined,
+    purchaseStatus = undefined,
+    isRefunded = false,
+    historicalAllowlist = AUTHORIZED_HISTORICAL_BUNDLE_PROMO_PAYMENTS
+  } = {}
+) {
+  const basePaise = toPaiseStrict(pricing?.price);
+  if (
+    !basePaise ||
+    pricing?.accessType !== "paid" ||
+    String(pricing?.currency || "").trim().toUpperCase() !== "INR"
+  ) {
+    return [];
+  }
+
+  const isBundle = isBundleResourceIdentifier(idOrSlug, resourceRecord);
+  const isEligibleHistoricalPromo =
+    isBundle &&
+    isAuthorizedHistoricalBundlePromoPayment({
+      resourceId: idOrSlug,
+      resourceRecord,
+      paymentId,
+      orderId,
+      userId,
+      currency,
+      amountPaise: 100,
+      paymentStatus,
+      purchaseStatus,
+      isRefunded,
+      historicalAllowlist
+    });
+
+  // Never permit unlimited future ₹1 bundle transactions even if DB price is still ₹1.
+  if (isBundle && basePaise === 100 && !isEligibleHistoricalPromo) {
+    return [29900];
+  }
+
+  const allowed = [basePaise];
+  if (isEligibleHistoricalPromo && !allowed.includes(100)) {
+    allowed.push(100);
+  }
+  return allowed;
+}
+
+/**
+ * Single shared paid-resource authorization rule across all payment, recovery,
+ * status, download, bundle-access, and fulfillment paths.
+ *
+ * - Rejects generic positive amounts (`amount > 0`).
+ * - Requires exact current authoritative INR price (integer paise) for all non-allowlisted transactions.
+ * - Allows ₹1 (100 paise) only for explicitly allowlisted historical bundle purchases matching
+ *   exact paymentId, orderId, canonical bundle resourceId, userId, INR currency,
+ *   captured/active status, and unrefunded state.
+ */
+export function authorizePaidResourceTransaction({
+  resourceId,
+  resourceRecord = null,
+  pricing = null,
+  expectedPaise = null,
+  amountPaise = null,
+  amount = null,
+  currency = null,
+  paymentId = null,
+  orderId = null,
+  userId = null,
+  paymentStatus = undefined,
+  purchaseStatus = undefined,
+  orderAmountPaise = undefined,
+  orderCurrency = undefined,
+  isRefunded = false,
+  historicalAllowlist = AUTHORIZED_HISTORICAL_BUNDLE_PROMO_PAYMENTS
+} = {}) {
+  if (isRefunded === true) {
+    return { authorized: false, reason: "TRANSACTION_REVOKED", allowedPaise: [] };
+  }
+
+  const effectiveCurrency = String(currency ?? "").trim().toUpperCase();
+  if (effectiveCurrency !== "INR") {
+    return { authorized: false, reason: "INVALID_CURRENCY", allowedPaise: [] };
+  }
+
+  if (orderCurrency !== undefined && orderCurrency !== null) {
+    if (String(orderCurrency).trim().toUpperCase() !== "INR") {
+      return { authorized: false, reason: "ORDER_CURRENCY_MISMATCH", allowedPaise: [] };
+    }
+  }
+
+  const effectivePricing =
+    pricing ||
+    (expectedPaise !== null && expectedPaise !== undefined && Number.isSafeInteger(Number(expectedPaise)) && Number(expectedPaise) > 0
+      ? { accessType: "paid", price: Number(expectedPaise) / 100, currency: "INR" }
+      : null);
+
+  if (
+    !effectivePricing ||
+    effectivePricing.accessType !== "paid" ||
+    String(effectivePricing.currency || "").trim().toUpperCase() !== "INR"
+  ) {
+    return { authorized: false, reason: "INVALID_RESOURCE_PRICING", allowedPaise: [] };
+  }
+
+  const hasPaymentStatus = paymentStatus !== undefined && paymentStatus !== null;
+  const hasPurchaseStatus = purchaseStatus !== undefined && purchaseStatus !== null;
+  if (!hasPaymentStatus && !hasPurchaseStatus) {
+    return { authorized: false, reason: "MISSING_STATUS", allowedPaise: [] };
+  }
+  if (hasPaymentStatus && String(paymentStatus).trim().toLowerCase() !== "captured") {
+    return { authorized: false, reason: "PAYMENT_NOT_CAPTURED", allowedPaise: [] };
+  }
+  if (hasPurchaseStatus && String(purchaseStatus).trim().toLowerCase() !== "active") {
+    return { authorized: false, reason: "PURCHASE_NOT_ACTIVE", allowedPaise: [] };
+  }
+
+  const parsedAmountPaise =
+    amountPaise !== null && amountPaise !== undefined
+      ? Number(amountPaise)
+      : toPaiseStrict(amount);
+
+  if (!Number.isSafeInteger(parsedAmountPaise) || parsedAmountPaise <= 0) {
+    return { authorized: false, reason: "INVALID_AMOUNT", allowedPaise: [] };
+  }
+
+  if (orderAmountPaise !== undefined && orderAmountPaise !== null) {
+    const parsedOrderPaise = Number(orderAmountPaise);
+    if (!Number.isSafeInteger(parsedOrderPaise) || parsedOrderPaise !== parsedAmountPaise) {
+      return { authorized: false, reason: "ORDER_AMOUNT_MISMATCH", allowedPaise: [] };
+    }
+  }
+
+  const basePaise =
+    expectedPaise !== null && expectedPaise !== undefined
+      ? Number(expectedPaise)
+      : toPaiseStrict(effectivePricing.price);
+  if (!Number.isSafeInteger(basePaise) || basePaise <= 0) {
+    return { authorized: false, reason: "INVALID_RESOURCE_PRICING", allowedPaise: [] };
+  }
+
+  const isBundle = isBundleResourceIdentifier(resourceId, resourceRecord);
+  const isHistoricalPromo =
+    isBundle &&
+    isAuthorizedHistoricalBundlePromoPayment({
+      resourceId,
+      resourceRecord,
+      paymentId,
+      orderId,
+      userId,
+      currency: effectiveCurrency,
+      amountPaise: parsedAmountPaise,
+      paymentStatus,
+      purchaseStatus,
+      isRefunded,
+      historicalAllowlist
+    });
+
+  const regularPaise = isBundle && basePaise === 100 ? 29900 : basePaise;
+  const allowedPaise = [regularPaise];
+  if (isHistoricalPromo && !allowedPaise.includes(100)) {
+    allowedPaise.push(100);
+  }
+
+  if (!allowedPaise.includes(parsedAmountPaise)) {
+    return { authorized: false, reason: "AMOUNT_MISMATCH", allowedPaise };
+  }
+
+  return {
+    authorized: true,
+    isHistoricalPromo,
+    amountPaise: parsedAmountPaise,
+    allowedPaise,
+    reason: isHistoricalPromo ? "AUTHORIZED_HISTORICAL_PROMO" : "AUTHORIZED_EXACT_PRICE"
+  };
+}
+
 export const AUTHORITATIVE_PAID_RESOURCES = {
   // Bundle (All 4 tools)
   "2d50e5e3-711d-4461-a70d-0ed54dd29f17": { price: 299, accessType: "paid", currency: "INR" },
@@ -1348,11 +1673,23 @@ export async function fulfillResourcePurchase({
     }
 
     const pricing = getAuthoritativeResourcePricing(canonicalResourceId, resourceRecord);
-    const authoritativeAmountInPaise = toPaiseStrict(pricing.price);
+    const resolvedUserId = providedUserId; // Never mutate guest user_id: null into arbitrary auth users during fulfillment
+    const authDecision = authorizePaidResourceTransaction({
+      resourceId: canonicalResourceId,
+      resourceRecord,
+      pricing,
+      amountPaise: providedAmountInPaise,
+      currency: finalCurrency,
+      paymentId: cleanPaymentId,
+      orderId: cleanOrderId,
+      userId: resolvedUserId,
+      paymentStatus: "captured"
+    });
+
     if (
       pricing.accessType !== "paid" ||
-      !authoritativeAmountInPaise ||
-      String(pricing.currency || "").toUpperCase() !== "INR"
+      String(pricing.currency || "").toUpperCase() !== "INR" ||
+      authDecision.reason === "INVALID_RESOURCE_PRICING"
     ) {
       return {
         success: false,
@@ -1362,18 +1699,19 @@ export async function fulfillResourcePurchase({
       };
     }
 
-    const authoritativeAmount = authoritativeAmountInPaise / 100;
-    if (providedAmountInPaise !== authoritativeAmountInPaise) {
+    if (!authDecision.authorized) {
+      const expectedPaise = authDecision.allowedPaise?.[0] || toPaiseStrict(pricing.price) || 0;
       return {
         success: false,
         fulfilled: false,
         code: "AMOUNT_MISMATCH",
-        error: `Amount mismatch: expected ₹${authoritativeAmount} INR (${authoritativeAmountInPaise} paise), received ${providedAmountInPaise} paise.`
+        error: `Amount mismatch: expected ₹${expectedPaise / 100} INR (${expectedPaise} paise), received ${providedAmountInPaise} paise.`
       };
     }
 
+    const authoritativeAmount = authDecision.amountPaise / 100;
+
     const effectiveResourceTitle = resourceTitle || resourceRecord.title || resourceRecord.name || "Digital Resource Toolkit";
-    const resolvedUserId = providedUserId; // Never mutate guest user_id: null into arbitrary auth users during fulfillment
 
     const normalizedCustomerEmail = customerEmail ? String(customerEmail).trim().toLowerCase() : null;
     const cleanedCustomerName = customerName ? String(customerName).trim() : null;
