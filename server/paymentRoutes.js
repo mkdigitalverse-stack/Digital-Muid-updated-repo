@@ -23,6 +23,8 @@ import { handleRazorpayWebhook } from "./paymentWebhook.js";
 import {
   AUTHORITATIVE_PAID_RESOURCES,
   getAuthoritativeResourcePricing,
+  getAllowedResourcePaise,
+  authorizePaidResourceTransaction,
   calculateAuthoritativeCoursePrice,
   fulfillCourseEnrollment,
   fulfillConsultationPayment,
@@ -2513,7 +2515,8 @@ router.post("/create-resource-order", async (req, res) => {
     // 2. Validate access type & price strictly from authoritative server sources (never req.body)
     const pricing = getAuthoritativeResourcePricing(cleanResourceId, resourceRecord);
     const currency = String(pricing.currency || "").trim().toUpperCase();
-    const amountInPaise = toPaiseStrict(pricing.price);
+    const allowedOrderPaise = getAllowedResourcePaise(pricing, resourceRecord.id, resourceRecord);
+    const amountInPaise = allowedOrderPaise[0] || null;
     if (pricing.accessType !== "paid" || !amountInPaise || currency !== "INR") {
       return res.status(400).json({
         success: false,
@@ -2787,9 +2790,9 @@ router.post("/verify-resource-payment", async (req, res) => {
     }
 
     const pricing = getAuthoritativeResourcePricing(cleanResourceId, resourceRecord);
-    const expectedAmountInPaise = toPaiseStrict(pricing.price);
     const expectedCurrency = String(pricing.currency || "").trim().toUpperCase();
-    if (pricing.accessType !== "paid" || !expectedAmountInPaise || expectedCurrency !== "INR") {
+    const baseExpectedPaise = toPaiseStrict(pricing.price);
+    if (pricing.accessType !== "paid" || !baseExpectedPaise || expectedCurrency !== "INR") {
       return res.status(400).json({
         success: false,
         verified: false,
@@ -2797,9 +2800,6 @@ router.post("/verify-resource-payment", async (req, res) => {
         error: "Resource is not an eligible paid INR product."
       });
     }
-
-    const amount = expectedAmountInPaise / 100;
-    const currency = expectedCurrency;
 
     // 2b. Authoritative Razorpay gateway reconciliation (FAIL CLOSED if client unavailable)
     const razorpay = getRazorpayClient();
@@ -2839,7 +2839,7 @@ router.post("/verify-resource-payment", async (req, res) => {
       });
     }
 
-    if (!isGatewayPaymentCapturedAndUnrefunded(rzpPayment, expectedAmountInPaise)) {
+    if (!isGatewayPaymentCapturedAndUnrefunded(rzpPayment)) {
       console.warn(`[Resource Verification] Rejected uncaptured/refunded payment: status=${rzpPayment?.status}, amount_refunded=${rzpPayment?.amount_refunded ?? 0}`);
       return res.status(400).json({
         success: false,
@@ -2859,24 +2859,10 @@ router.post("/verify-resource-payment", async (req, res) => {
       });
     }
 
-    const rzpPayAmountPaise = Number(rzpPayment.amount);
-    const rzpOrdAmountPaise = Number(rzpOrder.amount);
     if (
-      !Number.isSafeInteger(rzpPayAmountPaise) ||
-      !Number.isSafeInteger(rzpOrdAmountPaise) ||
-      rzpPayAmountPaise !== expectedAmountInPaise ||
-      rzpOrdAmountPaise !== expectedAmountInPaise
+      String(rzpPayment.currency || "").trim().toUpperCase() !== expectedCurrency ||
+      String(rzpOrder.currency || "").trim().toUpperCase() !== expectedCurrency
     ) {
-      console.warn(`[Resource Verification] Amount mismatch: paid=${rzpPayment.amount}, order=${rzpOrder.amount}, expected=${expectedAmountInPaise}`);
-      return res.status(400).json({
-        success: false,
-        verified: false,
-        fulfilled: false,
-        error: "Payment amount does not match authoritative resource price."
-      });
-    }
-
-    if ((rzpPayment.currency || "").toUpperCase() !== expectedCurrency || (rzpOrder.currency || "").toUpperCase() !== expectedCurrency) {
       console.warn(`[Resource Verification] Currency mismatch: paid=${rzpPayment.currency}, order=${rzpOrder.currency}, expected=${expectedCurrency}`);
       return res.status(400).json({
         success: false,
@@ -2953,6 +2939,47 @@ router.post("/verify-resource-payment", async (req, res) => {
       : isAdminCaller
       ? null
       : (authenticatedUser?.id || null);
+
+    const rzpPayAmountPaise = Number(rzpPayment.amount);
+    const rzpOrdAmountPaise = Number(rzpOrder.amount);
+    const isUnrefundedForAmount =
+      Number.isSafeInteger(rzpPayAmountPaise) &&
+      isGatewayPaymentCapturedAndUnrefunded(rzpPayment, rzpPayAmountPaise);
+    const authDecision = authorizePaidResourceTransaction({
+      resourceId: resourceRecord.id,
+      resourceRecord,
+      pricing,
+      amountPaise: rzpPayAmountPaise,
+      currency: rzpPayment.currency,
+      orderAmountPaise: rzpOrdAmountPaise,
+      orderCurrency: rzpOrder.currency,
+      paymentId: cleanPaymentId,
+      orderId: cleanOrderId,
+      userId: attributedUserId,
+      paymentStatus: rzpPayment.status,
+      isRefunded: !isUnrefundedForAmount
+    });
+    if (!authDecision.authorized) {
+      if (authDecision.reason === "TRANSACTION_REVOKED" || authDecision.reason === "PAYMENT_NOT_CAPTURED") {
+        console.warn(`[Resource Verification] Rejected uncaptured/refunded payment for verified amount ${rzpPayAmountPaise}: amount_refunded=${rzpPayment?.amount_refunded ?? 0}`);
+        return res.status(400).json({
+          success: false,
+          verified: false,
+          fulfilled: false,
+          error: "Only captured unrefunded payments can unlock resources."
+        });
+      }
+      console.warn(`[Resource Verification] Amount/authorization mismatch: paid=${rzpPayment.amount}, order=${rzpOrder.amount}, reason=${authDecision.reason}, allowed=[${(authDecision.allowedPaise || []).join(",")}]`);
+      return res.status(400).json({
+        success: false,
+        verified: false,
+        fulfilled: false,
+        error: "Payment amount does not match authoritative resource price."
+      });
+    }
+
+    const amount = authDecision.amountPaise / 100;
+    const currency = expectedCurrency;
 
     const buyerEmail = String(
       customerDetails?.email ||
@@ -3176,7 +3203,8 @@ router.post("/recover-lead", async (req, res) => {
     }
 
     const pricing = getAuthoritativeResourcePricing(cleanResourceId, resourceRecord);
-    const expectedAmountInPaise = toPaiseStrict(pricing.price);
+    const catalogPaiseList = getAllowedResourcePaise(pricing, resourceRecord.id, resourceRecord);
+    const expectedAmountInPaise = catalogPaiseList[0] || null;
     if (pricing.accessType !== "paid" || !expectedAmountInPaise || String(pricing.currency || "").toUpperCase() !== "INR") {
       return res.status(400).json({
         success: false,
@@ -3187,6 +3215,7 @@ router.post("/recover-lead", async (req, res) => {
     }
 
     const authoritativePrice = expectedAmountInPaise / 100;
+    let verifiedLeadAmount = authoritativePrice;
     const canonicalResourceId = String(resourceRecord.id || "").trim();
     const allowedResourceIdentifiers = [
       canonicalResourceId,
@@ -3244,19 +3273,68 @@ router.post("/recover-lead", async (req, res) => {
       }
     }
 
-    if (!ownershipDenied) {
-      if (purchase && toPaiseStrict(purchase.amount) === expectedAmountInPaise) {
-        paymentVerified = true;
-        dbPurchase = purchase;
+    let txRevoked = false;
+    if (!ownershipDenied && (purchase || payment)) {
+      txRevoked = await isResourceTransactionRevoked(dbClient, payment, purchase, cleanPaymentId);
+    }
+
+    if (!ownershipDenied && !txRevoked) {
+      if (purchase) {
+        const purAuth = authorizePaidResourceTransaction({
+          resourceId: purchase.resource_id,
+          resourceRecord,
+          pricing,
+          expectedPaise: expectedAmountInPaise,
+          amount: purchase.amount,
+          currency: purchase.currency,
+          paymentId: purchase.razorpay_payment_id,
+          orderId: purchase.razorpay_order_id,
+          userId: purchase.user_id || null,
+          purchaseStatus: purchase.status,
+          paymentStatus: payment ? payment.status : undefined,
+          isRefunded: txRevoked
+        });
+        if (
+          purchase.razorpay_payment_id === cleanPaymentId &&
+          purchase.razorpay_order_id === cleanOrderId &&
+          purchase.resource_id === canonicalResourceId &&
+          purAuth.authorized
+        ) {
+          paymentVerified = true;
+          dbPurchase = purchase;
+          verifiedLeadAmount = purAuth.amountPaise / 100;
+        }
       }
-      if (payment && toPaiseStrict(payment.amount) === expectedAmountInPaise) {
-        paymentVerified = true;
-        dbPayment = payment;
+      if (!paymentVerified && payment) {
+        const payAuth = authorizePaidResourceTransaction({
+          resourceId: payment.item_id,
+          resourceRecord,
+          pricing,
+          expectedPaise: expectedAmountInPaise,
+          amount: payment.amount,
+          currency: payment.currency,
+          paymentId: payment.razorpay_payment_id,
+          orderId: payment.razorpay_order_id,
+          userId: payment.user_id || null,
+          paymentStatus: payment.status,
+          purchaseStatus: purchase ? purchase.status : undefined,
+          isRefunded: txRevoked
+        });
+        if (
+          payment.razorpay_payment_id === cleanPaymentId &&
+          payment.razorpay_order_id === cleanOrderId &&
+          payment.item_id === canonicalResourceId &&
+          payAuth.authorized
+        ) {
+          paymentVerified = true;
+          dbPayment = payment;
+          verifiedLeadAmount = payAuth.amountPaise / 100;
+        }
       }
     }
 
-    // If not verified in database (and ownership not already denied), check authoritative gateway metadata
-    if (!paymentVerified && !ownershipDenied && razorpay) {
+    // If not verified in database (and ownership/revocation not already triggered), check authoritative gateway metadata
+    if (!paymentVerified && !ownershipDenied && !txRevoked && razorpay) {
       try {
         const [rzpPayment, rzpOrder] = await Promise.all([
           razorpay.payments.fetch(cleanPaymentId),
@@ -3278,19 +3356,32 @@ router.post("/recover-lead", async (req, res) => {
           if (
             rzpPayment &&
             rzpOrder &&
-            isGatewayPaymentCapturedAndUnrefunded(rzpPayment, expectedAmountInPaise) &&
             rzpPayment.order_id === cleanOrderId &&
             rzpOrder.id === cleanOrderId &&
-            String(rzpPayment.currency || "").toUpperCase() === "INR" &&
-            String(rzpOrder.currency || "").toUpperCase() === "INR" &&
-            Number.isSafeInteger(Number(rzpPayment.amount)) &&
-            Number.isSafeInteger(Number(rzpOrder.amount)) &&
-            Number(rzpPayment.amount) === expectedAmountInPaise &&
-            Number(rzpOrder.amount) === expectedAmountInPaise &&
             String(notes.itemType || "").trim().toLowerCase() === "resource" &&
             allowedResourceIdentifiers.includes(noteResourceId)
           ) {
-            paymentVerified = true;
+            const rzpPayPaise = Number(rzpPayment.amount);
+            const rzpOrdPaise = Number(rzpOrder.amount);
+            const gwAuth = authorizePaidResourceTransaction({
+              resourceId: canonicalResourceId,
+              resourceRecord,
+              pricing,
+              expectedPaise: expectedAmountInPaise,
+              amountPaise: rzpPayPaise,
+              currency: rzpPayment.currency,
+              orderAmountPaise: rzpOrdPaise,
+              orderCurrency: rzpOrder.currency,
+              paymentId: cleanPaymentId,
+              orderId: cleanOrderId,
+              userId: noteUserId || null,
+              paymentStatus: rzpPayment.status,
+              isRefunded: !Number.isSafeInteger(rzpPayPaise) || !isGatewayPaymentCapturedAndUnrefunded(rzpPayment, rzpPayPaise)
+            });
+            if (gwAuth.authorized) {
+              paymentVerified = true;
+              verifiedLeadAmount = gwAuth.amountPaise / 100;
+            }
           }
         }
       } catch (gatewayErr) {
@@ -3366,8 +3457,8 @@ router.post("/recover-lead", async (req, res) => {
 
     const newLeadId = crypto.randomUUID();
     const notesContent = profession
-      ? `Paid ₹${authoritativePrice}. Order: ${cleanOrderId}, Payment: ${cleanPaymentId}. Profession: ${profession}. Recovered lead synchronization.`
-      : `Paid ₹${authoritativePrice}. Order: ${cleanOrderId}, Payment: ${cleanPaymentId}. Recovered lead synchronization.`;
+      ? `Paid ₹${verifiedLeadAmount}. Order: ${cleanOrderId}, Payment: ${cleanPaymentId}. Profession: ${profession}. Recovered lead synchronization.`
+      : `Paid ₹${verifiedLeadAmount}. Order: ${cleanOrderId}, Payment: ${cleanPaymentId}. Recovered lead synchronization.`;
 
     if (dbClient && (leadEmail || leadName)) {
       const { data: insertedLead, error: insertError } = await dbClient
@@ -3381,7 +3472,7 @@ router.post("/recover-lead", async (req, res) => {
           interest: `Purchased: ${resourceTitle}`,
           notes: notesContent,
           status: "Converted",
-          amount: authoritativePrice,
+          amount: verifiedLeadAmount,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
         })
@@ -3624,7 +3715,7 @@ async function resolveResourceAccessAuthoritative(
         allAllowedIds: getAllowedResourceIdsForAuthorization(resourceRecord)
       };
     }
-    const targetPaise = toPaiseStrict(pricing.price);
+    const targetPaise = getAllowedResourcePaise(pricing, targetId, resourceRecord)[0] || null;
     if (pricing.accessType === "paid" && String(pricing.currency || "").toUpperCase() === "INR" && targetPaise) {
       expectedPaiseById.set(targetId, targetPaise);
     }
@@ -3658,7 +3749,7 @@ async function resolveResourceAccessAuthoritative(
       const bStatus = String(bundleRow.status || "").trim().toLowerCase();
       if (bStatus === "published") {
         const bPricing = getAuthoritativeResourcePricing(BUNDLE_RESOURCE_ID, bundleRow);
-        const bPaise = toPaiseStrict(bPricing.price);
+        const bPaise = getAllowedResourcePaise(bPricing, BUNDLE_RESOURCE_ID, bundleRow)[0] || null;
         if (bPricing.accessType === "paid" && String(bPricing.currency || "").toUpperCase() === "INR" && bPaise) {
           expectedPaiseById.set(BUNDLE_RESOURCE_ID, bPaise);
         }
@@ -3898,14 +3989,30 @@ router.get("/verify-purchase-status", async (req, res) => {
       }
 
       if (!ownershipDenied && !txRevoked) {
-        if (purchaseRecord && String(purchaseRecord.status || "").trim().toLowerCase() === "active") {
+        if (purchaseRecord) {
           const purResId = String(purchaseRecord.resource_id || "").trim();
           const hasUserOwner = Boolean(purchaseRecord.user_id && String(purchaseRecord.user_id).trim());
           const expectedPaise = hasUserOwner
             ? combinedPaiseMap.get(purResId)
             : accessSpec.expectedPaiseById.get(purResId);
-          const actualPaise = toPaiseStrict(purchaseRecord.amount);
-          if (expectedPaise && actualPaise === expectedPaise) {
+          const purAuth = authorizePaidResourceTransaction({
+            resourceId: purResId,
+            resourceRecord: purResId === BUNDLE_RESOURCE_ID ? null : resourceRecord,
+            expectedPaise,
+            amount: purchaseRecord.amount,
+            currency: purchaseRecord.currency,
+            paymentId: purchaseRecord.razorpay_payment_id,
+            orderId: purchaseRecord.razorpay_order_id,
+            userId: purchaseRecord.user_id || null,
+            purchaseStatus: purchaseRecord.status,
+            paymentStatus: paymentRecord ? paymentRecord.status : undefined,
+            isRefunded: txRevoked
+          });
+          if (
+            purchaseRecord.razorpay_payment_id === cleanPaymentId &&
+            purchaseRecord.razorpay_order_id === cleanOrderId &&
+            purAuth.authorized
+          ) {
             if (!hasUserOwner && !isAdminCaller) {
               const guestAuth = authorizeGuestResourceTransaction({
                 req,
@@ -3927,21 +4034,37 @@ router.get("/verify-purchase-status", async (req, res) => {
                 resourceId: resolvedResId,
                 orderId: cleanOrderId,
                 paymentId: cleanPaymentId,
-                amount: actualPaise / 100,
+                amount: purAuth.amountPaise / 100,
                 currency: "INR"
               });
             }
           }
         }
 
-        if (!guestAuthError && paymentRecord && String(paymentRecord.status || "").trim().toLowerCase() === "captured") {
+        if (!guestAuthError && paymentRecord) {
           const payResId = String(paymentRecord.item_id || "").trim();
           const hasUserOwner = Boolean(paymentRecord.user_id && String(paymentRecord.user_id).trim());
           const expectedPaise = hasUserOwner
             ? combinedPaiseMap.get(payResId)
             : accessSpec.expectedPaiseById.get(payResId);
-          const actualPaise = toPaiseStrict(paymentRecord.amount);
-          if (expectedPaise && actualPaise === expectedPaise) {
+          const payAuth = authorizePaidResourceTransaction({
+            resourceId: payResId,
+            resourceRecord: payResId === BUNDLE_RESOURCE_ID ? null : resourceRecord,
+            expectedPaise,
+            amount: paymentRecord.amount,
+            currency: paymentRecord.currency,
+            paymentId: paymentRecord.razorpay_payment_id,
+            orderId: paymentRecord.razorpay_order_id,
+            userId: paymentRecord.user_id || null,
+            paymentStatus: paymentRecord.status,
+            purchaseStatus: purchaseRecord ? purchaseRecord.status : undefined,
+            isRefunded: txRevoked
+          });
+          if (
+            paymentRecord.razorpay_payment_id === cleanPaymentId &&
+            paymentRecord.razorpay_order_id === cleanOrderId &&
+            payAuth.authorized
+          ) {
             if (!hasUserOwner && !isAdminCaller) {
               const guestAuth = authorizeGuestResourceTransaction({
                 req,
@@ -3963,7 +4086,7 @@ router.get("/verify-purchase-status", async (req, res) => {
                 resourceId: resolvedResId,
                 orderId: cleanOrderId,
                 paymentId: cleanPaymentId,
-                amount: actualPaise / 100,
+                amount: payAuth.amountPaise / 100,
                 currency: "INR"
               });
             }
@@ -4027,11 +4150,26 @@ router.get("/verify-purchase-status", async (req, res) => {
               ownershipDenied = true;
             } else {
               if (!ownership.isGuest) isUserOwnedRecord = true;
-              if (
-                orderItemType === "resource" &&
-                exactExpectedPaise &&
-                Number(rzpPayment.amount) === exactExpectedPaise
-              ) {
+              const rzpPayPaise = Number(rzpPayment.amount);
+              const rzpOrdPaise = Number(rzpOrder.amount);
+              const gwAuth = matchedCanonicalResId && exactExpectedPaise && orderItemType === "resource"
+                ? authorizePaidResourceTransaction({
+                    resourceId: matchedCanonicalResId,
+                    resourceRecord: matchedCanonicalResId === BUNDLE_RESOURCE_ID ? null : resourceRecord,
+                    expectedPaise: exactExpectedPaise,
+                    amountPaise: rzpPayPaise,
+                    currency: rzpPayment.currency,
+                    orderAmountPaise: rzpOrdPaise,
+                    orderCurrency: rzpOrder.currency,
+                    paymentId: cleanPaymentId,
+                    orderId: cleanOrderId,
+                    userId: String(orderNotes.userId || "").trim() || null,
+                    paymentStatus: rzpPayment.status,
+                    purchaseStatus: purchaseRecord ? purchaseRecord.status : undefined,
+                    isRefunded: !Number.isSafeInteger(rzpPayPaise) || !isGatewayPaymentCapturedAndUnrefunded(rzpPayment, rzpPayPaise)
+                  })
+                : { authorized: false };
+              if (gwAuth.authorized) {
                 if (ownership.isGuest && !isAdminCaller) {
                   const guestAuth = authorizeGuestResourceTransaction({
                     req,
@@ -4055,7 +4193,7 @@ router.get("/verify-purchase-status", async (req, res) => {
                     resourceId: resolvedResId,
                     orderId: cleanOrderId,
                     paymentId: cleanPaymentId,
-                    amount: Number(rzpPayment.amount) / 100,
+                    amount: gwAuth.amountPaise / 100,
                     currency: "INR"
                   });
                 }
@@ -4132,13 +4270,13 @@ router.get("/verify-purchase-status", async (req, res) => {
         const [{ data: userPurchases }, { data: userPayments }] = await Promise.all([
           supabaseServer
             .from("resource_purchases")
-            .select("id, status, amount, currency, razorpay_order_id, razorpay_payment_id, resource_id")
+            .select("id, user_id, status, amount, currency, razorpay_order_id, razorpay_payment_id, resource_id")
             .eq("user_id", authenticatedUser.id)
             .in("resource_id", accessSpec.allAllowedIds)
             .eq("currency", "INR"),
           supabaseServer
             .from("payments")
-            .select("id, status, refund_amount, amount, currency, razorpay_order_id, razorpay_payment_id, item_id")
+            .select("id, user_id, status, refund_amount, amount, currency, razorpay_order_id, razorpay_payment_id, item_id")
             .eq("user_id", authenticatedUser.id)
             .eq("item_type", "resource")
             .in("item_id", accessSpec.allAllowedIds)
@@ -4146,24 +4284,42 @@ router.get("/verify-purchase-status", async (req, res) => {
         ]);
 
         const revokedPaymentIds = new Set();
+        const paymentByPaymentId = new Map();
+        const purchaseByPaymentId = new Map();
         for (const row of userPurchases || []) {
-          if (String(row.status || "").trim().toLowerCase() !== "active" && row.razorpay_payment_id) {
-            revokedPaymentIds.add(String(row.razorpay_payment_id).trim());
+          const pid = row.razorpay_payment_id ? String(row.razorpay_payment_id).trim() : "";
+          if (pid) purchaseByPaymentId.set(pid, row);
+          if (String(row.status || "").trim().toLowerCase() !== "active" && pid) {
+            revokedPaymentIds.add(pid);
           }
         }
         for (const row of userPayments || []) {
+          const pid = row.razorpay_payment_id ? String(row.razorpay_payment_id).trim() : "";
+          if (pid) paymentByPaymentId.set(pid, row);
           if (await isResourceTransactionRevoked(supabaseServer, row, null, row.razorpay_payment_id)) {
-            if (row.razorpay_payment_id) {
-              revokedPaymentIds.add(String(row.razorpay_payment_id).trim());
+            if (pid) {
+              revokedPaymentIds.add(pid);
             }
           }
         }
 
         const validPurchase = (userPurchases || []).find((row) => {
-          if (String(row.status || "").trim().toLowerCase() !== "active") return false;
-          if (row.razorpay_payment_id && revokedPaymentIds.has(String(row.razorpay_payment_id).trim())) return false;
-          const expPaise = combinedPaiseMap.get(String(row.resource_id || "").trim());
-          return expPaise && toPaiseStrict(row.amount) === expPaise;
+          const pid = row.razorpay_payment_id ? String(row.razorpay_payment_id).trim() : "";
+          const rowResId = String(row.resource_id || "").trim();
+          const pairedPay = pid ? paymentByPaymentId.get(pid) : null;
+          return authorizePaidResourceTransaction({
+            resourceId: rowResId,
+            resourceRecord: rowResId === BUNDLE_RESOURCE_ID ? null : resourceRecord,
+            expectedPaise: combinedPaiseMap.get(rowResId),
+            amount: row.amount,
+            currency: row.currency,
+            paymentId: row.razorpay_payment_id,
+            orderId: row.razorpay_order_id,
+            userId: row.user_id || authenticatedUser.id,
+            purchaseStatus: row.status,
+            paymentStatus: pairedPay ? pairedPay.status : undefined,
+            isRefunded: Boolean(pid && revokedPaymentIds.has(pid))
+          }).authorized;
         });
 
         if (validPurchase) {
@@ -4179,10 +4335,22 @@ router.get("/verify-purchase-status", async (req, res) => {
         }
 
         const validPayment = (userPayments || []).find((row) => {
-          if (String(row.status || "").trim().toLowerCase() !== "captured") return false;
-          if (row.razorpay_payment_id && revokedPaymentIds.has(String(row.razorpay_payment_id).trim())) return false;
-          const expPaise = combinedPaiseMap.get(String(row.item_id || "").trim());
-          return expPaise && toPaiseStrict(row.amount) === expPaise;
+          const pid = row.razorpay_payment_id ? String(row.razorpay_payment_id).trim() : "";
+          const rowResId = String(row.item_id || "").trim();
+          const pairedPur = pid ? purchaseByPaymentId.get(pid) : null;
+          return authorizePaidResourceTransaction({
+            resourceId: rowResId,
+            resourceRecord: rowResId === BUNDLE_RESOURCE_ID ? null : resourceRecord,
+            expectedPaise: combinedPaiseMap.get(rowResId),
+            amount: row.amount,
+            currency: row.currency,
+            paymentId: row.razorpay_payment_id,
+            orderId: row.razorpay_order_id,
+            userId: row.user_id || authenticatedUser.id,
+            paymentStatus: row.status,
+            purchaseStatus: pairedPur ? pairedPur.status : undefined,
+            isRefunded: Boolean(pid && revokedPaymentIds.has(pid))
+          }).authorized;
         });
 
         if (validPayment) {
@@ -4340,13 +4508,26 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
       if (!ownershipDenied && !txRevoked && pRecord) {
         const payResId = String(pRecord.item_id || "").trim();
         const hasUserOwner = Boolean(pRecord.user_id && String(pRecord.user_id).trim());
-        const hasValidPositivePaidAmount = Boolean(toPaiseStrict(pRecord.amount) && toPaiseStrict(pRecord.amount) > 0);
+        const expectedPaise = hasUserOwner
+          ? combinedPaiseMap.get(payResId)
+          : accessSpec.expectedPaiseById.get(payResId);
+        const payAuth = authorizePaidResourceTransaction({
+          resourceId: payResId,
+          resourceRecord: payResId === BUNDLE_RESOURCE_ID ? null : resourceRecord,
+          expectedPaise,
+          amount: pRecord.amount,
+          currency: pRecord.currency,
+          paymentId: pRecord.razorpay_payment_id,
+          orderId: pRecord.razorpay_order_id,
+          userId: pRecord.user_id || null,
+          paymentStatus: pRecord.status,
+          purchaseStatus: purRecord ? purRecord.status : undefined,
+          isRefunded: txRevoked
+        });
         if (
           pRecord.razorpay_order_id === cleanOrderId &&
           pRecord.razorpay_payment_id === cleanPaymentId &&
-          String(pRecord.currency || "").toUpperCase() === "INR" &&
-          String(pRecord.status || "").trim().toLowerCase() === "captured" &&
-          hasValidPositivePaidAmount
+          payAuth.authorized
         ) {
           if (hasUserOwner || isAdminCaller) {
             isAuthorized = true;
@@ -4372,13 +4553,26 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
       if (!isAuthorized && !ownershipDenied && !txRevoked && purRecord) {
         const purResId = String(purRecord.resource_id || "").trim();
         const hasUserOwner = Boolean(purRecord.user_id && String(purRecord.user_id).trim());
-        const hasValidPositivePaidAmount = Boolean(toPaiseStrict(purRecord.amount) && toPaiseStrict(purRecord.amount) > 0);
+        const expectedPaise = hasUserOwner
+          ? combinedPaiseMap.get(purResId)
+          : accessSpec.expectedPaiseById.get(purResId);
+        const purAuth = authorizePaidResourceTransaction({
+          resourceId: purResId,
+          resourceRecord: purResId === BUNDLE_RESOURCE_ID ? null : resourceRecord,
+          expectedPaise,
+          amount: purRecord.amount,
+          currency: purRecord.currency,
+          paymentId: purRecord.razorpay_payment_id,
+          orderId: purRecord.razorpay_order_id,
+          userId: purRecord.user_id || null,
+          purchaseStatus: purRecord.status,
+          paymentStatus: pRecord ? pRecord.status : undefined,
+          isRefunded: txRevoked
+        });
         if (
           purRecord.razorpay_order_id === cleanOrderId &&
           purRecord.razorpay_payment_id === cleanPaymentId &&
-          String(purRecord.currency || "").toUpperCase() === "INR" &&
-          String(purRecord.status || "").trim().toLowerCase() === "active" &&
-          hasValidPositivePaidAmount
+          purAuth.authorized
         ) {
           if (hasUserOwner || isAdminCaller) {
             isAuthorized = true;
@@ -4448,18 +4642,33 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
                 resourceRecord,
                 accessSpec.expectedPaiseById
               );
-              const exactExpectedPaise = matchedCanonicalResId
+              const baseMatchedPaise = matchedCanonicalResId
                 ? accessSpec.expectedPaiseById.get(matchedCanonicalResId)
                 : null;
+              const rzpPayPaise = Number(rzpPayment.amount);
+              const rzpOrdPaise = Number(rzpOrder.amount);
+              const gwAuth = matchedCanonicalResId && baseMatchedPaise && orderItemType === "resource"
+                ? authorizePaidResourceTransaction({
+                    resourceId: matchedCanonicalResId,
+                    resourceRecord: matchedCanonicalResId === BUNDLE_RESOURCE_ID ? null : resourceRecord,
+                    expectedPaise: baseMatchedPaise,
+                    amountPaise: rzpPayPaise,
+                    currency: rzpPayment.currency,
+                    orderAmountPaise: rzpOrdPaise,
+                    orderCurrency: rzpOrder.currency,
+                    paymentId: cleanPaymentId,
+                    orderId: cleanOrderId,
+                    userId: String(orderNotes.userId || "").trim() || null,
+                    paymentStatus: rzpPayment.status,
+                    purchaseStatus: purRecord ? purRecord.status : undefined,
+                    isRefunded: !Number.isSafeInteger(rzpPayPaise) || !isGatewayPaymentCapturedAndUnrefunded(rzpPayment, rzpPayPaise)
+                  })
+                : { authorized: false };
 
               const ownership = evaluateRecordOwnership(orderNotes.userId, authenticatedUser);
               if (!ownership.allowed) {
                 ownershipDenied = true;
-              } else if (
-                orderItemType === "resource" &&
-                exactExpectedPaise &&
-                Number(rzpPayment.amount) === exactExpectedPaise
-              ) {
+              } else if (gwAuth.authorized) {
                 if (!ownership.isGuest || isAdminCaller) {
                   isAuthorized = true;
                 } else {
@@ -4495,46 +4704,78 @@ router.post("/get-resource-download-url", paymentRateLimiter, async (req, res) =
         const [{ data: userPayments }, { data: userPurchases }] = await Promise.all([
           supabaseServer
             .from("payments")
-            .select("id, status, refund_amount, currency, amount, item_id, razorpay_payment_id")
+            .select("id, user_id, status, refund_amount, currency, amount, item_id, razorpay_order_id, razorpay_payment_id")
             .eq("user_id", authenticatedUser.id)
             .eq("item_type", "resource")
             .in("item_id", accessSpec.allAllowedIds)
             .eq("currency", "INR"),
           supabaseServer
             .from("resource_purchases")
-            .select("id, status, currency, amount, resource_id, razorpay_payment_id")
+            .select("id, user_id, status, currency, amount, resource_id, razorpay_order_id, razorpay_payment_id")
             .eq("user_id", authenticatedUser.id)
             .in("resource_id", accessSpec.allAllowedIds)
             .eq("currency", "INR")
         ]);
 
         const revokedPaymentIds = new Set();
+        const paymentByPaymentId = new Map();
+        const purchaseByPaymentId = new Map();
         for (const row of userPurchases || []) {
-          if (String(row.status || "").trim().toLowerCase() !== "active" && row.razorpay_payment_id) {
-            revokedPaymentIds.add(String(row.razorpay_payment_id).trim());
+          const pid = row.razorpay_payment_id ? String(row.razorpay_payment_id).trim() : "";
+          if (pid) purchaseByPaymentId.set(pid, row);
+          if (String(row.status || "").trim().toLowerCase() !== "active" && pid) {
+            revokedPaymentIds.add(pid);
           }
         }
         for (const row of userPayments || []) {
+          const pid = row.razorpay_payment_id ? String(row.razorpay_payment_id).trim() : "";
+          if (pid) paymentByPaymentId.set(pid, row);
           if (await isResourceTransactionRevoked(supabaseServer, row, null, row.razorpay_payment_id)) {
-            if (row.razorpay_payment_id) {
-              revokedPaymentIds.add(String(row.razorpay_payment_id).trim());
+            if (pid) {
+              revokedPaymentIds.add(pid);
             }
           }
         }
 
         const validUserPay = (userPayments || []).some((row) => {
-          if (String(row.status || "").trim().toLowerCase() !== "captured") return false;
-          if (row.razorpay_payment_id && revokedPaymentIds.has(String(row.razorpay_payment_id).trim())) return false;
-          return Boolean(toPaiseStrict(row.amount) && toPaiseStrict(row.amount) > 0);
+          const pid = row.razorpay_payment_id ? String(row.razorpay_payment_id).trim() : "";
+          const rowResId = String(row.item_id || "").trim();
+          const pairedPur = pid ? purchaseByPaymentId.get(pid) : null;
+          return authorizePaidResourceTransaction({
+            resourceId: rowResId,
+            resourceRecord: rowResId === BUNDLE_RESOURCE_ID ? null : resourceRecord,
+            expectedPaise: combinedPaiseMap.get(rowResId),
+            amount: row.amount,
+            currency: row.currency,
+            paymentId: row.razorpay_payment_id,
+            orderId: row.razorpay_order_id,
+            userId: row.user_id || authenticatedUser.id,
+            paymentStatus: row.status,
+            purchaseStatus: pairedPur ? pairedPur.status : undefined,
+            isRefunded: Boolean(pid && revokedPaymentIds.has(pid))
+          }).authorized;
         });
 
         if (validUserPay) {
           isAuthorized = true;
         } else {
           const validUserPur = (userPurchases || []).some((row) => {
-            if (String(row.status || "").trim().toLowerCase() !== "active") return false;
-            if (row.razorpay_payment_id && revokedPaymentIds.has(String(row.razorpay_payment_id).trim())) return false;
-            return Boolean(toPaiseStrict(row.amount) && toPaiseStrict(row.amount) > 0);
+            const pid = row.razorpay_payment_id ? String(row.razorpay_payment_id).trim() : "";
+            const rowResId = String(row.resource_id || "").trim();
+            const pairedPay = pid ? paymentByPaymentId.get(pid) : null;
+            return authorizePaidResourceTransaction({
+              resourceId: rowResId,
+              resourceRecord: rowResId === BUNDLE_RESOURCE_ID ? null : resourceRecord,
+              expectedPaise: combinedPaiseMap.get(rowResId),
+              amount: row.amount,
+              currency: row.currency,
+              paymentId: row.razorpay_payment_id,
+              orderId: row.razorpay_order_id,
+              userId: row.user_id || authenticatedUser.id,
+              purchaseStatus: row.status,
+              paymentStatus: pairedPay ? pairedPay.status : undefined,
+              isRefunded: Boolean(pid && revokedPaymentIds.has(pid))
+            }).authorized;
           });
 
           if (validUserPur) {
@@ -4695,10 +4936,11 @@ async function handleBundleFilesRequest(req, res) {
     }
 
     const pricing = getAuthoritativeResourcePricing(BUNDLE_RESOURCE_ID, bundleRecord);
-    const expectedAmountInPaise = toPaiseStrict(pricing.price);
+    const catalogBundlePaiseList = getAllowedResourcePaise(pricing, BUNDLE_RESOURCE_ID, bundleRecord);
+    const catalogBundlePaise = catalogBundlePaiseList[0] || null;
     if (
       pricing.accessType !== "paid" ||
-      !expectedAmountInPaise ||
+      !catalogBundlePaise ||
       String(pricing.currency || "").toUpperCase() !== "INR"
     ) {
       return res.status(400).json({
@@ -4708,12 +4950,11 @@ async function handleBundleFilesRequest(req, res) {
       });
     }
 
-    const expectedAmountRupees = expectedAmountInPaise / 100;
     const bundleMetadata = {
       id: BUNDLE_RESOURCE_ID,
       slug: BUNDLE_SLUG,
       title: bundleRecord.title || "Meta Ads Campaign Planner Bundle",
-      price: expectedAmountRupees,
+      price: catalogBundlePaise / 100,
       currency: "INR"
     };
 
@@ -4756,68 +4997,89 @@ async function handleBundleFilesRequest(req, res) {
         txRevoked = await isResourceTransactionRevoked(supabaseServer, pRecord, purRecord, cleanPaymentId);
       }
 
-      if (
-        !ownershipDenied &&
-        !txRevoked &&
-        pRecord &&
-        pRecord.razorpay_payment_id === cleanPaymentId &&
-        pRecord.razorpay_order_id === cleanOrderId &&
-        pRecord.item_id === BUNDLE_RESOURCE_ID &&
-        pRecord.item_type === "resource" &&
-        String(pRecord.status || "").trim().toLowerCase() === "captured" &&
-        String(pRecord.currency || "").toUpperCase() === "INR" &&
-        Boolean(toPaiseStrict(pRecord.amount) && toPaiseStrict(pRecord.amount) > 0)
-      ) {
-        const hasUserOwner = Boolean(pRecord.user_id && String(pRecord.user_id).trim());
-        if (hasUserOwner || isAdminCaller) {
-          isAuthorized = true;
-        } else {
-          const guestAuth = authorizeGuestResourceTransaction({
-            req,
-            paymentId: cleanPaymentId,
-            orderId: cleanOrderId,
-            allowedResourceIds: [BUNDLE_RESOURCE_ID],
-            dbPurchase: purRecord,
-            dbPayment: pRecord,
-            suppliedEmail: (req.method === "POST" ? req.body?.email : req.query?.email) || ""
-          });
-          if (guestAuth.allowed) {
+      if (!ownershipDenied && !txRevoked && pRecord) {
+        const payAuth = authorizePaidResourceTransaction({
+          resourceId: pRecord.item_id,
+          resourceRecord: bundleRecord,
+          pricing,
+          expectedPaise: catalogBundlePaise,
+          amount: pRecord.amount,
+          currency: pRecord.currency,
+          paymentId: pRecord.razorpay_payment_id,
+          orderId: pRecord.razorpay_order_id,
+          userId: pRecord.user_id || null,
+          paymentStatus: pRecord.status,
+          purchaseStatus: purRecord ? purRecord.status : undefined,
+          isRefunded: txRevoked
+        });
+        if (
+          pRecord.razorpay_payment_id === cleanPaymentId &&
+          pRecord.razorpay_order_id === cleanOrderId &&
+          pRecord.item_id === BUNDLE_RESOURCE_ID &&
+          pRecord.item_type === "resource" &&
+          payAuth.authorized
+        ) {
+          const hasUserOwner = Boolean(pRecord.user_id && String(pRecord.user_id).trim());
+          if (hasUserOwner || isAdminCaller) {
             isAuthorized = true;
           } else {
-            ownershipDenied = true;
+            const guestAuth = authorizeGuestResourceTransaction({
+              req,
+              paymentId: cleanPaymentId,
+              orderId: cleanOrderId,
+              allowedResourceIds: [BUNDLE_RESOURCE_ID],
+              dbPurchase: purRecord,
+              dbPayment: pRecord,
+              suppliedEmail: (req.method === "POST" ? req.body?.email : req.query?.email) || ""
+            });
+            if (guestAuth.allowed) {
+              isAuthorized = true;
+            } else {
+              ownershipDenied = true;
+            }
           }
         }
       }
 
-      if (
-        !isAuthorized &&
-        !ownershipDenied &&
-        !txRevoked &&
-        purRecord &&
-        purRecord.razorpay_payment_id === cleanPaymentId &&
-        purRecord.razorpay_order_id === cleanOrderId &&
-        purRecord.resource_id === BUNDLE_RESOURCE_ID &&
-        String(purRecord.status || "").trim().toLowerCase() === "active" &&
-        String(purRecord.currency || "").toUpperCase() === "INR" &&
-        Boolean(toPaiseStrict(purRecord.amount) && toPaiseStrict(purRecord.amount) > 0)
-      ) {
-        const hasUserOwner = Boolean(purRecord.user_id && String(purRecord.user_id).trim());
-        if (hasUserOwner || isAdminCaller) {
-          isAuthorized = true;
-        } else {
-          const guestAuth = authorizeGuestResourceTransaction({
-            req,
-            paymentId: cleanPaymentId,
-            orderId: cleanOrderId,
-            allowedResourceIds: [BUNDLE_RESOURCE_ID],
-            dbPurchase: purRecord,
-            dbPayment: pRecord,
-            suppliedEmail: (req.method === "POST" ? req.body?.email : req.query?.email) || ""
-          });
-          if (guestAuth.allowed) {
+      if (!isAuthorized && !ownershipDenied && !txRevoked && purRecord) {
+        const purAuth = authorizePaidResourceTransaction({
+          resourceId: purRecord.resource_id,
+          resourceRecord: bundleRecord,
+          pricing,
+          expectedPaise: catalogBundlePaise,
+          amount: purRecord.amount,
+          currency: purRecord.currency,
+          paymentId: purRecord.razorpay_payment_id,
+          orderId: purRecord.razorpay_order_id,
+          userId: purRecord.user_id || null,
+          purchaseStatus: purRecord.status,
+          paymentStatus: pRecord ? pRecord.status : undefined,
+          isRefunded: txRevoked
+        });
+        if (
+          purRecord.razorpay_payment_id === cleanPaymentId &&
+          purRecord.razorpay_order_id === cleanOrderId &&
+          purRecord.resource_id === BUNDLE_RESOURCE_ID &&
+          purAuth.authorized
+        ) {
+          const hasUserOwner = Boolean(purRecord.user_id && String(purRecord.user_id).trim());
+          if (hasUserOwner || isAdminCaller) {
             isAuthorized = true;
           } else {
-            ownershipDenied = true;
+            const guestAuth = authorizeGuestResourceTransaction({
+              req,
+              paymentId: cleanPaymentId,
+              orderId: cleanOrderId,
+              allowedResourceIds: [BUNDLE_RESOURCE_ID],
+              dbPurchase: purRecord,
+              dbPayment: pRecord,
+              suppliedEmail: (req.method === "POST" ? req.body?.email : req.query?.email) || ""
+            });
+            if (guestAuth.allowed) {
+              isAuthorized = true;
+            } else {
+              ownershipDenied = true;
+            }
           }
         }
       }
@@ -4844,33 +5106,41 @@ async function handleBundleFilesRequest(req, res) {
             }
 
             if (!ownershipDenied && !txRevoked && rzpPayment && rzpOrder) {
-              const paymentCaptured = isGatewayPaymentCapturedAndUnrefunded(rzpPayment, expectedAmountInPaise);
+              const orderNotes = rzpOrder.notes || {};
+              const rzpPayAmountPaise = Number(rzpPayment.amount);
+              const rzpOrdAmountPaise = Number(rzpOrder.amount);
               const paymentOrderMatches = rzpPayment.order_id === cleanOrderId;
               const orderIdMatches = rzpOrder.id === cleanOrderId;
-              const paymentCurrencyMatches = String(rzpPayment.currency || "").trim().toUpperCase() === "INR";
-              const orderCurrencyMatches = String(rzpOrder.currency || "").trim().toUpperCase() === "INR";
-              const exactPaymentAmountMatches =
-                expectedAmountInPaise > 0 && Number.isSafeInteger(Number(rzpPayment.amount)) && Number(rzpPayment.amount) === expectedAmountInPaise;
-              const exactOrderAmountMatches =
-                expectedAmountInPaise > 0 && Number.isSafeInteger(Number(rzpOrder.amount)) && Number(rzpOrder.amount) === expectedAmountInPaise;
-
-              const orderNotes = rzpOrder.notes || {};
               const orderItemTypeMatches = String(orderNotes.itemType || "").trim().toLowerCase() === "resource";
               const orderResourceId = String(orderNotes.resourceId || orderNotes.resource_id || "").trim();
               const matchesBundleIdentity =
                 orderResourceId === BUNDLE_RESOURCE_ID || orderResourceId === BUNDLE_SLUG;
+              const gwAuth = authorizePaidResourceTransaction({
+                resourceId: BUNDLE_RESOURCE_ID,
+                resourceRecord: bundleRecord,
+                pricing,
+                expectedPaise: catalogBundlePaise,
+                amountPaise: rzpPayAmountPaise,
+                currency: rzpPayment.currency,
+                orderAmountPaise: rzpOrdAmountPaise,
+                orderCurrency: rzpOrder.currency,
+                paymentId: cleanPaymentId,
+                orderId: cleanOrderId,
+                userId: String(orderNotes.userId || "").trim() || null,
+                paymentStatus: rzpPayment.status,
+                purchaseStatus: purRecord ? purRecord.status : undefined,
+                isRefunded:
+                  !Number.isSafeInteger(rzpPayAmountPaise) ||
+                  !isGatewayPaymentCapturedAndUnrefunded(rzpPayment, rzpPayAmountPaise)
+              });
 
               const ownership = evaluateRecordOwnership(orderNotes.userId, authenticatedUser);
               if (!ownership.allowed) {
                 ownershipDenied = true;
               } else if (
-                paymentCaptured &&
+                gwAuth.authorized &&
                 paymentOrderMatches &&
                 orderIdMatches &&
-                paymentCurrencyMatches &&
-                orderCurrencyMatches &&
-                exactPaymentAmountMatches &&
-                exactOrderAmountMatches &&
                 orderItemTypeMatches &&
                 matchesBundleIdentity
               ) {
@@ -4911,46 +5181,78 @@ async function handleBundleFilesRequest(req, res) {
         const [{ data: userPayments }, { data: userPurchases }] = await Promise.all([
           supabaseServer
             .from("payments")
-            .select("id, status, refund_amount, amount, currency, razorpay_payment_id")
+            .select("id, user_id, status, refund_amount, amount, currency, item_id, razorpay_order_id, razorpay_payment_id")
             .eq("user_id", authenticatedUser.id)
             .eq("item_type", "resource")
             .eq("item_id", BUNDLE_RESOURCE_ID)
             .eq("currency", "INR"),
           supabaseServer
             .from("resource_purchases")
-            .select("id, status, amount, currency, razorpay_payment_id")
+            .select("id, user_id, status, amount, currency, resource_id, razorpay_order_id, razorpay_payment_id")
             .eq("user_id", authenticatedUser.id)
             .eq("resource_id", BUNDLE_RESOURCE_ID)
             .eq("currency", "INR")
         ]);
 
         const revokedPaymentIds = new Set();
+        const paymentByPaymentId = new Map();
+        const purchaseByPaymentId = new Map();
         for (const row of userPurchases || []) {
-          if (String(row.status || "").trim().toLowerCase() !== "active" && row.razorpay_payment_id) {
-            revokedPaymentIds.add(String(row.razorpay_payment_id).trim());
+          const pid = row.razorpay_payment_id ? String(row.razorpay_payment_id).trim() : "";
+          if (pid) purchaseByPaymentId.set(pid, row);
+          if (String(row.status || "").trim().toLowerCase() !== "active" && pid) {
+            revokedPaymentIds.add(pid);
           }
         }
         for (const row of userPayments || []) {
+          const pid = row.razorpay_payment_id ? String(row.razorpay_payment_id).trim() : "";
+          if (pid) paymentByPaymentId.set(pid, row);
           if (await isResourceTransactionRevoked(supabaseServer, row, null, row.razorpay_payment_id)) {
-            if (row.razorpay_payment_id) {
-              revokedPaymentIds.add(String(row.razorpay_payment_id).trim());
+            if (pid) {
+              revokedPaymentIds.add(pid);
             }
           }
         }
 
         const hasValidUserPayment = (userPayments || []).some((row) => {
-          if (String(row.status || "").trim().toLowerCase() !== "captured") return false;
-          if (row.razorpay_payment_id && revokedPaymentIds.has(String(row.razorpay_payment_id).trim())) return false;
-          return String(row.currency || "").toUpperCase() === "INR" && Boolean(toPaiseStrict(row.amount) && toPaiseStrict(row.amount) > 0);
+          const pid = row.razorpay_payment_id ? String(row.razorpay_payment_id).trim() : "";
+          const pairedPur = pid ? purchaseByPaymentId.get(pid) : null;
+          return authorizePaidResourceTransaction({
+            resourceId: row.item_id || BUNDLE_RESOURCE_ID,
+            resourceRecord: bundleRecord,
+            pricing,
+            expectedPaise: catalogBundlePaise,
+            amount: row.amount,
+            currency: row.currency,
+            paymentId: row.razorpay_payment_id,
+            orderId: row.razorpay_order_id,
+            userId: row.user_id || authenticatedUser.id,
+            paymentStatus: row.status,
+            purchaseStatus: pairedPur ? pairedPur.status : undefined,
+            isRefunded: Boolean(pid && revokedPaymentIds.has(pid))
+          }).authorized;
         });
 
         if (hasValidUserPayment) {
           isAuthorized = true;
         } else {
           const hasValidUserPurchase = (userPurchases || []).some((row) => {
-            if (String(row.status || "").trim().toLowerCase() !== "active") return false;
-            if (row.razorpay_payment_id && revokedPaymentIds.has(String(row.razorpay_payment_id).trim())) return false;
-            return String(row.currency || "").toUpperCase() === "INR" && Boolean(toPaiseStrict(row.amount) && toPaiseStrict(row.amount) > 0);
+            const pid = row.razorpay_payment_id ? String(row.razorpay_payment_id).trim() : "";
+            const pairedPay = pid ? paymentByPaymentId.get(pid) : null;
+            return authorizePaidResourceTransaction({
+              resourceId: row.resource_id || BUNDLE_RESOURCE_ID,
+              resourceRecord: bundleRecord,
+              pricing,
+              expectedPaise: catalogBundlePaise,
+              amount: row.amount,
+              currency: row.currency,
+              paymentId: row.razorpay_payment_id,
+              orderId: row.razorpay_order_id,
+              userId: row.user_id || authenticatedUser.id,
+              purchaseStatus: row.status,
+              paymentStatus: pairedPay ? pairedPay.status : undefined,
+              isRefunded: Boolean(pid && revokedPaymentIds.has(pid))
+            }).authorized;
           });
 
           if (hasValidUserPurchase) {
