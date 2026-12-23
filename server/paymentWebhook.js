@@ -15,7 +15,8 @@ import {
   calculateAuthoritativeCoursePrice,
   toPaiseStrict,
   parseGstRateStrict,
-  syncConsultationDraftFulfilled
+  syncConsultationDraftFulfilled,
+  authorizePaidResourceTransaction
 } from "./paymentFulfillment.js";
 import {
   isResourceTokenSecretConfigured
@@ -566,30 +567,6 @@ export async function handleRazorpayWebhook(req, res) {
               });
             }
 
-            const pricing = getAuthoritativeResourcePricing(canonicalResourceId, resourceRecord);
-            const expectedAmountInPaise = toPaiseStrict(pricing.price);
-
-            if (
-              pricing.accessType !== "paid" ||
-              String(pricing.currency || "").trim().toUpperCase() !== "INR" ||
-              !expectedAmountInPaise ||
-              expectedAmountInPaise <= 0 ||
-              payAmountPaise !== expectedAmountInPaise ||
-              ordAmountPaise !== expectedAmountInPaise
-            ) {
-              console.warn(
-                `[Razorpay Webhook] Resource pricing mismatch for ${canonicalResourceId}: paid=${payAmountPaise}, order=${ordAmountPaise}, expected=${expectedAmountInPaise}, accessType=${pricing.accessType}`
-              );
-              return res.status(200).json({
-                status: "received",
-                event,
-                acknowledged: true,
-                fulfilled: false,
-                alreadyFulfilled: false,
-                code: "AMOUNT_MISMATCH"
-              });
-            }
-
             const rawNoteUserId = String(orderNotes.userId || "").trim();
             if (rawNoteUserId && !isValidUUID(rawNoteUserId)) {
               console.warn(
@@ -605,6 +582,35 @@ export async function handleRazorpayWebhook(req, res) {
               });
             }
             const attributedUserId = rawNoteUserId || null;
+
+            const pricing = getAuthoritativeResourcePricing(canonicalResourceId, resourceRecord);
+            const authDecision = authorizePaidResourceTransaction({
+              resourceId: canonicalResourceId,
+              resourceRecord,
+              pricing,
+              amountPaise: payAmountPaise,
+              currency: gatewayPayment.currency || "INR",
+              paymentId: cleanPaymentId,
+              orderId: cleanOrderId,
+              userId: attributedUserId,
+              paymentStatus: "captured"
+            });
+
+            if (!authDecision.authorized) {
+              console.warn(
+                `[Razorpay Webhook] Resource authorization rejected for ${canonicalResourceId} (payment ${cleanPaymentId}, order ${cleanOrderId}): reason=${authDecision.reason}, paid=${payAmountPaise}`
+              );
+              return res.status(200).json({
+                status: "received",
+                event,
+                acknowledged: true,
+                fulfilled: false,
+                alreadyFulfilled: false,
+                code: authDecision.reason || "AMOUNT_MISMATCH"
+              });
+            }
+
+            const authoritativeAmount = authDecision.amountPaise / 100;
 
             const customerEmail = String(
               orderNotes.customerEmail || gatewayPayment.email || ""
@@ -663,7 +669,7 @@ export async function handleRazorpayWebhook(req, res) {
             fulfillmentOutcome = await fulfillResourcePurchase({
               userId: attributedUserId,
               resourceId: canonicalResourceId,
-              amount: expectedAmountInPaise / 100,
+              amount: authoritativeAmount,
               currency: "INR",
               orderId: cleanOrderId,
               paymentId: cleanPaymentId,
