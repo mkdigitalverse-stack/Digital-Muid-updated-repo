@@ -764,9 +764,22 @@ export function createJourneyHarness() {
   (supabase as any).rpc = mockSupabase.rpc;
   (supabase as any).storage = mockSupabase.storage;
 
-  // Set up Express application
+  // Set up Express application matching production server.ts
   const app = express();
-  app.use(express.json());
+  app.post(
+    "/api/payments/webhook",
+    express.raw({ type: "*/*" }),
+    (req, res) => handleRazorpayWebhook(req, res)
+  );
+  app.use(
+    express.json({
+      verify: (req: any, _res, buf) => {
+        if (buf && buf.length) {
+          req.rawBody = buf;
+        }
+      }
+    })
+  );
   app.use(express.urlencoded({ extended: true }));
   app.use("/api/payments", paymentRoutes);
   app.use("/api/auth", authRoutes);

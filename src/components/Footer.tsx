@@ -303,8 +303,8 @@ export const Footer: React.FC<FooterProps> = ({ navigate }) => {
         <div className="flex flex-col sm:flex-row items-center justify-between text-xs text-white/40 gap-4 font-interface">
           <p>© {new Date().getFullYear()} Digital Muid. All rights reserved. Intellectual property & strategic frameworks.</p>
           <div className="flex items-center gap-6">
-            <button onClick={() => handleNav('/contact')} className="hover:text-white cursor-pointer">Privacy Policy</button>
-            <button onClick={() => handleNav('/contact')} className="hover:text-white cursor-pointer">Terms of Service</button>
+            <button onClick={() => handleNav('/privacy')} className="hover:text-white cursor-pointer">Privacy Policy</button>
+            <button onClick={() => handleNav('/terms')} className="hover:text-white cursor-pointer">Terms of Service</button>
             <button onClick={() => handleNav('/business-growth-consultation')} className="hover:text-white cursor-pointer">Consultation Terms</button>
           </div>
         </div>

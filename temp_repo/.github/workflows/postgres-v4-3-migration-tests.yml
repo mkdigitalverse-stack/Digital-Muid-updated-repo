@@ -1,0 +1,203 @@
+name: Disposable PostgreSQL 17 V4.3 Migration & Runtime Tests
+
+on:
+  push:
+    branches:
+      - fix/hostinger-startup
+      - audit/postgres-v4-3-ci-verification
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: postgres-v4-3-migration-tests-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  chronological-replay-postgres-17:
+    name: Chronological Migration Replay & Behavioral Tests (PG 17)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: github.ref == 'refs/heads/fix/hostinger-startup' || github.ref == 'refs/heads/audit/postgres-v4-3-ci-verification'
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_ephemeral_disposable_pg17_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: 5432
+      PGUSER: postgres
+      PGPASSWORD: ci_ephemeral_disposable_pg17_password
+      DIGITALMUID_TEST_DATABASE_APPROVED: "true"
+      DIGITALMUID_TEST_DATABASE_NAME: "digitalmuid_v43_isolated_test"
+      POSTGRES_URL: "postgres://postgres:ci_ephemeral_disposable_pg17_password@127.0.0.1:5432/digitalmuid_v43_isolated_test"
+      DATABASE_URL: "postgres://postgres:ci_ephemeral_disposable_pg17_password@127.0.0.1:5432/digitalmuid_v43_isolated_test"
+
+    steps:
+      - name: Mask ephemeral CI database password
+        run: echo "::add-mask::${PGPASSWORD}"
+
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install existing npm dependencies
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+
+      - name: Install PostgreSQL 17 client tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-17
+          psql --version
+
+      - name: Run pre-connection safety regression tests
+        run: |
+          set -euo pipefail
+          node tests/postgres_safety_guard_test.mjs
+
+      - name: Create isolated disposable test database
+        id: create-db
+        run: |
+          set -euo pipefail
+          pg_isready -h 127.0.0.1 -p 5432 -U postgres -d postgres
+          DB_EXISTS=$(psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = 'digitalmuid_v43_isolated_test'")
+          if [ "$DB_EXISTS" = "1" ]; then
+            echo "::error::Isolated test database 'digitalmuid_v43_isolated_test' already exists. Failing closed."
+            exit 1
+          fi
+          createdb -h 127.0.0.1 -p 5432 -U postgres digitalmuid_v43_isolated_test
+          echo "created=true" >> "$GITHUB_OUTPUT"
+          echo "Created fresh isolated test database: digitalmuid_v43_isolated_test"
+
+      - name: Verify actual PostgreSQL 17 server version & derive isolated Docker bridge CIDR
+        run: |
+          set -euo pipefail
+          psql -h 127.0.0.1 -p 5432 -U postgres -d digitalmuid_v43_isolated_test -v ON_ERROR_STOP=1 -c "SELECT version();"
+          psql -h 127.0.0.1 -p 5432 -U postgres -d digitalmuid_v43_isolated_test -v ON_ERROR_STOP=1 -c "SHOW server_version;"
+          PG_MAJOR=$(psql -h 127.0.0.1 -p 5432 -U postgres -d digitalmuid_v43_isolated_test -v ON_ERROR_STOP=1 -tAc "SELECT current_setting('server_version_num')::integer / 10000;")
+          echo "Verified PostgreSQL server major version: ${PG_MAJOR}"
+          if [ "${PG_MAJOR}" != "17" ]; then
+            echo "::error::Expected PostgreSQL server major version 17, but server reported '${PG_MAJOR}'. Failing closed."
+            exit 1
+          fi
+
+          PG_SRV_ADDR=$(psql -h 127.0.0.1 -p 5432 -U postgres -d digitalmuid_v43_isolated_test -v ON_ERROR_STOP=1 -tAc "SELECT COALESCE(host(pg_catalog.inet_server_addr()), 'unix-socket');")
+          echo "PostgreSQL inet_server_addr(): ${PG_SRV_ADDR}"
+
+          if [ "${PG_SRV_ADDR}" = "127.0.0.1" ] || [ "${PG_SRV_ADDR}" = "::1" ] || [ "${PG_SRV_ADDR}" = "unix-socket" ]; then
+            echo "Loopback/local socket verified; Docker bridge opt-in not required."
+          else
+            PG_CONTAINER_ID="${{ job.services.postgres.id }}"
+            if [ -z "${PG_CONTAINER_ID}" ]; then
+              echo "::error::Non-loopback server IP (${PG_SRV_ADDR}) detected without GitHub Actions postgres service container ID. Failing closed."
+              exit 1
+            fi
+            NET_NAME=""
+            CONTAINER_IP=""
+            while IFS= read -r net; do
+              [ -n "${net}" ] || continue
+              if ! [[ "${net}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+                echo "::error::Network name '${net}' failed allowlist validation before inspection. Failing closed."
+                exit 1
+              fi
+              net_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"${net}\").IPAddress}}" "${PG_CONTAINER_ID}")
+              if [ "${net_ip}" = "${PG_SRV_ADDR}" ]; then
+                NET_NAME="${net}"
+                CONTAINER_IP="${net_ip}"
+                break
+              fi
+            done < <(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "${PG_CONTAINER_ID}")
+            if [ -z "${NET_NAME}" ] || [ -z "${CONTAINER_IP}" ]; then
+              echo "::error::Could not find network attached to container ${PG_CONTAINER_ID} with IP ${PG_SRV_ADDR}. Failing closed."
+              exit 1
+            fi
+            if ! [[ "${NET_NAME}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+              echo "::error::Network name '${NET_NAME}' failed allowlist validation. Failing closed."
+              exit 1
+            fi
+            NET_DRIVER=$(docker network inspect -f '{{.Driver}}' "${NET_NAME}")
+            if [ "${NET_DRIVER}" != "bridge" ]; then
+              echo "::error::Network ${NET_NAME} driver is '${NET_DRIVER}', expected 'bridge'. Failing closed."
+              exit 1
+            fi
+            DOCKER_SUBNET=$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "${NET_NAME}")
+            echo "Derived CI Docker bridge network: name=${NET_NAME}, driver=${NET_DRIVER}, subnet=${DOCKER_SUBNET}, container_ip=${CONTAINER_IP}"
+            if [ -z "${DOCKER_SUBNET}" ] || [ -z "${CONTAINER_IP}" ]; then
+              echo "::error::Failed to derive Docker subnet or container IP. Failing closed."
+              exit 1
+            fi
+            # Strictly validate canonical CIDR, leading zeros, RFC1918, bridge driver, and IP matching BEFORE writing $GITHUB_ENV
+            _CI_NET_NAME="${NET_NAME}" \
+            _CI_NET_DRIVER="${NET_DRIVER}" \
+            _CI_DOCKER_SUBNET="${DOCKER_SUBNET}" \
+            _CI_CONTAINER_IP="${CONTAINER_IP}" \
+            _CI_PG_SRV_ADDR="${PG_SRV_ADDR}" \
+            node --input-type=module -e "import { validateDockerNetworkInspection } from './tests/run_postgres_migrations.mjs'; validateDockerNetworkInspection({ netName: process.env._CI_NET_NAME, driver: process.env._CI_NET_DRIVER, subnet: process.env._CI_DOCKER_SUBNET, containerIp: process.env._CI_CONTAINER_IP, pgServerAddr: process.env._CI_PG_SRV_ADDR });"
+            if ! [[ "${DOCKER_SUBNET}" =~ ^([1-9][0-9]{0,2}|0)\.([1-9][0-9]{0,2}|0)\.([1-9][0-9]{0,2}|0)\.([1-9][0-9]{0,2}|0)/(1[6-9]|2[0-9]|3[0-2])$ ]] || ! [[ "${CONTAINER_IP}" =~ ^([1-9][0-9]{0,2}|0)\.([1-9][0-9]{0,2}|0)\.([1-9][0-9]{0,2}|0)\.([1-9][0-9]{0,2}|0)$ ]]; then
+              echo "::error::Invalid canonical subnet or container IP format. Failing closed."
+              exit 1
+            fi
+            printf 'DIGITALMUID_ALLOW_LOCAL_DOCKER_BRIDGE=true\n' >> "$GITHUB_ENV"
+            printf 'DIGITALMUID_LOCAL_DOCKER_CIDR=%s\n' "${DOCKER_SUBNET}" >> "$GITHUB_ENV"
+            printf 'DIGITALMUID_LOCAL_DOCKER_SERVER_IP=%s\n' "${CONTAINER_IP}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Orchestrate fixture, staged chronological migrations, and pre_a / post_a / post_b verifications
+        run: |
+          set -euo pipefail
+          node tests/run_postgres_migrations.mjs
+
+      - name: Run Phase A 12-scenario PostgreSQL 17 verification test suite
+        run: |
+          set -euo pipefail
+          node tests/postgres_phase_a_verification_test.mjs
+
+      - name: Run transactional PostgreSQL runtime tests
+        run: |
+          set -euo pipefail
+          node tests/postgres_runtime_tests.mjs
+
+      - name: Run payment fulfillment, concurrency, credit note, and refund tests
+        run: |
+          set -euo pipefail
+          node tests/postgres_payment_fulfillment_test.mjs
+
+      - name: Run Migration 20261205000002 (Migration #27) refund entitlement revocation, concurrency & coupon RLS runtime tests
+        run: |
+          set -euo pipefail
+          node tests/postgres_migration_27_runtime_test.mjs
+
+      - name: Run unified migration and security audit
+        run: |
+          set -euo pipefail
+          node tests/v4_3_unified_migration_audit_test.js
+
+      - name: Destroy disposable test database if created by this workflow run
+        if: always() && steps.create-db.outputs.created == 'true'
+        run: |
+          set -euo pipefail
+          dropdb -h 127.0.0.1 -p 5432 -U postgres --if-exists digitalmuid_v43_isolated_test
+          echo "Destroyed workflow-created isolated test database: digitalmuid_v43_isolated_test"

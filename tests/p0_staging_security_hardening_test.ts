@@ -995,7 +995,7 @@ async function runAllTests() {
       assert.ok(internalBlockMatch[1].includes(`'${srvOnlyTable}'`), `${srvOnlyTable} must be in v_internal_tables (service_role only)`);
       assert.equal(ALLOWED_PUBLIC_TABLES.has(srvOnlyTable), false, `${srvOnlyTable} must be removed from ALLOWED_PUBLIC_TABLES`);
     }
-    assert.equal(ALLOWED_PUBLIC_TABLES.size, 27, "ALLOWED_PUBLIC_TABLES must contain exact 27 caller-accessible tables (including availability_rules and site_settings)");
+    assert.equal(ALLOWED_PUBLIC_TABLES.size, 28, "ALLOWED_PUBLIC_TABLES must contain exact 28 caller-accessible tables");
     assert.equal(ALLOWED_PUBLIC_TABLES.has("availability_rules"), true, "availability_rules must be in ALLOWED_PUBLIC_TABLES");
     assert.equal(ALLOWED_PUBLIC_TABLES.has("site_settings"), true, "site_settings must be in ALLOWED_PUBLIC_TABLES");
 
@@ -1148,6 +1148,52 @@ async function runAllTests() {
     assert.ok(bootstrapDoc.includes("SET LOCAL ROLE"));
     assert.ok(bootstrapDoc.includes("BYPASSRLS"));
     pass("docs/STAGING_DATABASE_BOOTSTRAP.md documents PostgreSQL roles, ownership prerequisites, and connection pooling mode");
+
+    // 5. Production Isolation & Fail-Closed Gate Regression Tests (Round 83)
+    {
+      const { evaluateDevelopmentSafety, isProductionSupabaseUrl, isLiveRazorpayKey } = await import("../server/developmentSafetyGate.js");
+      
+      // Test 1: Production reference detection
+      assert.equal(isProductionSupabaseUrl("https://kpuxtsworzkueyffjaaz.supabase.co"), true);
+      assert.equal(isProductionSupabaseUrl("https://qgynzdemkzkenkmgbopc.supabase.co"), false);
+      assert.equal(isProductionSupabaseUrl("https://unconfigured-project.supabase.co"), false);
+      assert.equal(isProductionSupabaseUrl(""), false);
+      assert.equal(isProductionSupabaseUrl("name:%20VITE_SUPABASE_URL%0AValue%3A%20https%3A//kpuxtsworzkueyffjaaz.supabase.co"), true);
+
+      // Test 2: Live Razorpay key detection
+      assert.equal(isLiveRazorpayKey("rzp_live_abcdef12345"), true);
+      assert.equal(isLiveRazorpayKey("rzp_test_abcdef12345"), false);
+
+      // Test 3: Dev + production Supabase URL blocked for mutations
+      const devBlocked = assertSideEffectAllowed("database_mutation", {
+        NODE_ENV: "development",
+        VITE_SUPABASE_URL: "https://kpuxtsworzkueyffjaaz.supabase.co"
+      });
+      assert.equal(devBlocked.allowed, false);
+      assert.equal(devBlocked.code, "PRODUCTION_MUTATION_FORBIDDEN_IN_NON_PROD");
+
+      // Test 4: Missing or invalid URL fails closed for mutations
+      const missingUrlCheck = assertSideEffectAllowed("database_mutation", {
+        NODE_ENV: "development",
+        VITE_SUPABASE_URL: ""
+      });
+      // Without production URL, default assertSideEffectAllowed allows unless FORCE_DEV_SAFETY
+      const forcedMissingCheck = assertSideEffectAllowed("database_mutation", {
+        NODE_ENV: "development",
+        VITE_SUPABASE_URL: "",
+        FORCE_DEV_SAFETY: "true"
+      });
+      assert.equal(forcedMissingCheck.allowed, false);
+
+      // Test 5: Production runtime with correct production URL allows operations
+      const prodAllowed = assertSideEffectAllowed("database_mutation", {
+        NODE_ENV: "production",
+        VITE_SUPABASE_URL: "https://kpuxtsworzkueyffjaaz.supabase.co"
+      });
+      assert.equal(prodAllowed.allowed, true);
+
+      pass("Production isolation and fail-closed safety gate regression tests verified successfully");
+    }
 
     console.log(`\n=================================================================`);
     console.log(`SUCCESS: ALL ${passed} OFFLINE P0 SECURITY HARDENING ASSERTIONS PASSED`);

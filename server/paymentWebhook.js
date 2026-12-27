@@ -69,6 +69,8 @@ export async function handleRazorpayWebhook(req, res) {
       rawBody = req.body;
     } else if (req.rawBody && Buffer.isBuffer(req.rawBody)) {
       rawBody = req.rawBody;
+    } else if (typeof req.rawBody === "string") {
+      rawBody = Buffer.from(req.rawBody, "utf8");
     } else if (typeof req.body === "string") {
       rawBody = Buffer.from(req.body, "utf8");
     } else {

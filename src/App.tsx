@@ -25,6 +25,7 @@ import { ServicesPage } from './pages/ServicesPage';
 import { ConsultationPage } from './pages/ConsultationPage';
 import { ConsultationConfirmationPage } from './pages/ConsultationConfirmationPage';
 import { ContactPage } from './pages/ContactPage';
+import { PolicyPage } from './pages/PolicyPage';
 import { AdminPage } from './pages/AdminPage';
 import { CheckoutDemoPreviewPage } from './pages/CheckoutDemoPreviewPage';
 import { AuthPage } from './pages/AuthPage';
@@ -192,6 +193,12 @@ const MainApp: React.FC = () => {
           navigate={navigate}
         />
       );
+    }
+    if (path === '/privacy' || path === '/privacy-policy') {
+      return <PolicyPage navigate={navigate} policyType="privacy" />;
+    }
+    if (path === '/terms' || path === '/terms-conditions') {
+      return <PolicyPage navigate={navigate} policyType="terms" />;
     }
     if (path === '/contact') {
       return <ContactPage navigate={navigate} />;

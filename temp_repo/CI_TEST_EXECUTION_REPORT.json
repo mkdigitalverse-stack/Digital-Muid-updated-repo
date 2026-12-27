@@ -1,0 +1,117 @@
+{
+  "workflow": "sync-v4.3-release.yml",
+  "overall_status": "PASS",
+  "timestamp": "2026-12-08T16:30:33Z",
+  "automated_tests_total": 11,
+  "automated_tests_passed": 11,
+  "results": [
+    {
+      "test_name": "Verify Node.js version",
+      "command": "node --version",
+      "status": "PASS (exit 0)",
+      "exit_code": 0,
+      "duration_seconds": 0.01,
+      "stdout_tail": "v22.23.5",
+      "stderr_tail": ""
+    },
+    {
+      "test_name": "npm ci",
+      "command": "npm ci",
+      "status": "PASS (exit 0)",
+      "exit_code": 0,
+      "duration_seconds": 6.66,
+      "stdout_tail": "\nadded 257 packages, and audited 264 packages in 6s\n\n42 packages are looking for funding\n  run `npm fund` for details\n\nfound 0 vulnerabilities",
+      "stderr_tail": "npm warn deprecated node-domexception@1.0.0: Use your platform's native DOMException instead"
+    },
+    {
+      "test_name": "npm run lint",
+      "command": "npm run lint",
+      "status": "PASS (exit 0)",
+      "exit_code": 0,
+      "duration_seconds": 22.9,
+      "stdout_tail": "\n> react-example@0.0.0 lint\n> tsc --noEmit\n",
+      "stderr_tail": ""
+    },
+    {
+      "test_name": "npm run build",
+      "command": "npm run build",
+      "status": "PASS (exit 0)",
+      "exit_code": 0,
+      "duration_seconds": 12.66,
+      "stdout_tail": "\n> react-example@0.0.0 build\n> vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs\n\nvite v6.4.6 building for production...\ntransforming...\n\u2713 1790 modules transformed.\nrendering chunks...\ncomputing gzip size...\ndist/index.html                                              14.36 kB \u2502 gzip:   3.93 kB\ndist/assets/regenerated_image_1788770375948-qRGLpHJU.jpg    108.64 kB\ndist/assets/index-5r0gv8p2.css                              181.48 kB \u2502 gzip:  23.39 kB\ndist/assets/index-CZfVmE7m.js                             2,649.48 kB \u2502 gzip: 496.22 kB\n\u2713 built in 11.76s",
+      "stderr_tail": "- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.\n\u25b2 [WARNING] \"import.meta\" is not available with the \"cjs\" output format and will be empty [empty-import-meta]\n\n    server/paymentRoutes.js:7:100:\n      7 \u2502 ...efined\" ? __dirname : path.dirname(fileURLToPath(import.meta.url));\n        \u2575                                                     ~~~~~~~~~~~\n\n  You need to set the output format to \"esm\" for \"import.meta\" to work correctly.\n\n1 warning\n\n  dist/server.cjs      428.0kb\n  dist/server.cjs.map  780.1kb\n\n\u26a1 Done in 47ms"
+    },
+    {
+      "test_name": "PostgreSQL safety guard",
+      "command": "node tests/postgres_safety_guard_test.mjs",
+      "status": "PASS (exit 0)",
+      "exit_code": 0,
+      "duration_seconds": 0.27,
+      "stdout_tail": "PASS: Valid integer numbers and clean strings accepted.\nPASS: Whitespace strings, empty strings, decimals, negatives, booleans, and unsafe integers correctly rejected.\nPASS: Zero count with null or empty array accepted.\nPASS: Array validation correctly accepts matching arrays and handles commas within identifiers safely.\nPASS: Array validation correctly rejects undefined lists, length mismatches, non-string items, and unexpected shapes.\nPASS: Catalog SQL syntax verified to use logical OR (`OR`) for typrelid subquery filter.\nPASS: Malformed catalog result rows (null, primitives, arrays, missing own properties) correctly rejected.\nPASS: Chronological stage partitioning and Phase B non-transactional statement splitting verified.\nPASS: PostgreSQL 17 server version enforcement verified fail-closed.\nPASS: Isolated Docker bridge CIDR opt-in and server-IP validation verified fail-closed.\nPASS: Docker network inspection, non-bridge rejection, server-IP matching & env injection guards verified fail-closed.\n\n========================================================\nSUCCESS: ALL POSTGRESQL SAFETY GUARD REGRESSION TESTS PASSED\n========================================================",
+      "stderr_tail": ""
+    },
+    {
+      "test_name": "Migration orchestrator (1-32)",
+      "command": "node tests/run_postgres_migrations.mjs",
+      "status": "PASS (exit 0)",
+      "exit_code": 0,
+      "duration_seconds": 0.94,
+      "stdout_tail": "\u2705 [post_phase_b] Applied migration (#27): 20261206000001_harden_admin_auth_and_security_definer_search_path.sql\n[post_phase_b] Applying migration (#28): 20261207000001_lock_down_bookings_client_writes.sql...\n\u2705 [post_phase_b] Applied migration (#28): 20261207000001_lock_down_bookings_client_writes.sql\n[post_phase_b] Applying migration (#29): 20261207000002_create_email_logs_and_atomic_dispatch_lease.sql...\n\u2705 [post_phase_b] Applied migration (#29): 20261207000002_create_email_logs_and_atomic_dispatch_lease.sql\n[post_phase_b] Applying migration (#30): 20261208000001_consultation_gist_exclusion.sql...\n\u2705 [post_phase_b] Applied migration (#30): 20261208000001_consultation_gist_exclusion.sql\n[post_phase_b] Applying migration (#31): 20261208000003_consultation_reservations_table.sql...\n\u2705 [post_phase_b] Applied migration (#31): 20261208000003_consultation_reservations_table.sql\n[post_phase_b] Applying migration (#32): 20261208000004_consultation_concurrency_hardening.sql...\n\u2705 [post_phase_b] Applied migration (#32): 20261208000004_consultation_concurrency_hardening.sql\n\n========================================================\nSUCCESS: ALL 32 MIGRATIONS APPLIED EXACTLY ONCE AND VERIFIED\n========================================================",
+      "stderr_tail": "psql:/app/applet/supabase/tests/v4_3_isolated_verification_queries.sql:754: NOTICE:  PASS [2D]: Pre-Phase-B gate blocked refund cleanly (SQLSTATE=P0001: Credit note processing halted: Required Phase B unique index public.idx_credit_notes_number is missing. Complete Phase B (20261107000002_concurrent_indexes.sql) before resuming refunds.).\npsql:/app/applet/supabase/tests/v4_3_isolated_verification_queries.sql:331: NOTICE:  ISOLATED ENV CHECK PASSED: db=digitalmuid_v43_isolated_test, stage=post_b, current_user=postgres, superuser=t, session_user=postgres, server=127.0.0.1/32:5432, client=127.0.0.1/32, docker_opt_in=false, cluster=<unset> (PostgreSQL-only scope; does NOT prove HTTP/Razorpay/browser integration).\npsql:/app/applet/supabase/tests/v4_3_isolated_verification_queries.sql:967: NOTICE:  PASS [3]: All 8/8 Phase B indexes match schema/table, single btree column (no expr/INCLUDE), uniqueness, valid/ready/live, and partial predicates.\npsql:/app/applet/supabase/tests/v4_3_isolated_verification_queries.sql:1051: NOTICE:  PASS [4.0]: Synthetic fixture rows, owners, currencies, RLS flags, and historical refund balances verified.\npsql:/app/applet/supabase/tests/v4_3_isolated_verification_queries.sql:1237: NOTICE:  PASS [4A.1 NAN]: SQLSTATE=P0001 Invalid refund amount NaN: Amount must be a finite positive number with at most two decimal places.\npsql:/app/applet/supabase/tests/v4_3_isolated_verification_queries.sql:1237: NOTICE:  PASS [4A.2 ZERO]: SQLSTATE=P0001 Invalid refund amount 0.00: Amount must be a finite positive number with at most two decimal places.\npsql:/app/applet/supabase/tests/v4_3_isolated_verification_queries.sql:1237: NOTICE:  PASS [4A.3 >2DEC]: SQLSTATE=P0001 Invalid refund amount 10.123: Amount must be a finite positive number with at most two decimal places.\npsql:/app/applet/supabase/tests/v4_3_isolated_verification_queries.sql:1237: NOTICE:  PASS [4A.4 USD]: SQLSTATE=P0001 Unsupported or missing currency USD: DigitalMuid credit notes strictly require supported currency INR.\npsql:/app/applet/supabase/tests/v4_3_isolated_verification_queries.sql:1237: NOTICE:  PASS [4B.3 RETRY AMOUNT MISMATCH]: SQLSTATE=P0001 Idempotent retry mismatch for refund_id rfnd_part_new_1: original amount 500.00 differs from requested amount 550.00.\npsql:/app/applet/supabase/tests/v4_3_isolated_verification_queries.sql:1237: NOTICE:  PASS [4B.4 CROSS-PAY]: SQLSTATE=P0001 Refund ID rfnd_part_new_1 is already associated with another payment (pay_fresh_001) and cannot be reused for payment pay_fresh_002.\npsql:/app/applet/supabase/tests/v4_3_isolated_verification_queries.sql:1237: NOTICE:  PASS [4B.5 OWNERSHIP]: SQLSTATE=P0001 Ownership mismatch: caller user_id 10000000-0000-4000-8000-000000000002 does not match authoritative payment owner 10000000-0000-4000-8000-000000000001 for payment pay_fresh_001.\npsql:/app/applet/supabase/tests/v4_3_isolated_verification_queries.sql:1237: NOTICE:  PASS [4B.6 OVER-REFUND]: SQLSTATE=P0001 Refund amount 680.01 exceeds remaining eligible refundable balance of 680.00 (Original Payment: 1180.00, Cumulative Prior Refunds: 500.00). Credit note rejected.\npsql:/app/applet/supabase/tests/v4_3_isolated_verification_queries.sql:1237: NOTICE:  PASS [4C FULL REFUND]: Credit note CN/26-27/0002 cleared balance cleanly without SQLSTATE 42702 (invoice DM/26-27/0001 preserved).\npsql:/app/applet/supabase/tests/v4_3_isolated_verification_queries.sql:1494: NOTICE:  PASS [4D]: RLS isolation (2 own CN / 0 other), anon/authenticated 42501 grants, and P0001 trigger protections verified.\npsql:/app/applet/supabase/tests/v4_3_isolated_verification_queries.sql:1516: NOTICE:  PASS [4E]: Section 4 ROLLBACK confirmed \u2014 synthetic baseline unchanged."
+    },
+    {
+      "test_name": "Migration 26 refund runtime test (tests/postgres_migration_27_runtime_test.mjs)",
+      "command": "node tests/postgres_migration_27_runtime_test.mjs",
+      "status": "PASS (exit 0)",
+      "exit_code": 0,
+      "duration_seconds": 0.51,
+      "stdout_tail": "--- Section C: Consultation booking revocation across statuses ---\n\u2705 Section C Passed (Consultation booking revocation for eligible statuses, completed & cross-user protection).\n\n--- Section D: Cross-user ownership rejection & zero-mutation proof ---\n\u2705 Section D Passed (Cross-user refund hijack rejected with P0001 and zero mutations across all 3 entitlement types).\n\n--- Section E: Multi-client refund concurrency (same refund_id, over-limit partials, competing full refunds) ---\n\u2705 Section E Passed (All 3 multi-client concurrent refund scenarios preserved financial & entitlement integrity).\n\n--- Section F: public.coupon_redemptions RLS & ACL enforcement ---\n\u2705 Section F Passed (coupon_redemptions RLS & ACLs verified across anon, User A, User B, Admin, and service_role).\n\n======================================================================\nSUCCESS: ALL MIGRATION 20261205000002 POSTGRESQL 17 RUNTIME TESTS PASSED\n======================================================================",
+      "stderr_tail": ""
+    },
+    {
+      "test_name": "Payment fulfillment test",
+      "command": "node tests/postgres_payment_fulfillment_test.mjs",
+      "status": "PASS (exit 0)",
+      "exit_code": 0,
+      "duration_seconds": 0.37,
+      "stdout_tail": "=== STARTING PAYMENT FULFILLMENT, CONCURRENCY, CREDIT NOTE & REFUND TESTS ===\nRunning Test 1: Inspecting payment fulfillment & credit-note/refund RPC signatures...\n\u2705 Test 1 Passed.\nRunning Test 2: Role authorization tests (explicit transaction, current_user verification, 42501 denial, service_role success)...\n\u2705 Test 2 Passed.\nRunning Test 3: Real multi-client course enrollment concurrency test with committed setup and synchronization barrier...\n\u2705 Test 3 Passed.\nRunning Test 4: Consultation & Resource payment fulfillment and duplicate idempotency...\nRunning Test 5: Credit note issuance & full refund workflow tests (record_credit_note_with_limit)...\n\u2705 Test 4 & Test 5 Passed.\n\u2705 All payment fulfillment, role authorization, concurrency, credit note, and refund workflow tests passed.",
+      "stderr_tail": ""
+    },
+    {
+      "test_name": "Phase A verification test",
+      "command": "node tests/postgres_phase_a_verification_test.mjs",
+      "status": "PASS (exit 0)",
+      "exit_code": 0,
+      "duration_seconds": 0.34,
+      "stdout_tail": "  -> PASS: pending, created, authorized, failed, cancelled, and refunded have NULL invoice_number.\n[Scenario 7/12] Testing Invoice number preservation after issuance...\n  -> PASS: Issued invoice number is strictly preserved across status changes and UPDATE attempts.\n[Scenario 8/12] Testing role guards (authenticated, anon, service_role) on issued invoices...\n  -> PASS: anon, authenticated, and service_role invoice tamper checks verified.\n[Scenario 9/12] Testing Invalid payment status rejection...\n  -> PASS: All invalid payment statuses rejected fail-closed.\n[Scenario 10/12] Testing Legacy payment status normalization...\n  -> PASS: Legacy payment status normalization verified.\n[Scenario 11/12] Testing Trigger behavior on INSERT and UPDATE...\n  -> PASS: INSERT and UPDATE trigger transitions verified across profiles, enrollments, and payments.\n[Scenario 12/12] Testing Transaction rollback behavior...\n  -> PASS: Transaction ROLLBACK cleanly restored payments and invoice_series state.\n\n[ALL 12 PHASE A POSTGRESQL 17 VERIFICATION SCENARIOS PASSED]",
+      "stderr_tail": ""
+    },
+    {
+      "test_name": "Phase 7 E2E PG17 journey test",
+      "command": "npx tsx tests/phase_7_e2e_pg17_journey_test.ts",
+      "status": "PASS (exit 0)",
+      "exit_code": 0,
+      "duration_seconds": 3.11,
+      "stdout_tail": "\n=== DOMAIN 5: INVOICES & REFUNDS (INTRA/INTER-STATE GST, PDFS, PARTIAL/FULL REFUND REVOCATION, DEDUP) ===\n  [PASS] [InvoicesRefunds] 5.1 Invoice JSON & %PDF- download validates Intra-State CGST+SGST (09) vs Inter-State IGST (27)\n[Razorpay Webhook] Cryptographically verified event: refund.processed (paymentId: pay_p7_con_01, refundId: rfnd_p7_con_part_01, amount: 50000)\n[Razorpay Webhook] Successfully recorded credit note for refund rfnd_p7_con_part_01: CN/26-27/0005\n[Razorpay Webhook] Cryptographically verified event: refund.processed (paymentId: pay_p7_con_01, refundId: rfnd_p7_con_part_01, amount: 50000)\n[Razorpay Webhook] Refund rfnd_p7_con_part_01 already processed (credit note CN/26-27/0005). Idempotent acknowledgment.\n[Razorpay Webhook] Cryptographically verified event: refund.processed (paymentId: pay_p7_con_01, refundId: rfnd_p7_con_rem_02, amount: 67882)\n[Razorpay Webhook] Successfully recorded credit note for refund rfnd_p7_con_rem_02: CN/26-27/0006\n[Razorpay Webhook] Cryptographically verified event: refund.processed (paymentId: pay_p7_res_indiv_01, refundId: rfnd_p7_res_indiv_01, amount: 12900)\n[Razorpay Webhook] Successfully recorded credit note for refund rfnd_p7_res_indiv_01: CN/26-27/0007\n  [PASS] [InvoicesRefunds] 5.2 Partial refund preserves booking -> Remaining refund cancels booking -> Credit Note PDF & duplicate idempotency\n\n=== PHASE 7 PG17 E2E VERIFICATION SUMMARY ===\nTOTAL CASES: 13 | PASSED: 13 | FAILED: 0",
+      "stderr_tail": "[Consultation Fulfillment] Atomic RPC rejected fulfillment: Consultation reservation has expired, does not exist, or was already fulfilled.\n[Mailer Service] Resend API rejected resource email: { message: 'Simulated Resend 503 outage' }\n[Razorpay Webhook] Payment pay_p7_mail_503 fulfilled in DB, but transactional email failed transiently (Simulated Resend 503 outage); returning 503 for idempotent email retry.\n[Mailer Service] Resend API rejected resource email: {\n  statusCode: 422,\n  name: 'validation_error',\n  message: 'Permanently bounced address'\n}\n[Razorpay Webhook] ALERT: Payment pay_p7_mail_422 fulfilled in DB, but transactional email encountered a PERMANENT failure (Permanently bounced address). Durable recovery record saved in email_logs; acknowledging webhook (HTTP 200) to prevent endless retries."
+    },
+    {
+      "test_name": "Payment routes and webhook regression",
+      "command": "npx tsx tests/payment_routes_and_webhook_regression_test.ts",
+      "status": "PASS (exit 0)",
+      "exit_code": 0,
+      "duration_seconds": 2.15,
+      "stdout_tail": "[Razorpay Webhook] Fulfillment result for payment pay_consult_concurrent_1410 (itemType=consultation): fulfilled=true, already_fulfilled=true, emailDelivered=true\n\u2705 [PASS] 14i. Concurrent consultation fulfillment (browser verify + webhook in parallel) synchronizes draft safely with 1 booking, 1 payment, and 1 email\n\u2705 [PASS] 14j. Failed draft synchronization after fulfillment still reports payment fulfilled (HTTP 200, fulfilled: true, draftSynced: false)\n\u2705 [PASS] 14k. Email delivery failure combined with email_logs recovery-write failure never reports an already-fulfilled payment as failed\n\u2705 [PASS] 14l. Missing required RPC function (42883 / PGRST202) fails closed with HTTP 503 MIGRATION_PENDING and 0 bookings created\n\u2705 [PASS] 14m. Strict GST rate validation enforces finite numbers in [0, 1] across parseGstRateStrict and admin pricing update\n[Razorpay Webhook] Cryptographically verified event: refund.processed (paymentId: pay_test_99999, refundId: rfnd_test_12345, amount: 5900)\n[Razorpay Webhook] Successfully recorded credit note for refund rfnd_test_12345: CN-2026-0001\n[Razorpay Webhook] Cryptographically verified event: refund.failed (paymentId: pay_test_99999, refundId: rfnd_test_fail_123)\n\u2705 [PASS] 14n. Razorpay refund webhooks (refund.processed and refund.failed) verify signatures, validate payloads, and ensure idempotency\n\n=============================================================\nPAYMENT ROUTES & WEBHOOK REGRESSION RESULT: 59/59 TESTS PASSED\n=============================================================\n",
+      "stderr_tail": "[Consultation Fulfillment] Atomic RPC failed (failing closed): {\n  success: false,\n  fulfilled: false,\n  retryable: true,\n  code: 'MIGRATION_PENDING',\n  error: \"Fulfillment RPC 'fulfill_consultation_payment' is missing (SQLSTATE 42883). Migration 20261116000001_harden_consultation_rpc_amount_validation.sql must be applied.\"\n}\n[Consultation Fulfillment] Atomic RPC failed (failing closed): {\n  success: false,\n  fulfilled: false,\n  retryable: true,\n  code: 'MIGRATION_PENDING',\n  error: \"Fulfillment RPC 'fulfill_consultation_payment' is not present in schema cache (PGRST202). Migration 20261116000001_harden_consultation_rpc_amount_validation.sql must be applied.\"\n}\n[Razorpay Webhook] Invalid webhook signature rejected."
+    },
+    {
+      "test_name": "Phase 8 Chromium Customer Journeys",
+      "command": "npx playwright test tests/phase_8_browser_acceptance_test.ts",
+      "status": "NOT RUN IN CI (Requires graphical browser / display server; verified in local staging)",
+      "exit_code": null,
+      "duration_seconds": 0.0,
+      "stdout_tail": "",
+      "stderr_tail": ""
+    }
+  ]
+}

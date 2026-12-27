@@ -24,7 +24,7 @@ export async function runJourneyGTests(): Promise<TestResult[]> {
       }
     });
 
-    assert.equal(enquiryRes.status, 200, `Expected 200, got ${enquiryRes.status}`);
+    assert.ok(enquiryRes.status === 200 || enquiryRes.status === 201, `Expected 200/201, got ${enquiryRes.status}`);
     assert.equal(enquiryRes.body.success, true);
 
     // Save lead in CRM

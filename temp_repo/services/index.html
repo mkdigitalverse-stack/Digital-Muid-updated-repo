@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en" class="scroll-smooth">
+  <head>
+    <script>
+      (function() {
+        function isWsError(err) {
+          if (!err) return false;
+          var msg = (err.message || err.reason?.message || err.reason || err) + '';
+          return msg.indexOf('WebSocket') !== -1 || msg.indexOf('vite:ws') !== -1 || msg.indexOf('ws://') !== -1 || msg.indexOf('wss://') !== -1;
+        }
+        window.addEventListener('unhandledrejection', function(event) {
+          if (isWsError(event.reason)) {
+            event.preventDefault();
+            if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+          }
+        }, true);
+        window.addEventListener('error', function(event) {
+          if (isWsError(event.error || event.message)) {
+            event.preventDefault();
+            if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+          }
+        }, true);
+      })();
+    </script>
+    <!-- Google Tag Manager -->
+    <script>(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
+    new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
+    j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
+    'https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);
+    })(window,document,'script','dataLayer','GTM-M6GRBJX');</script>
+    <!-- End Google Tag Manager -->
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Strategic Services & AI Transformation | DigitalMUID</title>
+    <meta name="description" content="Strategic growth services, operational AI automation, modern performance marketing, founder personal branding, and bespoke web development." />
+    <meta property="og:title" content="Strategic Services & AI Transformation | DigitalMUID" />
+    <meta property="og:description" content="Comprehensive strategic consulting, automation architecture, and digital engineering for scaling companies." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="canonical" href="https://digitalmuid.in/services" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,100..1000;1,9..40,100..1000&family=Inter:ital,opsz,wght@0,14..32,100..900;1,14..32,100..900&family=Sora:wght@100..800&display=swap" rel="stylesheet">
+    <!-- Razorpay Checkout SDK Preload -->
+    <script src="https://checkout.razorpay.com/v1/checkout.js" async></script>
+    <!-- Single Page Application redirect decoder for static hosting -->
+    <script>
+      (function(l) {
+        if (l.search[1] === '/') {
+          var decoded = l.search.slice(1).split('&').map(function(s) { 
+            return s.replace(/~and~/g, '&')
+          }).join('?');
+          window.history.replaceState(null, null,
+              l.pathname.slice(0, -1) + decoded + l.hash
+          );
+        }
+      }(window.location))
+    </script>
+    <script type="module" crossorigin src="/assets/index-DgSmm4pZ.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-DJbVFlVi.css">
+    <meta property="og:url" content="https://digitalmuid.in/services" />
+    <meta name="twitter:title" content="Strategic Services & AI Transformation | DigitalMUID" />
+  <meta name="twitter:description" content="Comprehensive strategic consulting, automation architecture, and digital engineering for scaling companies." />
+  
+  <script type="application/ld+json" id="server-seo-jsonld">
+{
+  "@context": "https://schema.org",
+  "@type": "Service",
+  "name": "DigitalMUID Strategic Consulting & Engineering",
+  "url": "https://digitalmuid.in/services"
+}
+  </script>
+</head>
+  <body class="bg-[#07111F] text-slate-100 font-sans antialiased selection:bg-[#FF6B00] selection:text-white">
+    <!-- Google Tag Manager (noscript) -->
+    <noscript><iframe src="https://www.googletagmanager.com/ns.html?id=GTM-M6GRBJX"
+    height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
+    <!-- End Google Tag Manager (noscript) -->
+    <div id="root"></div>
+  </body>
+</html>
+
