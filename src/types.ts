@@ -152,6 +152,28 @@ export type ResourceType =
   | 'Blueprint'
   | 'Other';
 
+export interface CheckoutFaqItem {
+  q: string;
+  a: string;
+}
+
+export interface CheckoutTestimonialItem {
+  quote: string;
+  author: string;
+  role: string;
+}
+
+export interface CheckoutConfig {
+  checkoutTitle?: string;
+  coverImage?: string;
+  richDescription?: string;
+  ctaButtonText?: string;
+  highlights?: string[];
+  whatsIncluded?: string[];
+  faqs?: CheckoutFaqItem[];
+  testimonials?: CheckoutTestimonialItem[];
+}
+
 export interface Resource {
   id: string;
   title: string;
@@ -189,6 +211,8 @@ export interface Resource {
   originalPrice?: number;
   currency?: string;
   paymentDescription?: string;
+  checkoutConfig?: CheckoutConfig | null;
+  checkout_config?: CheckoutConfig | null;
 }
 
 export interface CourseLesson {
@@ -329,6 +353,8 @@ export interface Course {
   seo_description?: string; // db alias
   ogImage?: string;
   og_image?: string; // db alias
+  checkoutConfig?: CheckoutConfig | null;
+  checkout_config?: CheckoutConfig | null;
   createdAt?: string;
   created_at?: string; // db alias
   updatedAt?: string;

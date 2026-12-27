@@ -3,6 +3,7 @@ import { Resource } from '../types';
 import { slugify } from './articleService';
 import { generateResourcePdfBlob } from '../utils/pdfGenerator';
 import { getStoredGuestResourceToken } from './paymentService';
+import { normalizeCheckoutConfig } from '../utils/checkoutConfig';
 
 export const BUNDLE_RESOURCE_ID = '2d50e5e3-711d-4461-a70d-0ed54dd29f17';
 export const BUNDLE_SLUG = 'meta-ads-campaign-planner-bundle';
@@ -170,7 +171,9 @@ export const mapDbRowToResource = (row: any): Resource => {
     price: resolvedPrice,
     originalPrice: resolvedOriginalPrice,
     currency: String(row.currency || 'INR'),
-    paymentDescription: row.payment_description || row.paymentDescription || undefined
+    paymentDescription: row.payment_description || row.paymentDescription || undefined,
+    checkoutConfig: normalizeCheckoutConfig(row.checkout_config ?? row.checkoutConfig) || undefined,
+    checkout_config: normalizeCheckoutConfig(row.checkout_config ?? row.checkoutConfig) || undefined
   };
 };
 
@@ -309,6 +312,11 @@ export const mapResourceToDbPayload = (r: Partial<Resource>): Record<string, any
     payload.what_is_included = Array.isArray(r.whatIsIncluded)
       ? r.whatIsIncluded.map((item) => String(item).trim()).filter(Boolean)
       : [];
+  }
+
+  if (r.checkoutConfig !== undefined || r.checkout_config !== undefined) {
+    const rawCfg = r.checkoutConfig !== undefined ? r.checkoutConfig : r.checkout_config;
+    payload.checkout_config = normalizeCheckoutConfig(rawCfg);
   }
 
   payload.updated_at = new Date().toISOString();

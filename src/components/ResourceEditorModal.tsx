@@ -25,11 +25,15 @@ import {
   AlertCircle,
   IndianRupee,
   ShieldAlert,
-  Lock
+  Lock,
+  CreditCard
 } from 'lucide-react';
 import { Resource, ResourceType } from '../types';
 import { slugify } from '../services/articleService';
 import { resourceService } from '../services/resourceService';
+import { CHECKOUT_IMAGE_ACCEPT_ATTR, validateCheckoutCoverImageFile } from '../utils/imageUploadValidation';
+import { CheckoutConfigEditor, CheckoutConfigDraft } from './CheckoutConfigEditor';
+import { createEmptyCheckoutConfigDraft, normalizeCheckoutConfig, hasCheckoutConfigContent } from '../utils/checkoutConfig';
 
 interface ResourceEditorModalProps {
   isOpen: boolean;
@@ -106,6 +110,12 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
   const [seoTitle, setSeoTitle] = useState('');
   const [seoDescription, setSeoDescription] = useState('');
 
+  // Phase 1 Checkout Customization State
+  const [isCheckoutConfigOpen, setIsCheckoutConfigOpen] = useState(false);
+  const [checkoutConfigDraft, setCheckoutConfigDraft] = useState<CheckoutConfigDraft>(() =>
+    createEmptyCheckoutConfigDraft(null)
+  );
+
   // File Upload State
   const [isUploadingFile, setIsUploadingFile] = useState(false);
   const [isUploadingThumb, setIsUploadingThumb] = useState(false);
@@ -164,6 +174,9 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
         setFormError(null);
         setSeoTitle(initialResource.seoTitle || '');
         setSeoDescription(initialResource.seoDescription || '');
+        const initialCfg = initialResource.checkoutConfig ?? initialResource.checkout_config ?? null;
+        setCheckoutConfigDraft(createEmptyCheckoutConfigDraft(initialCfg));
+        setIsCheckoutConfigOpen(hasCheckoutConfigContent(initialCfg) || resolvedAccess === 'paid');
         setActiveDeliveryTab(initialResource.externalUrl && !initialResource.fileUrl ? 'external' : 'file');
       } else {
         // Defaults for new resource
@@ -190,6 +203,8 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
         setFormError(null);
         setSeoTitle('');
         setSeoDescription('');
+        setCheckoutConfigDraft(createEmptyCheckoutConfigDraft(null));
+        setIsCheckoutConfigOpen(false);
         setActiveDeliveryTab('file');
       }
       setUploadNotice(null);
@@ -277,9 +292,9 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
     // Reset input value so same file can be selected again
     e.target.value = '';
 
-    // Max 5MB image
-    if (file.size > 5 * 1024 * 1024) {
-      setThumbNotice('Image exceeds 5MB limit. Please select a smaller image file.');
+    const validation = await validateCheckoutCoverImageFile(file);
+    if (!validation.valid) {
+      setThumbNotice(validation.error || 'Only PNG, JPEG, and WebP images up to 5MB are allowed.');
       setThumbNoticeType('error');
       return;
     }
@@ -296,11 +311,8 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
         setThumbNoticeType('success');
       } else {
         console.warn('[Thumb Upload Notice]', error);
-        // Create local object URL for preview if storage bucket is not ready
-        const localPreview = URL.createObjectURL(file);
-        setThumbnailUrl(localPreview);
-        setThumbNotice('Image selected (preview mode).');
-        setThumbNoticeType('info');
+        setThumbNotice(error || 'Image upload failed. Please try again.');
+        setThumbNoticeType('error');
       }
     } catch (err: any) {
       console.warn('[Thumb Upload Error]', err);
@@ -352,7 +364,9 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
       featured: isFeatured,
       publishedAt: publishedAt || undefined,
       seoTitle: seoTitle.trim() || undefined,
-      seoDescription: seoDescription.trim() || undefined
+      seoDescription: seoDescription.trim() || undefined,
+      checkoutConfig: normalizeCheckoutConfig(checkoutConfigDraft),
+      checkout_config: normalizeCheckoutConfig(checkoutConfigDraft)
     };
   };
 
@@ -820,7 +834,7 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
                     ref={thumbInputRef}
                     onChange={handleThumbUpload}
                     className="hidden"
-                    accept="image/jpeg,image/png,image/webp,image/svg+xml,image/gif"
+                    accept={CHECKOUT_IMAGE_ACCEPT_ATTR}
                   />
                   <button
                     type="button"
@@ -1023,6 +1037,42 @@ export const ResourceEditorModal: React.FC<ResourceEditorModalProps> = ({
                         {seoDescription || description || 'Download and access strategic digital growth assets.'}
                       </div>
                     </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Phase 1 Checkout Customization */}
+              <div className="rounded-2xl bg-slate-950 border border-slate-800 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setIsCheckoutConfigOpen(!isCheckoutConfigOpen)}
+                  className="w-full px-4 py-3 flex items-center justify-between text-left text-xs font-bold text-white hover:bg-slate-900/50 transition-colors"
+                >
+                  <div className="flex items-center gap-2">
+                    <CreditCard className="w-4 h-4 text-[#FF6B00]" />
+                    <span>Checkout Page Customization</span>
+                    {hasCheckoutConfigContent(checkoutConfigDraft) && (
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-mono">
+                        Customized
+                      </span>
+                    )}
+                  </div>
+                  {isCheckoutConfigOpen ? (
+                    <ChevronUp className="w-4 h-4 text-slate-400" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-slate-400" />
+                  )}
+                </button>
+
+                {isCheckoutConfigOpen && (
+                  <div className="p-4 pt-2 border-t border-slate-800/80">
+                    <CheckoutConfigEditor
+                      value={checkoutConfigDraft}
+                      onChange={setCheckoutConfigDraft}
+                      productType="resource"
+                      defaultTitle={title}
+                      defaultCoverImage={thumbnailUrl}
+                    />
                   </div>
                 )}
               </div>

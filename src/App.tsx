@@ -26,6 +26,7 @@ import { ConsultationPage } from './pages/ConsultationPage';
 import { ConsultationConfirmationPage } from './pages/ConsultationConfirmationPage';
 import { ContactPage } from './pages/ContactPage';
 import { AdminPage } from './pages/AdminPage';
+import { CheckoutDemoPreviewPage } from './pages/CheckoutDemoPreviewPage';
 import { AuthPage } from './pages/AuthPage';
 import { StudentDashboardPage } from './pages/StudentDashboardPage';
 import { MyCoursesPage } from './pages/MyCoursesPage';
@@ -42,7 +43,7 @@ const MainApp: React.FC = () => {
     return window.location.pathname || '/';
   });
 
-  const { isSearchOpen, setIsSearchOpen, isPasswordRecovery } = useApp();
+  const { isSearchOpen, setIsSearchOpen, isPasswordRecovery, isAdminAuthenticated, isAuthLoading } = useApp();
   const [selectedResourceIdForModal, setSelectedResourceIdForModal] = useState<string | null>(null);
   const [lastConfirmedBooking, setLastConfirmedBooking] = useState<Booking | null>(null);
 
@@ -235,6 +236,13 @@ const MainApp: React.FC = () => {
     if (path === '/verify' || path === '/verify-certificate') {
       return <CertificateVerifyPage navigate={navigate} />;
     }
+    if (path === '/admin/checkout-demo') {
+      if (isAuthLoading || !isAdminAuthenticated) {
+        return <AdminPage navigate={navigate} />;
+      }
+      return <CheckoutDemoPreviewPage navigate={navigate} />;
+    }
+
     if (path === '/admin' || path.startsWith('/admin/')) {
       return <AdminPage navigate={navigate} />;
     }

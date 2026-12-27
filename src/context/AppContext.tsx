@@ -56,6 +56,7 @@ import {
   Certificate,
   PaymentRecord
 } from '../types';
+import { normalizeCheckoutConfig } from '../utils/checkoutConfig';
 import {
   INITIAL_ARTICLES,
   INITIAL_VIDEOS,
@@ -134,8 +135,8 @@ interface AppContextType {
   courses: Course[];
   coursesLoading: boolean;
   refreshCourses: () => Promise<void>;
-  addCourse: (course: Partial<Course>) => Promise<{ data: Course | null; error: any }>;
-  updateCourse: (id: string, course: Partial<Course>) => Promise<{ data: Course | null; error: any }>;
+  addCourse: (course: Partial<Course>, options?: { suppressSuccessToast?: boolean }) => Promise<{ data: Course | null; error: any }>;
+  updateCourse: (id: string, course: Partial<Course>, options?: { suppressSuccessToast?: boolean }) => Promise<{ data: Course | null; error: any }>;
   deleteCourse: (id: string) => Promise<{ success: boolean; error: any }>;
   publishCourse: (id: string) => Promise<{ data: Course | null; error: any }>;
   unpublishCourse: (id: string) => Promise<{ data: Course | null; error: any }>;
@@ -1036,6 +1037,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setPaymentsError(null);
       setCourseWishlist([]);
       setIsWishlistLoading(false);
+      setStudentResourcePurchases([]);
       return;
     }
 
@@ -3133,6 +3135,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         leadCaptureRequired: true,
         seoTitle: resource.seoTitle,
         seoDescription: resource.seoDescription,
+        checkoutConfig: normalizeCheckoutConfig(resource.checkoutConfig ?? resource.checkout_config) || undefined,
+        checkout_config: normalizeCheckoutConfig(resource.checkoutConfig ?? resource.checkout_config) || undefined,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString()
       };
@@ -3179,6 +3183,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const fileUrl = updated.fileUrl || updated.downloadUrl || r.fileUrl || r.downloadUrl;
           const thumb = updated.thumbnailUrl || updated.coverImage || r.thumbnailUrl || r.coverImage;
 
+          const resolvedCheckoutConfig =
+            updated.checkoutConfig !== undefined || updated.checkout_config !== undefined
+              ? (normalizeCheckoutConfig(updated.checkoutConfig ?? updated.checkout_config) || undefined)
+              : r.checkoutConfig;
+
           const resObj: Resource = {
             ...r,
             ...updated,
@@ -3190,6 +3199,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             coverImage: thumb,
             isFeatured,
             featured: isFeatured,
+            checkoutConfig: resolvedCheckoutConfig,
+            checkout_config: resolvedCheckoutConfig,
             updatedAt: new Date().toISOString()
           };
           updatedRes = resObj;
@@ -3336,13 +3347,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
-  const addCourse = async (course: Partial<Course>): Promise<{ data: Course | null; error: any }> => {
+  const addCourse = async (course: Partial<Course>, options?: { suppressSuccessToast?: boolean }): Promise<{ data: Course | null; error: any }> => {
     try {
       if (isSupabaseConfigured()) {
         const res = await courseService.insertCourse(course);
         if (res.data) {
           setCourses(prev => [res.data!, ...prev.filter(c => c.id !== res.data!.id && c.slug !== res.data!.slug)]);
-          notify(res.data.status === 'published' ? 'Course published successfully' : 'Draft course saved to CMS', 'success');
+          if (!options?.suppressSuccessToast) notify(res.data.status === 'published' ? 'Course published successfully' : 'Draft course saved to CMS', 'success');
           return { data: res.data, error: null };
         } else {
           const isTableMissing = res.error?.code === 'PGRST205';
@@ -3413,11 +3424,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         seoTitle: course.seoTitle,
         seoDescription: course.seoDescription,
         ogImage: course.ogImage,
+        checkoutConfig: normalizeCheckoutConfig(course.checkoutConfig ?? course.checkout_config) || undefined,
+        checkout_config: normalizeCheckoutConfig(course.checkoutConfig ?? course.checkout_config) || undefined,
         createdAt: new Date().toISOString()
       };
 
       setCourses(prev => [newCourse, ...prev]);
-      notify(newCourse.status === 'published' ? 'Course published to catalog' : 'Draft course saved to CMS', 'success');
+      if (!options?.suppressSuccessToast) notify(newCourse.status === 'published' ? 'Course published to catalog' : 'Draft course saved to CMS', 'success');
       return { data: newCourse, error: null };
     } catch (err: any) {
       console.error('[AppContext] Error adding course:', err);
@@ -3426,13 +3439,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const updateCourse = async (id: string, updated: Partial<Course>): Promise<{ data: Course | null; error: any }> => {
+  const updateCourse = async (id: string, updated: Partial<Course>, options?: { suppressSuccessToast?: boolean }): Promise<{ data: Course | null; error: any }> => {
     try {
       if (isSupabaseConfigured()) {
         const res = await courseService.updateCourse(id, updated);
         if (res.data) {
           setCourses(prev => prev.map(c => (c.id === id ? res.data! : c)));
-          notify(res.data.status === 'published' ? 'Course updated & published' : 'Draft updated in CMS', 'success');
+          if (!options?.suppressSuccessToast) notify(res.data.status === 'published' ? 'Course updated & published' : 'Draft updated in CMS', 'success');
           return { data: res.data, error: null };
         } else {
           const isTableMissing = res.error?.code === 'PGRST205';
@@ -3454,6 +3467,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             : (updated.featured !== undefined ? Boolean(updated.featured) : (c.isFeatured ?? c.featured ?? false));
           const title = (updated.title || updated.name || c.title || c.name).trim();
 
+          const resolvedCheckoutConfig =
+            updated.checkoutConfig !== undefined || updated.checkout_config !== undefined
+              ? (normalizeCheckoutConfig(updated.checkoutConfig ?? updated.checkout_config) || undefined)
+              : c.checkoutConfig;
+
           const resCourse: Course = {
             ...c,
             ...updated,
@@ -3461,6 +3479,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             name: title,
             isFeatured,
             featured: isFeatured,
+            checkoutConfig: resolvedCheckoutConfig,
+            checkout_config: resolvedCheckoutConfig,
             updatedAt: new Date().toISOString()
           };
           updatedCourse = resCourse;
@@ -3468,7 +3488,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         })
       );
 
-      notify(updated.status === 'published' ? 'Course updated & published' : 'Course updated in CMS', 'success');
+      if (!options?.suppressSuccessToast) notify(updated.status === 'published' ? 'Course updated & published' : 'Course updated in CMS', 'success');
       return { data: updatedCourse, error: null };
     } catch (err: any) {
       console.error('[AppContext] Error updating course:', err);
