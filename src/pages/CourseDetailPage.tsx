@@ -30,6 +30,9 @@ import { paymentService } from '../services/paymentService';
 import { loadRazorpayCheckoutScript, getClientRazorpayKeyId } from '../lib/razorpay';
 import { isSupabaseConfigured } from '../lib/supabase';
 import { evaluateCoursePricing, formatCoursePriceDisplay } from '../utils/coursePricing';
+import { normalizeCheckoutConfig } from '../utils/checkoutConfig';
+import { selectCourseForSlug } from '../utils/courseCheckout';
+import { CourseCheckoutCustomizationDetails } from '../components/CheckoutCustomizationDisplay';
 
 interface CourseDetailPageProps {
   slug: string;
@@ -66,6 +69,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
       return;
     }
 
+    setFetchedCourse(null);
     setIsFetchingRemote(true);
     courseService.fetchCourseBySlug(slug).then((res) => {
       if (!isMounted) return;
@@ -89,9 +93,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
   }, [slug]);
 
   const localCourse = courses.find((c) => c.slug === slug);
-  const course = isSupabaseConfigured()
-    ? (fetchedCourse || localCourse || null)
-    : (fetchedCourse || localCourse);
+  const course = selectCourseForSlug(slug, fetchedCourse, localCourse);
 
   // Course Enrollment & Payment Modal State
   const [isEnrollModalOpen, setIsEnrollModalOpen] = useState(false);
@@ -223,8 +225,18 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
     );
   }
 
-  const thumbnail = course.thumbnail || course.thumbnailUrl || course.coverImage;
+  const thumbnail = course.thumbnail || course.coverImage;
   const highlights = Array.isArray(course.highlights) ? course.highlights : [];
+  const pricing = evaluateCoursePricing(course);
+  const checkoutConfig = normalizeCheckoutConfig(course.checkoutConfig ?? course.checkout_config);
+  const checkoutTitle = checkoutConfig?.checkoutTitle || course.title;
+  const configuredCtaText = checkoutConfig?.ctaButtonText;
+  const paymentCtaLabel = configuredCtaText
+    ? configuredCtaText.includes('₹') || configuredCtaText.includes('INR')
+      ? configuredCtaText
+      : `${configuredCtaText} (${formatCoursePriceDisplay(pricing.effectivePrice)})`
+    : `Pay with Razorpay (${formatCoursePriceDisplay(pricing.effectivePrice)})`;
+  const signInCtaLabel = configuredCtaText || 'Sign In / Register to Enroll';
   const curriculum = normalizeCourseCurriculum(course.curriculum || (course as any).modules);
 
   const isEnrolled = Boolean(
@@ -233,8 +245,6 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
       (e) => (e.courseId === course.id || e.course?.slug === course.slug) && isEnrollmentActive(e)
     )
   );
-
-  const pricing = evaluateCoursePricing(course);
 
   const handleInitiateRazorpayCheckout = async () => {
     if (!course?.id) return;
@@ -778,7 +788,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
         >
           <div
             id="course-enrollment-modal"
-            className="w-full max-w-lg bg-[#0B1526] border border-slate-700/90 rounded-3xl p-6 sm:p-8 space-y-6 relative shadow-2xl animate-in fade-in zoom-in-95 duration-150 my-8"
+            className="w-full max-w-2xl max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain bg-[#0B1526] border border-slate-700/90 rounded-3xl p-4 sm:p-8 space-y-6 relative shadow-2xl animate-in fade-in zoom-in-95 duration-150 my-4 sm:my-8"
             onClick={(e) => e.stopPropagation()}
           >
             <button
@@ -1019,9 +1029,15 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
                   /* Unauthenticated Visitor State */
                   <div className="space-y-5 py-2">
                     <div className="space-y-1">
-                      <h3 className="text-xl font-display font-bold text-white">Enroll in {course.title}</h3>
+                      <h3 className="text-xl font-display font-bold text-white">Enroll in {checkoutTitle}</h3>
                       <p className="text-xs text-slate-400">Sign in to your student account to enroll directly via Razorpay.</p>
                     </div>
+
+                    <CourseCheckoutCustomizationDetails
+                      course={course}
+                      title={checkoutTitle}
+                      config={checkoutConfig}
+                    />
 
                     <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-3">
                       <div className="flex items-center gap-3">
@@ -1047,7 +1063,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
                       className="w-full py-3.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm transition-all flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <UserIcon className="w-4 h-4" />
-                      <span>Sign In / Register to Enroll</span>
+                      <span>{signInCtaLabel}</span>
                       <ArrowRight className="w-4 h-4" />
                     </button>
 
@@ -1068,6 +1084,12 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
                       <h3 className="text-xl font-display font-bold text-white">Complete Masterclass Enrollment</h3>
                       <p className="text-xs text-slate-400">Direct online payment processed securely by Razorpay.</p>
                     </div>
+
+                    <CourseCheckoutCustomizationDetails
+                      course={course}
+                      title={checkoutTitle}
+                      config={checkoutConfig}
+                    />
 
                     {/* Authenticated Identity Pill */}
                     <div className="p-3 rounded-2xl bg-slate-950 border border-slate-800 flex items-center justify-between text-xs">
@@ -1090,7 +1112,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
                       <div className="flex justify-between items-start">
                         <div className="space-y-0.5 max-w-[65%]">
                           <div className="text-[11px] text-slate-400 uppercase font-mono tracking-wider">Course Selection</div>
-                          <div className="text-sm font-bold text-white leading-snug">{course.title}</div>
+                          <div className="text-sm font-bold text-white leading-snug">{checkoutTitle}</div>
                         </div>
                         <div className="text-right shrink-0 pl-3">
                           <div className="text-lg font-bold font-mono text-emerald-400">
@@ -1160,9 +1182,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
                         <>
                           <CreditCard className="w-4 h-4" />
                           <span>
-                            {pricing.isFree
-                              ? 'Free Access — Submit Enquiry'
-                              : `Pay with Razorpay (${formatCoursePriceDisplay(pricing.effectivePrice)})`}
+                            {pricing.isFree ? 'Free Access — Submit Enquiry' : paymentCtaLabel}
                           </span>
                           <ArrowRight className="w-4 h-4" />
                         </>

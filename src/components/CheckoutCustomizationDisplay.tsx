@@ -1,6 +1,6 @@
 import React from 'react';
 import { CheckCircle2, HelpCircle, Quote, ListChecks } from 'lucide-react';
-import { CheckoutFaqItem, CheckoutTestimonialItem } from '../types';
+import type { CheckoutConfig, CheckoutFaqItem, CheckoutTestimonialItem, Course } from '../types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
 /**
@@ -127,6 +127,39 @@ export const CheckoutFaqsSection: React.FC<{
           </div>
         ))}
       </div>
+    </div>
+  );
+};
+
+export const CourseCheckoutCustomizationDetails: React.FC<{
+  course: Pick<Course, 'description' | 'thumbnail' | 'coverImage' | 'highlights'>;
+  title: string;
+  config: CheckoutConfig | null;
+}> = ({ course, title, config }) => {
+  const coverImage = config?.coverImage || course.thumbnail || course.coverImage;
+  const description = config?.richDescription || course.description;
+  const highlights =
+    config?.highlights && config.highlights.length > 0
+      ? config.highlights
+      : course.highlights || [];
+
+  return (
+    <div className="space-y-4">
+      {coverImage && (
+        <div className="aspect-[16/9] w-full overflow-hidden rounded-2xl border border-slate-700 bg-slate-950">
+          <img
+            src={coverImage}
+            alt={title}
+            className="h-full w-full object-cover"
+            referrerPolicy="no-referrer"
+          />
+        </div>
+      )}
+      {description && <CheckoutMarkdownCard content={description} />}
+      <CheckoutHighlightsCard highlights={highlights} title="What You Will Master" />
+      <CheckoutWhatsIncludedCard items={config?.whatsIncluded || []} />
+      <CheckoutTestimonialsSection testimonials={config?.testimonials || []} compact />
+      <CheckoutFaqsSection faqs={config?.faqs || []} compact />
     </div>
   );
 };
