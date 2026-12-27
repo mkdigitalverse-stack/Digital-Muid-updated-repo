@@ -4,6 +4,7 @@ import { slugify } from './articleService';
 import { generateResourcePdfBlob } from '../utils/pdfGenerator';
 import { getStoredGuestResourceToken } from './paymentService';
 import { normalizeCheckoutConfig } from '../utils/checkoutConfig';
+import { authService } from './authService';
 
 export const BUNDLE_RESOURCE_ID = '2d50e5e3-711d-4461-a70d-0ed54dd29f17';
 export const BUNDLE_SLUG = 'meta-ads-campaign-planner-bundle';
