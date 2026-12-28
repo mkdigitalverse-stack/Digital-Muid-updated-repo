@@ -14,6 +14,8 @@ import {
 } from '../services/paymentService';
 import { loadRazorpayCheckoutScript, getClientRazorpayKeyId } from '../lib/razorpay';
 import { findFrameworksForResource } from '../utils/frameworkRelationships';
+import { normalizeCheckoutConfig } from '../utils/checkoutConfig';
+import { ResourceCheckoutCustomizationDetails } from '../components/CheckoutCustomizationDisplay';
 
 /**
  * Authoritative frontend determination of whether a catalog resource is a paid product.
@@ -88,6 +90,17 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
     () => resources.filter((r) => r.status === 'published' || !r.status),
     [resources]
   );
+  const activePaidCheckoutConfig = useMemo(
+    () => normalizeCheckoutConfig(
+      activePaidCheckoutResource?.checkoutConfig ?? activePaidCheckoutResource?.checkout_config
+    ),
+    [activePaidCheckoutResource]
+  );
+  const activePaidCheckoutTitle =
+    activePaidCheckoutConfig?.checkoutTitle ||
+    activePaidCheckoutResource?.title ||
+    activePaidCheckoutResource?.name ||
+    'Digital Resource';
 
   const handleToggleResourceBookmark = async (resourceId: string) => {
     if (!currentUser) {
@@ -119,6 +132,13 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
     setPaidCheckoutError(null);
     setActivePaidCheckoutResource(res);
   }, [navigate, userProfile?.fullName, userProfile?.phone, currentUser?.email]);
+
+  useEffect(() => {
+    if (!activeDownloadResource || !isResourcePaid(activeDownloadResource)) return;
+    const paidResource = activeDownloadResource;
+    setActiveDownloadResource(null);
+    handleOpenPaidCheckout(paidResource);
+  }, [activeDownloadResource, handleOpenPaidCheckout]);
 
   const handleClosePaidCheckoutModal = () => {
     if (isProcessingPaidOrder) return;
@@ -791,7 +811,7 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
       </div>
 
       {/* Email Capture / Direct Download Modal */}
-      {activeDownloadResource && (
+      {activeDownloadResource && !isResourcePaid(activeDownloadResource) && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-lg bg-white border border-slate-200 rounded-3xl p-6 sm:p-8 space-y-6 relative shadow-2xl animate-in fade-in zoom-in-95 duration-150">
             <div className="absolute top-5 right-5 flex items-center gap-1.5">
@@ -816,65 +836,7 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
               </button>
             </div>
 
-            {isResourcePaid(activeDownloadResource) ? (
-              <div className="text-center py-6 space-y-6">
-                <div className="w-16 h-16 rounded-full bg-orange-50 text-[#FF6B00] flex items-center justify-center mx-auto border border-orange-200 shadow-xs">
-                  <Lock className="w-8 h-8" />
-                </div>
-
-                <div className="space-y-2">
-                  <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider bg-orange-50 text-[#FF6B00] border border-orange-200 font-interface">
-                    <Lock className="w-3.5 h-3.5" />
-                    <span>Paid Toolkit</span>
-                  </div>
-                  <h3 className="text-2xl font-display font-bold text-slate-900">
-                    {activeDownloadResource.title || activeDownloadResource.name}
-                  </h3>
-                  <p className="text-slate-600 text-xs max-w-sm mx-auto">
-                    {Boolean(hasPurchasedResource && (hasPurchasedResource(activeDownloadResource.id) || (activeDownloadResource.slug && hasPurchasedResource(activeDownloadResource.slug))))
-                      ? 'You have purchased this toolkit. Click below to access your files.'
-                      : 'This is a premium toolkit that requires payment before access.'}
-                  </p>
-                </div>
-
-                <div className="pt-2 flex flex-col sm:flex-row gap-3 justify-center items-center">
-                  {Boolean(hasPurchasedResource && (hasPurchasedResource(activeDownloadResource.id) || (activeDownloadResource.slug && hasPurchasedResource(activeDownloadResource.slug)))) ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const resToDeliver = activeDownloadResource;
-                        handleModalClose();
-                        handleDeliverPurchasedPaidResource(resToDeliver);
-                      }}
-                      className="w-full sm:flex-1 py-3.5 px-6 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer"
-                    >
-                      <Download className="w-4 h-4" />
-                      <span>Access Purchased Asset</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const resToBuy = activeDownloadResource;
-                        handleModalClose();
-                        handleOpenPaidCheckout(resToBuy);
-                      }}
-                      className="w-full sm:flex-1 py-3.5 px-6 rounded-xl bg-gradient-to-r from-[#FF6B00] to-[#E05300] hover:from-[#e66000] hover:to-[#c84800] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer"
-                    >
-                      <Lock className="w-4 h-4" />
-                      <span>Pay ₹{resolvePaidResourcePrice(activeDownloadResource)} & Unlock</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleModalClose}
-                    className="w-full sm:w-auto px-5 py-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
-                  >
-                    Close
-                  </button>
-                </div>
-              </div>
-            ) : isCompleted ? (
+            {isCompleted ? (
               <div className="text-center py-6 space-y-6">
                 <div className="w-16 h-16 rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto border border-emerald-200 shadow-xs">
                   <CheckCircle2 className="w-10 h-10" />
@@ -1032,8 +994,8 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
 
       {/* Individual Paid Resource Checkout Modal */}
       {activePaidCheckoutResource && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-3xl p-6 sm:p-8 space-y-6 relative shadow-2xl animate-in fade-in zoom-in-95 duration-150">
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-start sm:items-center justify-center overflow-y-auto overscroll-contain p-3 sm:p-4">
+          <div className="my-auto w-full max-w-2xl max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-2rem)] overflow-y-auto bg-white border border-slate-200 rounded-3xl p-4 sm:p-6 lg:p-8 space-y-5 sm:space-y-6 relative shadow-2xl animate-in fade-in zoom-in-95 duration-150">
             <button
               type="button"
               onClick={handleClosePaidCheckoutModal}
@@ -1048,15 +1010,21 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
                 <Lock className="w-3.5 h-3.5" />
                 <span>Individual Paid Asset · Instant Delivery</span>
               </div>
-              <h3 className="text-2xl font-display font-bold text-slate-900">
-                {activePaidCheckoutResource.title || activePaidCheckoutResource.name}
+              <h3 className="text-2xl font-display font-bold text-slate-900 pr-8">
+                {activePaidCheckoutTitle}
               </h3>
               <p className="text-xs text-slate-600 leading-relaxed">
                 Complete secure Razorpay checkout to immediately download this asset and receive a permanent backup copy in your inbox.
               </p>
             </div>
 
-            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex items-center justify-between">
+            <ResourceCheckoutCustomizationDetails
+              resource={activePaidCheckoutResource}
+              title={activePaidCheckoutTitle}
+              config={activePaidCheckoutConfig}
+            />
+
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
               <div>
                 <div className="text-[11px] font-mono uppercase text-slate-500 font-semibold">Single Asset License</div>
                 <div className="text-xs text-slate-600">
@@ -1146,7 +1114,7 @@ export const ResourcesPage: React.FC<ResourcesPageProps> = ({
                   ) : (
                     <>
                       <CreditCard className="w-4 h-4" />
-                      <span>Pay ₹{resolvePaidResourcePrice(activePaidCheckoutResource)} & Download Now</span>
+                      <span>{activePaidCheckoutConfig?.ctaButtonText || `Pay ₹${resolvePaidResourcePrice(activePaidCheckoutResource)} & Download Now`}</span>
                     </>
                   )}
                 </button>

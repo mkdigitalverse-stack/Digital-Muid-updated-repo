@@ -1,6 +1,6 @@
 import React from 'react';
 import { CheckCircle2, HelpCircle, Quote, ListChecks } from 'lucide-react';
-import type { CheckoutConfig, CheckoutFaqItem, CheckoutTestimonialItem, Course } from '../types';
+import type { CheckoutConfig, CheckoutFaqItem, CheckoutTestimonialItem, Course, Resource } from '../types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
 /**
@@ -158,6 +158,43 @@ export const CourseCheckoutCustomizationDetails: React.FC<{
       {description && <CheckoutMarkdownCard content={description} />}
       <CheckoutHighlightsCard highlights={highlights} title="What You Will Master" />
       <CheckoutWhatsIncludedCard items={config?.whatsIncluded || []} />
+      <CheckoutTestimonialsSection testimonials={config?.testimonials || []} compact />
+      <CheckoutFaqsSection faqs={config?.faqs || []} compact />
+    </div>
+  );
+};
+
+export const ResourceCheckoutCustomizationDetails: React.FC<{
+  resource: Pick<Resource, 'title' | 'name' | 'description' | 'thumbnailUrl' | 'coverImage' | 'previewPoints' | 'whatIsIncluded'>;
+  title: string;
+  config: CheckoutConfig | null;
+}> = ({ resource, title, config }) => {
+  const coverImage = config?.coverImage || resource.thumbnailUrl || resource.coverImage;
+  const description = config?.richDescription || resource.description;
+  const highlights =
+    config?.highlights && config.highlights.length > 0
+      ? config.highlights
+      : resource.previewPoints || [];
+  const whatsIncluded =
+    config?.whatsIncluded && config.whatsIncluded.length > 0
+      ? config.whatsIncluded
+      : resource.whatIsIncluded || [];
+
+  return (
+    <div className="space-y-4">
+      {coverImage && (
+        <div className="aspect-[16/9] w-full overflow-hidden rounded-2xl border border-slate-200 bg-slate-100">
+          <img
+            src={coverImage}
+            alt={title}
+            className="h-full w-full object-cover"
+            referrerPolicy="no-referrer"
+          />
+        </div>
+      )}
+      {description && <CheckoutMarkdownCard content={description} />}
+      <CheckoutHighlightsCard highlights={highlights} title="What You Will Master" />
+      <CheckoutWhatsIncludedCard items={whatsIncluded} />
       <CheckoutTestimonialsSection testimonials={config?.testimonials || []} compact />
       <CheckoutFaqsSection faqs={config?.faqs || []} compact />
     </div>
