@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import { isEnrollmentActive } from '../services/enrollmentService';
 import {
@@ -114,6 +114,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
   const [checkoutSuccessData, setCheckoutSuccessData] = useState<RazorpayCheckoutSuccessResponse | null>(null);
   const [fulfillmentData, setFulfillmentData] = useState<any | null>(null);
   const [isProcessingCheckout, setIsProcessingCheckout] = useState(false);
+  const checkoutAttemptRef = useRef(false);
 
   // Corporate & Team Enquiry Form State
   const [name, setName] = useState('');
@@ -247,7 +248,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
   );
 
   const handleInitiateRazorpayCheckout = async () => {
-    if (!course?.id) return;
+    if (!course?.id || checkoutAttemptRef.current) return;
 
     // Duplicate click protection: avoid duplicate API requests or multiple checkout modal instances
     if (isProcessingCheckout || checkoutStatus === 'creating_order' || checkoutStatus === 'opening_checkout') {
@@ -273,6 +274,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
       return;
     }
 
+    checkoutAttemptRef.current = true;
     setIsProcessingCheckout(true);
     setCheckoutStatus('creating_order');
     setCheckoutError(null);
@@ -283,6 +285,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
 
       if (orderResult.alreadyEnrolled) {
         setCheckoutStatus('already_enrolled');
+        checkoutAttemptRef.current = false;
         setIsProcessingCheckout(false);
         return;
       }
@@ -290,6 +293,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
       if (!orderResult.success || !orderResult.orderId) {
         setCheckoutStatus('checkout_failed');
         setCheckoutError(orderResult.error || 'Failed to initialize payment order with server.');
+        checkoutAttemptRef.current = false;
         setIsProcessingCheckout(false);
         return;
       }
@@ -310,6 +314,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
         setCheckoutError(
           `Course pricing was just updated on the server to ₹${(orderResult.amount / 100).toLocaleString('en-IN')}. Please review the updated total and click Retry to continue.`
         );
+        checkoutAttemptRef.current = false;
         setIsProcessingCheckout(false);
         return;
       }
@@ -322,6 +327,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
       if (!scriptLoaded || typeof window.Razorpay !== 'function') {
         setCheckoutStatus('checkout_failed');
         setCheckoutError('Razorpay checkout could not be loaded. Please check your browser connection or privacy extensions and try again.');
+        checkoutAttemptRef.current = false;
         setIsProcessingCheckout(false);
         return;
       }
@@ -331,6 +337,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
       if (!publicKey) {
         setCheckoutStatus('checkout_failed');
         setCheckoutError('Payment gateway public key (VITE_RAZORPAY_KEY_ID) is not configured in this environment.');
+        checkoutAttemptRef.current = false;
         setIsProcessingCheckout(false);
         return;
       }
@@ -406,6 +413,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
               vErr?.message || 'Failed to verify payment with server. Please retry or contact admissions.'
             );
           } finally {
+            checkoutAttemptRef.current = false;
             setIsProcessingCheckout(false);
           }
         },
@@ -413,6 +421,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
           ondismiss: function () {
             // Student dismissed or cancelled checkout modal
             setCheckoutStatus('checkout_cancelled');
+            checkoutAttemptRef.current = false;
             setIsProcessingCheckout(false);
           }
         }
@@ -425,6 +434,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
         const reason = failedResp?.error?.description || failedResp?.error?.reason || 'Payment could not be completed. You can retry with another method.';
         setCheckoutStatus('checkout_failed');
         setCheckoutError(reason);
+        checkoutAttemptRef.current = false;
         setIsProcessingCheckout(false);
       });
 
@@ -433,6 +443,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({ slug, naviga
       console.error('[Razorpay Checkout] Unexpected checkout error:', err);
       setCheckoutStatus('checkout_failed');
       setCheckoutError(err?.message || 'An unexpected error occurred while launching payment checkout.');
+      checkoutAttemptRef.current = false;
       setIsProcessingCheckout(false);
     }
   };

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import * as ts from 'typescript';
 import { CourseCheckoutCustomizationDetails } from '../src/components/CheckoutCustomizationDisplay';
 import { normalizeCheckoutConfig } from '../src/utils/checkoutConfig';
 import { selectCourseForSlug } from '../src/utils/courseCheckout';
@@ -161,6 +162,85 @@ assert.match(authenticatedBranch, /: paymentCtaLabel/);
 assert.match(unauthenticatedBranch, /navigate\('\/login'\)/);
 assert.match(authenticatedBranch, /onClick=\{handleInitiateRazorpayCheckout\}/);
 assert.match(unauthenticatedBranch, /setEnrollTab\('enquiry'\)/);
+assert.equal(
+  (coursePageSource.match(/id="course-enrollment-modal-backdrop"/g) || []).length,
+  1,
+  'The course checkout must have a single modal backdrop.'
+);
+assert.equal(
+  (authenticatedBranch.match(/onClick=\{handleInitiateRazorpayCheckout\}/g) || []).length,
+  1,
+  'The authenticated checkout must have a single payment launch handler.'
+);
+const checkoutHandlerStart = coursePageSource.indexOf('const handleInitiateRazorpayCheckout = async () => {');
+const checkoutHandlerEnd = coursePageSource.indexOf('\n  const handleOpenEnrollModal', checkoutHandlerStart);
+assert.ok(checkoutHandlerStart >= 0 && checkoutHandlerEnd > checkoutHandlerStart);
+const checkoutHandler = coursePageSource.slice(checkoutHandlerStart, checkoutHandlerEnd);
+assert.match(
+  coursePageSource,
+  /const checkoutAttemptRef = useRef\(false\);/,
+  'The checkout attempt lock must start released.'
+);
+const checkoutGuardIndex = checkoutHandler.indexOf('checkoutAttemptRef.current) return;');
+const checkoutLockIndex = checkoutHandler.indexOf('checkoutAttemptRef.current = true;');
+const createOrderIndex = checkoutHandler.indexOf('paymentService.createCourseOrder(course.id)');
+assert.match(
+  checkoutHandler,
+  /if \(!course\?\.id \|\| checkoutAttemptRef\.current\) return;/,
+  'Re-entrant payment launch calls must be blocked synchronously.'
+);
+assert.ok(
+  checkoutGuardIndex >= 0 && checkoutLockIndex > checkoutGuardIndex,
+  'The active-attempt guard must run before acquiring the lock.'
+);
+assert.ok(
+  checkoutLockIndex >= 0 && createOrderIndex > checkoutLockIndex,
+  'The lock must be acquired before the first asynchronous order request.'
+);
+
+const checkoutPreparationEnd = checkoutHandler.indexOf('      const options = {', checkoutLockIndex);
+assert.ok(checkoutPreparationEnd > checkoutLockIndex);
+const lockedPreparation = checkoutHandler.slice(checkoutLockIndex, checkoutPreparationEnd);
+const earlyReturns = [...lockedPreparation.matchAll(/\breturn;/g)];
+assert.equal(earlyReturns.length, 5, 'All five post-lock early exits must be covered.');
+let earlyReturnSegmentStart = 0;
+for (const earlyReturn of earlyReturns) {
+  const earlyReturnSegment = lockedPreparation.slice(earlyReturnSegmentStart, earlyReturn.index);
+  assert.match(
+    earlyReturnSegment,
+    /checkoutAttemptRef\.current = false;/,
+    'Every post-lock early return must release the checkout lock.'
+  );
+  earlyReturnSegmentStart = earlyReturn.index! + earlyReturn[0].length;
+}
+
+assert.match(
+  checkoutHandler,
+  /finally\s*\{\s*checkoutAttemptRef\.current = false;\s*setIsProcessingCheckout\(false\);/,
+  'Payment verification success or failure must release the lock.'
+);
+assert.match(
+  checkoutHandler,
+  /ondismiss:\s*function\s*\(\)\s*\{[\s\S]*?checkoutAttemptRef\.current = false;/,
+  'Razorpay dismissal must release the lock.'
+);
+assert.match(
+  checkoutHandler,
+  /rzp\.on\('payment\.failed'[\s\S]*?checkoutAttemptRef\.current = false;/,
+  'Razorpay payment failure must release the lock.'
+);
+const launchCatchIndex = checkoutHandler.lastIndexOf('} catch (err: any) {');
+assert.ok(launchCatchIndex >= 0);
+assert.match(
+  checkoutHandler.slice(launchCatchIndex),
+  /checkoutAttemptRef\.current = false;/,
+  'Unexpected launch errors must release the lock.'
+);
+assert.equal(
+  (checkoutHandler.match(/rzp\.open\(\)/g) || []).length,
+  1,
+  'A course checkout attempt must have exactly one Razorpay open call.'
+);
 assert.match(coursePageSource, /normalizeCheckoutConfig\(course\.checkoutConfig \?\? course\.checkout_config\)/);
 assert.match(coursePageSource, /selectCourseForSlug\(slug, fetchedCourse, localCourse\)/);
 assert.match(coursePageSource, /const paymentCtaLabel = configuredCtaText/);
@@ -173,4 +253,182 @@ assert.match(coursePageSource, /currency: orderResult\.currency \|\| 'INR'/);
 assert.match(coursePageSource, /paymentService\.verifyCoursePayment\(/);
 assert.match(coursePageSource, /courseId: course\.id/);
 
-console.log('Course checkout customization tests passed.');
+const coursePageAst = ts.createSourceFile(
+  'CourseDetailPage.tsx',
+  coursePageSource,
+  ts.ScriptTarget.Latest,
+  true,
+  ts.ScriptKind.TSX
+);
+let actualCheckoutHandler: ts.Expression | undefined;
+const findCheckoutHandler = (node: ts.Node) => {
+  if (
+    ts.isVariableDeclaration(node) &&
+    ts.isIdentifier(node.name) &&
+    node.name.text === 'handleInitiateRazorpayCheckout'
+  ) {
+    actualCheckoutHandler = node.initializer;
+  }
+  ts.forEachChild(node, findCheckoutHandler);
+};
+findCheckoutHandler(coursePageAst);
+assert.ok(actualCheckoutHandler, 'The actual course checkout launch handler must be found.');
+
+const checkoutHandlerJs = ts
+  .transpile(actualCheckoutHandler.getText(coursePageAst), { target: ts.ScriptTarget.ES2020 })
+  .trim()
+  .replace(/;$/, '');
+const createCheckoutHandler = new Function(
+  'course',
+  'checkoutAttemptRef',
+  'isProcessingCheckout',
+  'checkoutStatus',
+  'pricing',
+  'setCheckoutStatus',
+  'setCheckoutError',
+  'currentUser',
+  'sessionStorage',
+  'navigate',
+  'paymentService',
+  'isSupabaseConfigured',
+  'courseService',
+  'slug',
+  'setFetchedCourse',
+  'setCreatedOrder',
+  'loadRazorpayCheckoutScript',
+  'window',
+  'getClientRazorpayKeyId',
+  'userProfile',
+  'setCheckoutSuccessData',
+  'setIsProcessingCheckout',
+  'setFulfillmentData',
+  'notify',
+  'refreshStudentEnrollments',
+  'fetchStudentNotifications',
+  'fetchStudentPayments',
+  'refreshCourseWishlist',
+  'console',
+  `return (${checkoutHandlerJs});`
+);
+
+const successfulOrder = {
+  success: true,
+  orderId: 'order-test',
+  amount: 50000,
+  currency: 'INR',
+  keyId: 'test-public-key',
+  courseTitle: 'Test course'
+};
+
+const createCheckoutHarness = (createCourseOrder: () => Promise<typeof successfulOrder>) => {
+  const checkoutAttemptRef = { current: false };
+  let razorpayInstances = 0;
+  let razorpayOpenCalls = 0;
+  let openedOptions: any;
+  const Razorpay = function (options: any) {
+    razorpayInstances += 1;
+    openedOptions = options;
+    return {
+      on: () => undefined,
+      open: () => {
+        razorpayOpenCalls += 1;
+      }
+    };
+  };
+  const launch = createCheckoutHandler(
+    makeCourse(),
+    checkoutAttemptRef,
+    false,
+    'idle',
+    { pricingError: null, isFree: false, amountInPaise: 50000 },
+    () => undefined,
+    () => undefined,
+    { email: 'student@example.test', user_metadata: {} },
+    { setItem: () => undefined },
+    () => undefined,
+    { createCourseOrder },
+    () => false,
+    { fetchCourseBySlug: async () => ({ data: null }) },
+    'course-one',
+    () => undefined,
+    () => undefined,
+    async () => true,
+    { Razorpay },
+    () => 'test-public-key',
+    undefined,
+    () => undefined,
+    () => undefined,
+    () => undefined,
+    () => undefined,
+    async () => undefined,
+    async () => undefined,
+    async () => undefined,
+    async () => undefined,
+    console
+  );
+  return {
+    launch,
+    checkoutAttemptRef,
+    get razorpayInstances() {
+      return razorpayInstances;
+    },
+    get razorpayOpenCalls() {
+      return razorpayOpenCalls;
+    },
+    get openedOptions() {
+      return openedOptions;
+    }
+  };
+};
+
+const runDuplicateCheckoutBehaviorTest = async () => {
+  let resolveFirstOrder!: (order: typeof successfulOrder) => void;
+  const firstOrderPending = new Promise<typeof successfulOrder>((resolve) => {
+    resolveFirstOrder = resolve;
+  });
+  let orderRequests = 0;
+  const duplicateLaunchHarness = createCheckoutHarness(() => {
+    orderRequests += 1;
+    return firstOrderPending;
+  });
+
+  const firstLaunch = duplicateLaunchHarness.launch();
+  assert.equal(orderRequests, 1, 'The first launch must start course order creation.');
+  await duplicateLaunchHarness.launch();
+  assert.equal(orderRequests, 1, 'A rapid second launch must be blocked while the first order is pending.');
+
+  resolveFirstOrder(successfulOrder);
+  await firstLaunch;
+  assert.equal(duplicateLaunchHarness.razorpayInstances, 1);
+  assert.equal(duplicateLaunchHarness.razorpayOpenCalls, 1);
+  assert.equal(duplicateLaunchHarness.checkoutAttemptRef.current, true);
+
+  duplicateLaunchHarness.openedOptions.modal.ondismiss();
+  assert.equal(
+    duplicateLaunchHarness.checkoutAttemptRef.current,
+    false,
+    'Dismissing the completed launch attempt must release the lock.'
+  );
+
+  let retryOrderRequests = 0;
+  const failedOrderHarness = createCheckoutHarness(() => {
+    retryOrderRequests += 1;
+    return retryOrderRequests === 1
+      ? Promise.reject(new Error('order creation failed'))
+      : Promise.resolve(successfulOrder);
+  });
+  await failedOrderHarness.launch();
+  assert.equal(failedOrderHarness.checkoutAttemptRef.current, false);
+
+  await failedOrderHarness.launch();
+  assert.equal(retryOrderRequests, 2, 'A failed order attempt must release the lock for a retry.');
+  assert.equal(failedOrderHarness.razorpayInstances, 1);
+  assert.equal(failedOrderHarness.razorpayOpenCalls, 1);
+};
+
+runDuplicateCheckoutBehaviorTest()
+  .then(() => console.log('Course checkout customization and duplicate-launch behavior tests passed.'))
+  .catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
