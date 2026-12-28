@@ -273,7 +273,7 @@ async function main() {
     await runTest("Test B: Legitimate SEO redirects preserved without loops (/meta-ads-campaign-planner-bundle -> /meta_ad_campaign_bundle, trailing-slash SPA route)", async () => {
       const seoAliasRes = await rawHttpRequest(port, "/meta-ads-campaign-planner-bundle", "GET");
       assert.strictEqual(seoAliasRes.statusCode, 301, `Expected 301 for legacy SEO alias, got ${seoAliasRes.statusCode}`);
-      assert.strictEqual(seoAliasRes.headers.location, "/meta_ad_campaign_bundle");
+      assert.strictEqual(seoAliasRes.headers.location, "/resources/bundle/meta-ads-campaign-planner-bundle");
       const aliasTargetRes = await rawHttpRequest(port, String(seoAliasRes.headers.location), "GET");
       assert.strictEqual(aliasTargetRes.statusCode, 200);
       assert.ok(String(aliasTargetRes.headers["content-type"] || "").includes("text/html"));
