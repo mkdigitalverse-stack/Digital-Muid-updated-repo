@@ -29,6 +29,8 @@
     "tests/option_c_browser_acceptance_test.ts",
     "tests/phase_8_browser_acceptance_test.ts",
     "phase1-transfer/extracted/tests/option_c_browser_acceptance_test.ts",
-    "phase1-transfer/extracted/tests/phase_8_browser_acceptance_test.ts"
+    "phase1-transfer/extracted/tests/phase_8_browser_acceptance_test.ts",
+    "temp_repo/tests/option_c_browser_acceptance_test.ts",
+    "temp_repo/tests/phase_8_browser_acceptance_test.ts"
   ]
 }
