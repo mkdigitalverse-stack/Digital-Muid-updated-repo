@@ -32,7 +32,8 @@ import {
   Video as VideoIcon,
   Shield,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  CreditCard
 } from 'lucide-react';
 import { Course, CourseModule, CourseLesson, CourseLessonMedia, Framework, Article, Video as VideoType, Resource } from '../types';
 import { slugify } from '../services/articleService';
@@ -43,12 +44,31 @@ import {
   formatOfferExpiryForDateInput,
   normalizeOfferExpiryInputToIso
 } from '../utils/coursePricing';
+import { CheckoutConfigEditor, CheckoutConfigDraft } from './CheckoutConfigEditor';
+import { createEmptyCheckoutConfigDraft, normalizeCheckoutConfig, sanitizeCheckoutCoverImageUrl } from '../utils/checkoutConfig';
+import { isStagingFrontendAdapterEnabled as isPreviewIsolatedMode } from '../lib/supabase';
+import {
+  COURSE_SAVED_LESSON_MEDIA_FAILED_MESSAGE,
+  getCanonicalLessonId,
+  normalizeLessonMediaProvider,
+  persistLessonMediaActions,
+  prepareLessonMediaActions
+} from '../utils/lessonMedia';
+
+interface CourseSaveOptions {
+  existingCourseId?: string;
+  persistLessonMedia?: (courseId: string) => Promise<{ success: boolean; error?: string }>;
+}
 
 interface CourseEditorModalProps {
   isOpen: boolean;
   initialCourse: Course | null;
   onClose: () => void;
-  onSave: (payload: Partial<Course>, targetStatus: 'draft' | 'published') => Promise<void>;
+  onSave: (
+    payload: Partial<Course>,
+    targetStatus: 'draft' | 'published',
+    options?: CourseSaveOptions
+  ) => Promise<{ courseId?: string | null; error?: any } | void>;
   onUnpublish?: (id: string) => Promise<void>;
   isSaving: boolean;
   availableFrameworks?: Framework[];
@@ -73,7 +93,7 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
   const isAlreadyPublished = initialCourse?.status === 'published';
 
   // Active Tab within modal
-  const [activeTab, setActiveTab] = useState<'overview' | 'pricing' | 'curriculum' | 'ai_highlights' | 'media' | 'ecosystem' | 'seo'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'pricing' | 'curriculum' | 'ai_highlights' | 'media' | 'ecosystem' | 'seo' | 'checkout'>('overview');
 
   // Core Form State
   const [title, setTitle] = useState('');
@@ -127,16 +147,27 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
   const [seoDescription, setSeoDescription] = useState('');
   const [ogImage, setOgImage] = useState('');
 
+  // Phase 1 Checkout Customization
+  const [checkoutConfigDraft, setCheckoutConfigDraft] = useState<CheckoutConfigDraft>(() =>
+    createEmptyCheckoutConfigDraft(null)
+  );
+
   // Errors & Warnings
   const [errors, setErrors] = useState<{ [key: string]: string }>({});
 
   // Secure Media State (lessonId -> { mediaProvider, assetId })
   const [lessonMediaMap, setLessonMediaMap] = useState<{ [lessonId: string]: { mediaProvider: string; assetId: string } }>({});
   const [expandedMediaLessonId, setExpandedMediaLessonId] = useState<string | null>(null);
+  const [persistedCourseId, setPersistedCourseId] = useState<string | null>(null);
+  const [hasPartialSaveFailure, setHasPartialSaveFailure] = useState(false);
+  const [showPartialSaveCloseWarning, setShowPartialSaveCloseWarning] = useState(false);
 
   // Reset or Populate form on open
   useEffect(() => {
     if (isOpen) {
+      setPersistedCourseId(initialCourse?.id || null);
+      setHasPartialSaveFailure(false);
+      setShowPartialSaveCloseWarning(false);
       if (initialCourse) {
         // Load secure lesson media if editing an existing course
         if (initialCourse.id) {
@@ -145,7 +176,7 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
             if (res.data && Array.isArray(res.data)) {
               res.data.forEach(m => {
                 map[m.lessonId] = {
-                  mediaProvider: m.provider,
+                  mediaProvider: normalizeLessonMediaProvider(m.provider) || m.provider,
                   assetId: m.assetId
                 };
               });
@@ -206,6 +237,9 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
         setSeoTitle(initialCourse.seoTitle || initialCourse.seo_title || '');
         setSeoDescription(initialCourse.seoDescription || initialCourse.seo_description || '');
         setOgImage(initialCourse.ogImage || initialCourse.og_image || '');
+        setCheckoutConfigDraft(
+          createEmptyCheckoutConfigDraft(initialCourse.checkoutConfig ?? initialCourse.checkout_config ?? null)
+        );
       } else {
         // Defaults for new masterclass
         setTitle('');
@@ -268,6 +302,9 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
         setSeoTitle('');
         setSeoDescription('');
         setOgImage('');
+        setLessonMediaMap({});
+        setExpandedMediaLessonId(null);
+        setCheckoutConfigDraft(createEmptyCheckoutConfigDraft(null));
       }
       setErrors({});
       setActiveTab('overview');
@@ -373,6 +410,7 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
     const newLessonNumber = currentLessons.length + 1;
 
     const newLesson: CourseLesson = {
+      id: `lesson-${crypto.randomUUID()}`,
       title: `Lesson ${newLessonNumber}: Core Execution`,
       duration: '45 mins',
       deliveryType: 'live',
@@ -428,6 +466,13 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
       ...prev,
       [lessonId]: { mediaProvider, assetId }
     }));
+    if (errors.lessonMedia) {
+      setErrors(prev => {
+        const next = { ...prev };
+        delete next.lessonMedia;
+        return next;
+      });
+    }
   };
 
   // Cross-linking toggles
@@ -480,9 +525,34 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
       newErrors.offerExpiresAt = 'Offer expiry date is invalid';
     }
 
+    if (
+      checkoutConfigDraft.coverImage.trim() &&
+      !sanitizeCheckoutCoverImageUrl(checkoutConfigDraft.coverImage)
+    ) {
+      newErrors.checkoutCoverImage =
+        'Checkout cover image URL must use https:// or a safe relative path (/...). Invalid protocols and SVG data URLs are blocked.';
+    }
+
+    const mediaValidation = prepareLessonMediaActions(lessonMediaMap, curriculum);
+    let mediaActions = [] as Extract<typeof mediaValidation, { valid: true }>['actions'];
+    if (mediaValidation.valid === false && 'error' in mediaValidation) {
+      newErrors.lessonMedia = mediaValidation.error;
+      setExpandedMediaLessonId(mediaValidation.lessonId);
+    } else if ('actions' in mediaValidation) {
+      mediaActions = mediaValidation.actions;
+    }
+
     if (Object.keys(newErrors).length > 0) {
       setErrors(newErrors);
-      setActiveTab(newErrors.title || newErrors.slug ? 'overview' : 'pricing');
+      setActiveTab(
+        newErrors.title || newErrors.slug
+          ? 'overview'
+          : newErrors.checkoutCoverImage
+          ? 'checkout'
+          : newErrors.lessonMedia
+          ? 'curriculum'
+          : 'pricing'
+      );
       return;
     }
 
@@ -544,33 +614,70 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
       seoDescription: seoDescription.trim() || undefined,
       seo_description: seoDescription.trim() || undefined,
       ogImage: ogImage.trim() || undefined,
-      og_image: ogImage.trim() || undefined
+      og_image: ogImage.trim() || undefined,
+      checkoutConfig: normalizeCheckoutConfig(checkoutConfigDraft),
+      checkout_config: normalizeCheckoutConfig(checkoutConfigDraft)
     };
 
-    await onSave(payload, targetStatus);
-
-    // If existing course, synchronize secure lesson media entries
-    if (initialCourse?.id) {
-      try {
-        const courseId = initialCourse.id;
-        for (const [lessonId, mediaInfo] of Object.entries(lessonMediaMap)) {
-          const typedMedia = mediaInfo as { mediaProvider: string; assetId: string };
-          if (typedMedia.assetId && typedMedia.assetId.trim()) {
-            await courseService.upsertCourseLessonMedia({
-              courseId,
-              lessonId,
-              provider: (typedMedia.mediaProvider as any) || 'youtube_unlisted',
-              assetId: typedMedia.assetId.trim(),
-              isPreview: false
+    const actions = mediaActions;
+    const persistLessonMedia =
+      actions.length > 0
+        ? async (savedCourseId: string) => {
+            setPersistedCourseId(savedCourseId);
+            const mediaResult = await persistLessonMediaActions({
+              courseId: savedCourseId,
+              actions,
+              upsert: courseService.upsertCourseLessonMedia.bind(courseService),
+              remove: courseService.deleteCourseLessonMedia.bind(courseService)
             });
-          } else {
-            await courseService.deleteCourseLessonMedia(courseId, lessonId);
+            if (!mediaResult.success) {
+              const detailSuffix = mediaResult.error ? ` (${mediaResult.error})` : '';
+              setErrors(prev => ({
+                ...prev,
+                lessonMedia: `${COURSE_SAVED_LESSON_MEDIA_FAILED_MESSAGE}${detailSuffix}`
+              }));
+              if (!initialCourse?.id) {
+                setHasPartialSaveFailure(true);
+              }
+              setActiveTab('curriculum');
+              if (mediaResult.failedLessonIds.length > 0) {
+                setExpandedMediaLessonId(mediaResult.failedLessonIds[0]);
+              }
+            } else {
+              setHasPartialSaveFailure(false);
+              setShowPartialSaveCloseWarning(false);
+            }
+            return mediaResult;
           }
-        }
-      } catch (mediaErr) {
-        console.warn('[CourseEditorModal] Error persisting secure media entries:', mediaErr);
-      }
+        : undefined;
+
+    setErrors(prev => {
+      const next = { ...prev };
+      delete next.lessonMedia;
+      return next;
+    });
+
+    const saveResult = await onSave(payload, targetStatus, {
+      existingCourseId: initialCourse?.id || persistedCourseId || undefined,
+      persistLessonMedia
+    });
+
+    if (saveResult?.courseId) {
+      setPersistedCourseId(saveResult.courseId);
     }
+    if (!saveResult?.error) {
+      setHasPartialSaveFailure(false);
+      setShowPartialSaveCloseWarning(false);
+    }
+  };
+
+  const handleRequestClose = () => {
+    if (isSaving) return;
+    if (hasPartialSaveFailure && persistedCourseId) {
+      setShowPartialSaveCloseWarning(true);
+      return;
+    }
+    onClose();
   };
 
   if (!isOpen) return null;
@@ -603,7 +710,7 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
 
           <div className="flex items-center gap-2">
             <button
-              onClick={onClose}
+              onClick={handleRequestClose}
               disabled={isSaving}
               className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
             >
@@ -611,6 +718,44 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
             </button>
           </div>
         </div>
+
+        {showPartialSaveCloseWarning && (
+          <div className="px-6 py-4 bg-amber-500/10 border-b border-amber-500/30 flex flex-wrap items-center justify-between gap-3 shrink-0">
+            <div className="flex items-start gap-2.5 text-amber-200 text-xs max-w-2xl">
+              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-semibold text-amber-100">
+                  This new course has already been saved. Cancelling will not delete it.
+                </p>
+                <p className="text-amber-200/90">
+                  Lesson videos could not be saved yet. Retry saving here to attach videos without creating a duplicate course, or close now and edit the saved course later from the catalog list.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowPartialSaveCloseWarning(false);
+                  setActiveTab('curriculum');
+                }}
+                className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer"
+              >
+                Keep Editing &amp; Retry
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowPartialSaveCloseWarning(false);
+                  onClose();
+                }}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+              >
+                Close Without Deleting
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Modal Tabs Navigation */}
         <div className="px-6 border-b border-slate-800 bg-slate-950/40 flex items-center gap-1 overflow-x-auto shrink-0 scrollbar-none">
@@ -621,7 +766,8 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
             { id: 'ai_highlights', label: '4. AI & Highlights', icon: Sparkles },
             { id: 'media', label: '5. Media & Assets', icon: ImageIcon },
             { id: 'ecosystem', label: `6. Strategic Ecosystem (${relatedFrameworks.length + relatedArticles.length + relatedVideos.length + relatedResources.length})`, icon: Layers },
-            { id: 'seo', label: '7. SEO & Social', icon: Globe }
+            { id: 'seo', label: '7. SEO & Social', icon: Globe },
+            { id: 'checkout', label: '8. Checkout Page', icon: CreditCard }
           ].map(tab => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;
@@ -969,6 +1115,13 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
                 </button>
               </div>
 
+              {errors.lessonMedia && (
+                <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <span>{errors.lessonMedia}</span>
+                </div>
+              )}
+
               {curriculum.length === 0 ? (
                 <div className="p-8 rounded-2xl bg-slate-950/60 border border-dashed border-slate-800 text-center space-y-3">
                   <BookOpen className="w-8 h-8 text-slate-600 mx-auto" />
@@ -1065,8 +1218,8 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
                               const lessonTitle = typeof lesson === 'string' ? lesson : lesson.title;
                               const lessonDur = typeof lesson === 'object' ? lesson.duration : '';
                               const isPreview = typeof lesson === 'object' ? Boolean(lesson.isPreview) : false;
-                              const lessonId = typeof lesson === 'object' && lesson.id ? lesson.id : `lesson-${modIdx}-${lessonIdx}`;
-                              const currentMedia = lessonMediaMap[lessonId] || { mediaProvider: 'youtube', assetId: '' };
+                              const lessonId = getCanonicalLessonId(lesson, modIdx, lessonIdx);
+                              const currentMedia = lessonMediaMap[lessonId] || { mediaProvider: 'youtube_unlisted', assetId: '' };
                               const isMediaOpen = expandedMediaLessonId === lessonId;
 
                               return (
@@ -1161,20 +1314,32 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
                                           onChange={e => handleUpdateLessonMedia(lessonId, e.target.value, currentMedia.assetId)}
                                           className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white text-xs focus:border-amber-400 focus:outline-none"
                                         >
-                                          <option value="youtube">YouTube (Unlisted/Private)</option>
-                                          <option value="vimeo">Vimeo Showcase/Private</option>
+                                          <option value="youtube_unlisted">YouTube (Unlisted / Public)</option>
                                           <option value="cloudflare_stream">Cloudflare Stream</option>
-                                          <option value="custom_hls">Custom HLS / Direct</option>
+                                          <option value="mux">Mux</option>
+                                          <option value="supabase_storage">Supabase Storage (Private)</option>
+                                          <option value="external">External Video URL</option>
+                                          {!normalizeLessonMediaProvider(currentMedia.mediaProvider) && currentMedia.mediaProvider && (
+                                            <option value={currentMedia.mediaProvider} disabled>
+                                              Unsupported ({currentMedia.mediaProvider}) — choose another
+                                            </option>
+                                          )}
                                         </select>
                                       </div>
 
                                       <div className="flex items-center gap-1.5 flex-1 min-w-[200px]">
-                                        <label className="text-[10px] text-slate-400 font-mono uppercase">Asset ID:</label>
+                                        <label className="text-[10px] text-slate-400 font-mono uppercase">
+                                          {normalizeLessonMediaProvider(currentMedia.mediaProvider) === 'youtube_unlisted' ? 'YouTube URL / ID:' : 'Asset ID:'}
+                                        </label>
                                         <input
                                           type="text"
                                           value={currentMedia.assetId}
                                           onChange={e => handleUpdateLessonMedia(lessonId, currentMedia.mediaProvider, e.target.value)}
-                                          placeholder="Video ID (e.g. dQw4w9WgXcQ or CF UID)"
+                                          placeholder={
+                                            normalizeLessonMediaProvider(currentMedia.mediaProvider) === 'youtube_unlisted'
+                                              ? 'YouTube URL or 11-char Video ID (e.g. dQw4w9WgXcQ)'
+                                              : 'Asset ID or path (e.g. CF UID / Mux playback ID)'
+                                          }
                                           className="w-full px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white text-xs font-mono focus:border-amber-400 focus:outline-none"
                                         />
                                       </div>
@@ -1622,11 +1787,47 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
               </div>
             </div>
           )}
+
+          {/* TAB 8: CHECKOUT CUSTOMIZATION */}
+          {activeTab === 'checkout' && (
+            <div className="space-y-5 animate-in fade-in duration-150">
+              {errors.checkoutCoverImage && (
+                <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-200 text-xs">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <span>{errors.checkoutCoverImage}</span>
+                </div>
+              )}
+              <CheckoutConfigEditor
+                value={checkoutConfigDraft}
+                onChange={(nextDraft) => {
+                  setCheckoutConfigDraft(nextDraft);
+                  if (
+                    errors.checkoutCoverImage &&
+                    (!nextDraft.coverImage.trim() || sanitizeCheckoutCoverImageUrl(nextDraft.coverImage))
+                  ) {
+                    setErrors((prev) => {
+                      const next = { ...prev };
+                      delete next.checkoutCoverImage;
+                      return next;
+                    });
+                  }
+                }}
+                productType="course"
+                defaultTitle={title}
+                defaultCoverImage={coverImage || thumbnail}
+              />
+            </div>
+          )}
         </div>
 
         {/* Bottom Action Footer */}
-        <div className="px-6 py-4 border-t border-slate-800 bg-slate-950/80 flex items-center justify-between shrink-0">
+        <div className="px-6 py-4 border-t border-slate-800 bg-slate-950/80 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2">
+            {isPreviewIsolatedMode() && (
+              <span className="px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-mono uppercase tracking-wider font-bold">
+                DEMO — NOT SAVED TO DATABASE
+              </span>
+            )}
             {isAlreadyPublished && onUnpublish && initialCourse && (
               <button
                 type="button"
@@ -1647,7 +1848,7 @@ export const CourseEditorModal: React.FC<CourseEditorModalProps> = ({
           <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleRequestClose}
               disabled={isSaving}
               className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold cursor-pointer"
             >

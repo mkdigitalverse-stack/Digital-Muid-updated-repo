@@ -52,6 +52,7 @@ import { ResourceEditorModal } from '../components/ResourceEditorModal';
 import { FrameworkEditorModal } from '../components/FrameworkEditorModal';
 import { FrameworkCategoriesModal } from '../components/FrameworkCategoriesModal';
 import { CourseEditorModal } from '../components/CourseEditorModal';
+import { COURSE_SAVED_LESSON_MEDIA_FAILED_MESSAGE } from '../utils/lessonMedia';
 import { evaluateCoursePricing, formatCoursePriceDisplay } from '../utils/coursePricing';
 
 interface AdminPageProps {
@@ -605,21 +606,61 @@ export const AdminPage: React.FC<AdminPageProps> = ({ navigate }) => {
     setIsCourseModalOpen(true);
   };
 
-  const handleSaveCourseModal = async (payload: Partial<Course>, targetStatus: 'draft' | 'published') => {
+  const handleSaveCourseModal = async (
+    payload: Partial<Course>,
+    targetStatus: 'draft' | 'published',
+    options?: {
+      existingCourseId?: string;
+      persistLessonMedia?: (courseId: string) => Promise<{ success: boolean; error?: string }>;
+    }
+  ): Promise<{ courseId?: string | null; error?: any }> => {
     setIsSavingCourse(true);
     try {
       let res: { data: Course | null; error: any };
-      if (selectedCourseForEdit?.id) {
-        res = await updateCourse(selectedCourseForEdit.id, { ...payload, status: targetStatus });
+      const targetCourseId = selectedCourseForEdit?.id || options?.existingCourseId;
+      const shouldDeferSuccessToast = Boolean(options?.persistLessonMedia);
+
+      if (targetCourseId) {
+        res = await updateCourse(
+          targetCourseId,
+          { ...payload, status: targetStatus },
+          { suppressSuccessToast: shouldDeferSuccessToast }
+        );
       } else {
-        res = await addCourse({ ...payload, status: targetStatus });
+        res = await addCourse(
+          { ...payload, status: targetStatus },
+          { suppressSuccessToast: shouldDeferSuccessToast }
+        );
       }
-      if (res.data) {
-        setIsCourseModalOpen(false);
-        setSelectedCourseForEdit(null);
+
+      if (!res.data) {
+        return { courseId: null, error: res.error || new Error('Failed to save course') };
       }
+
+      if (options?.persistLessonMedia) {
+        const mediaRes = await options.persistLessonMedia(res.data.id);
+        if (!mediaRes.success) {
+          notify(COURSE_SAVED_LESSON_MEDIA_FAILED_MESSAGE, 'error');
+          return {
+            courseId: res.data.id,
+            error: mediaRes.error || COURSE_SAVED_LESSON_MEDIA_FAILED_MESSAGE
+          };
+        }
+
+        notify(
+          targetCourseId
+            ? (targetStatus === 'published' ? 'Course updated & published' : 'Draft updated in CMS')
+            : (targetStatus === 'published' ? 'Course published successfully' : 'Draft course saved to CMS'),
+          'success'
+        );
+      }
+
+      setIsCourseModalOpen(false);
+      setSelectedCourseForEdit(null);
+      return { courseId: res.data.id, error: null };
     } catch (err: any) {
       notify(`Failed to save course: ${err.message || 'Unknown error'}`, 'error');
+      return { courseId: null, error: err };
     } finally {
       setIsSavingCourse(false);
     }

@@ -6,6 +6,13 @@ import { enrollmentService, isEnrollmentActive } from '../services/enrollmentSer
 import { resourceService } from '../services/resourceService';
 import { Course, CourseModule, CourseLesson, PlaybackAuthorization, Resource, Framework } from '../types';
 import {
+  extractYouTubeVideoId,
+  isAuthorizedYouTubePlayback,
+  isYouTubeUrl,
+  resolveAuthorizedYouTubeEmbedUrl,
+  resolveEnrolledYouTubePlaybackFallback
+} from '../utils/lessonMedia';
+import {
   Play,
   CheckCircle2,
   Circle,
@@ -377,7 +384,7 @@ export const CoursePlayerPage: React.FC<CoursePlayerPageProps> = ({ slug, naviga
       const resolveDirectMediaFallback = () => {
         if (!activeLesson.videoUrl) return null;
         const url = activeLesson.videoUrl.trim();
-        const isYt = url.includes('youtu.be') || url.includes('youtube.com');
+        const isYt = isYouTubeUrl(url);
         const isVimeo = url.includes('vimeo.com');
         const isCf = url.includes('videodelivery.net');
 
@@ -386,8 +393,9 @@ export const CoursePlayerPage: React.FC<CoursePlayerPageProps> = ({ slug, naviga
 
         if (isYt) {
           provider = 'youtube';
-          const ytMatch = url.match(/(?:youtu\.be\/|youtube\.com\/(?:embed\/|v\/|watch\?v=|watch\?.+&v=))([\w-]{11})/);
-          assetId = ytMatch ? ytMatch[1] : url;
+          const ytId = extractYouTubeVideoId(url);
+          if (!ytId) return null;
+          assetId = ytId;
         } else if (isVimeo) {
           provider = 'vimeo';
           const vimeoMatch = url.match(/vimeo\.com\/(?:video\/)?(\d+)/);
@@ -423,18 +431,29 @@ export const CoursePlayerPage: React.FC<CoursePlayerPageProps> = ({ slug, naviga
           } else {
             setPlaybackError('Video stream asset is being provisioned.');
           }
-        } else if (activeLesson.isPreview) {
-          // Intentional public preview lesson
-          const fallback = resolveDirectMediaFallback();
-          if (fallback) {
-            setPlaybackAuth({ ...fallback, playbackType: 'preview' });
-          } else {
-            setPlaybackError('Preview video is not available.');
-          }
         } else {
-          // Access Denied: strictly block unverified / unauthorized playback
-          setPlaybackAuth(null);
-          setPlaybackError(authResult.error || 'Access to this lesson requires an active verified enrollment.');
+          // Strictly scoped fallback: ONLY for actively enrolled students when RPC returns
+          // exactly "Lesson media not found or not configured" AND lesson videoUrl is a valid YouTube URL.
+          const enrolledYouTubeFallback = resolveEnrolledYouTubePlaybackFallback({
+            isEnrolled,
+            rpcResult: authResult,
+            lessonVideoUrl: activeLesson.videoUrl
+          });
+          if (enrolledYouTubeFallback) {
+            setPlaybackAuth(enrolledYouTubeFallback);
+          } else if (activeLesson.isPreview) {
+            // Intentional public preview lesson
+            const fallback = resolveDirectMediaFallback();
+            if (fallback) {
+              setPlaybackAuth({ ...fallback, playbackType: 'preview' });
+            } else {
+              setPlaybackError('Preview video is not available.');
+            }
+          } else {
+            // Access Denied: strictly block unverified / unauthorized playback
+            setPlaybackAuth(null);
+            setPlaybackError(authResult.error || 'Access to this lesson requires an active verified enrollment.');
+          }
         }
       } catch (err: any) {
         if (!isMounted) return;
@@ -914,16 +933,34 @@ export const CoursePlayerPage: React.FC<CoursePlayerPageProps> = ({ slug, naviga
                   </p>
                 </div>
               ) : playbackAuth?.authorized && playbackAuth.assetId ? (
-                (playbackAuth.provider === 'youtube' || playbackAuth.provider === 'youtube_unlisted') ? (
-                  <iframe
-                    src={`https://www.youtube-nocookie.com/embed/${playbackAuth.assetId}?autoplay=1&rel=0&modestbranding=1${
-                      savedPositionSeconds > 5 ? `&start=${savedPositionSeconds}` : ''
-                    }`}
-                    title={activeLesson?.title || 'Lesson Video'}
-                    className="w-full h-full border-0"
-                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                    allowFullScreen
-                  />
+                isAuthorizedYouTubePlayback(playbackAuth) ? (
+                  (() => {
+                    const embedUrl = resolveAuthorizedYouTubeEmbedUrl(playbackAuth, savedPositionSeconds);
+                    if (!embedUrl) {
+                      return (
+                        <div className="flex flex-col items-center gap-3 p-6 text-center max-w-md">
+                          <div className="w-12 h-12 rounded-full bg-rose-500/10 text-rose-400 border border-rose-500/20 flex items-center justify-center">
+                            <AlertCircle className="w-6 h-6" />
+                          </div>
+                          <h3 className="text-base font-bold text-white font-display">
+                            Media Stream Unavailable
+                          </h3>
+                          <p className="text-xs text-slate-400 leading-relaxed">
+                            Invalid YouTube video ID or URL configured for this lesson.
+                          </p>
+                        </div>
+                      );
+                    }
+                    return (
+                      <iframe
+                        src={embedUrl}
+                        title={activeLesson?.title || 'Lesson Video'}
+                        className="w-full h-full border-0"
+                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                        allowFullScreen
+                      />
+                    );
+                  })()
                 ) : playbackAuth.provider === 'vimeo' ? (
                   <iframe
                     src={`https://player.vimeo.com/video/${playbackAuth.assetId}?autoplay=1&dnt=1${

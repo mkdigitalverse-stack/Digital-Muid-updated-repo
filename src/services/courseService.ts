@@ -3,6 +3,7 @@ import { Course, CourseModule, CourseLesson, CourseLessonMedia, CourseEnrollment
 import { slugify } from './articleService';
 import { INITIAL_COURSES } from '../data/initialData';
 import { normalizeOfferExpiryInputToIso } from '../utils/coursePricing';
+import { normalizeCheckoutConfig } from '../utils/checkoutConfig';
 
 /**
  * Normalizes course curriculum from JSONB or array payload into structured CourseModule objects.
@@ -113,6 +114,8 @@ export const mapDbRowToCourse = (row: any): Course => {
 
   const title = String(row.title || row.name || '');
 
+  const checkoutConfig = normalizeCheckoutConfig(row.checkout_config ?? row.checkoutConfig);
+
   return {
     id: String(row.id),
     slug: String(row.slug || ''),
@@ -177,6 +180,8 @@ export const mapDbRowToCourse = (row: any): Course => {
     seo_description: row.seo_description || row.seoDescription || undefined,
     ogImage: row.og_image || row.ogImage || undefined,
     og_image: row.og_image || row.ogImage || undefined,
+    checkoutConfig: checkoutConfig || undefined,
+    checkout_config: checkoutConfig || undefined,
     createdAt: formattedCreatedAt,
     created_at: rawCreated ? String(rawCreated) : undefined,
     updatedAt: row.updated_at || row.updatedAt || undefined,
@@ -301,6 +306,10 @@ export const mapCourseToDbPayload = (course: Partial<Course>) => {
   }
   if (course.ogImage !== undefined || course.og_image !== undefined) {
     payload.og_image = course.ogImage || course.og_image || null;
+  }
+  if (course.checkoutConfig !== undefined || course.checkout_config !== undefined) {
+    const rawCfg = course.checkoutConfig !== undefined ? course.checkoutConfig : course.checkout_config;
+    payload.checkout_config = normalizeCheckoutConfig(rawCfg);
   }
 
   return payload;
@@ -459,6 +468,8 @@ export const courseService = {
           seoTitle: courseData.seoTitle,
           seoDescription: courseData.seoDescription,
           ogImage: courseData.ogImage,
+          checkoutConfig: normalizeCheckoutConfig(courseData.checkoutConfig ?? courseData.checkout_config) || undefined,
+          checkout_config: normalizeCheckoutConfig(courseData.checkoutConfig ?? courseData.checkout_config) || undefined,
           createdAt: new Date().toISOString().split('T')[0]
         };
         return { data: localCourse, error: null };

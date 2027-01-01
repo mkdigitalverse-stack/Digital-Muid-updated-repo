@@ -58,12 +58,12 @@ console.log('PASSED: Scenario 3 confirmed.');
 // -----------------------------------------------------------------------------
 console.log('Running Scenario 4: Free resource direct navigation and click preserves lead capture flow...');
 assert.ok(
-  content.includes('// Anonymous visitors keep the existing lead-capture flow unchanged for FREE resources\n    setActiveDownloadResource(res);\n    setIsCompleted(false);'),
-  'FAIL: Anonymous visitors on free resources must receive activeDownloadResource with isCompleted=false'
+  content.includes('// Both authenticated students and anonymous visitors must complete the lead-capture flow for FREE resources\n    setActiveDownloadResource(res);\n    setIsCompleted(false);'),
+  'FAIL: Free resource clicks must open activeDownloadResource with isCompleted=false'
 );
 assert.ok(
-  content.includes('setActiveDownloadResource(res);\n      setIsCompleted(Boolean(currentUser && !isAdminAuthenticated));'),
-  'FAIL: Free resource selection in effect must preserve student completion or lead capture'
+  content.includes('} else {\n      setActiveDownloadResource(res);\n      setIsCompleted(false);'),
+  'FAIL: Free resource selection in the route effect must preserve the lead-capture flow'
 );
 console.log('PASSED: Scenario 4 confirmed.');
 
@@ -77,26 +77,27 @@ assert.ok(
   'FAIL: handleSubmitLead must record CRM lead and set isCompleted=true for free assets'
 );
 assert.ok(
-  content.includes('const deliveryRes = await resourceService.deliverResource(res);'),
+  content.includes('const res = await resourceService.deliverResource(activeDownloadResource);'),
   'FAIL: Free resource student delivery via deliverResource must remain intact'
 );
 console.log('PASSED: Scenario 5 confirmed.');
 
 // -----------------------------------------------------------------------------
-// Scenario 6: Stale "isCompleted" state cannot expose a paid-resource download CTA
+// Scenario 6: Paid resources bypass the generic interstitial and open checkout directly
 // -----------------------------------------------------------------------------
-console.log('Running Scenario 6: Modal protects against stale isCompleted rendering paid download CTA...');
+console.log('Running Scenario 6: Paid resources bypass the generic interstitial...');
 assert.ok(
-  content.includes('{isResourcePaid(activeDownloadResource) ? ('),
-  'FAIL: Modal must evaluate isResourcePaid(activeDownloadResource) BEFORE isCompleted'
+  content.includes('if (!activeDownloadResource || !isResourcePaid(activeDownloadResource)) return;') &&
+  content.includes('setActiveDownloadResource(null);\n    handleOpenPaidCheckout(paidResource);'),
+  'FAIL: A paid resource reaching the generic modal must transition directly to checkout'
 );
 assert.ok(
-  content.includes(') : isCompleted || isAuthenticatedStudent ? ('),
-  'FAIL: Free completed UI must only render when resource is NOT paid'
+  content.includes('{activeDownloadResource && !isResourcePaid(activeDownloadResource) && ('),
+  'FAIL: The generic resource modal must not render for paid resources'
 );
 assert.ok(
-  content.includes('<span>Paid Toolkit</span>') || content.includes('<span>Purchased Toolkit</span>'),
-  'FAIL: Modal must render explicit paid toolkit lock/unlock or purchased UI if activeDownloadResource is paid'
+  !content.includes('<span>Paid Toolkit</span>'),
+  'FAIL: The redundant Paid Toolkit interstitial must be removed'
 );
 console.log('PASSED: Scenario 6 confirmed.');
 

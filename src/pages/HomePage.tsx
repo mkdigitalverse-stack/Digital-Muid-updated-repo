@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import heroPortrait from '../assets/images/regenerated_image_1788770375948.jpg';
+import clientsCollage from '../assets/images/clients_collage.png';
 import { useApp } from '../context/AppContext';
 import { isEnrollmentActive } from '../services/enrollmentService';
 import { INITIAL_FRAMEWORKS, INITIAL_RESOURCES } from '../data/initialData';
@@ -57,10 +58,19 @@ export const HomePage: React.FC<HomePageProps> = ({ navigate, onOpenResourceModa
   const publishedArticles = articles.filter((a) => a.status === 'published');
   const featuredArticle = publishedArticles.find((a) => Boolean(a.isFeatured ?? a.featured)) || publishedArticles[0];
   const supportingArticles = featuredArticle ? publishedArticles.filter((a) => a.id !== featuredArticle.id).slice(0, 3) : [];
-  const publishedResources = (resources && resources.length > 0 ? resources : INITIAL_RESOURCES)
-    .filter((r) => r.status === 'published' || !r.status)
-    .slice(0, 4);
+  const publishedCourses = (courses || []).filter((c) => c.status === 'published' || !c.status);
+  const featuredCoursesList = publishedCourses.filter((c) => Boolean(c.isFeatured ?? c.featured));
+  const displayedCourses = (
+    featuredCoursesList.length > 0 ? featuredCoursesList : publishedCourses
+  ).slice(0, 3);
+  const allPublishedResources = (resources && resources.length > 0 ? resources : INITIAL_RESOURCES)
+    .filter((r) => r.status === 'published' || !r.status);
+  const featuredResourcesList = allPublishedResources.filter((r) => Boolean(r.isFeatured ?? r.featured));
+  const publishedResources = (
+    featuredResourcesList.length > 0 ? featuredResourcesList : allPublishedResources
+  ).slice(0, 3);
   const publishedFrameworks = frameworks.filter((f) => f.status === 'published' || !f.status);
+  const PRESTIGIOUS_CLIENTS_COLLAGE_URL = clientsCollage;
 
   const signatureFramework =
     frameworks.find((f) => f.slug === 'digital-growth-stack') ||
@@ -369,6 +379,32 @@ export const HomePage: React.FC<HomePageProps> = ({ navigate, onOpenResourceModa
               Replacing empty corporate jargon with actionable clarity.
             </div>
           </div>
+        </div>
+      </section>
+
+      {/* ========================================================================= */}
+      {/* SECTION 02B — PRESTIGIOUS CLIENTS */}
+      {/* ========================================================================= */}
+      <section id="prestigious-clients" className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+        <div className="text-center mb-10 space-y-2">
+          <div className="text-xs font-bold uppercase tracking-[0.3em] text-[#FF6B00] font-interface">
+            Prestigious Clients
+          </div>
+          <h2 className="text-2xl sm:text-4xl font-display font-bold text-slate-900 tracking-tight">
+            Trusted by Brands. Chosen for Impact.
+          </h2>
+          <p className="text-slate-600 text-sm font-interface max-w-2xl mx-auto">
+            From emerging businesses to established organisations, building partnerships that create measurable impact.
+          </p>
+        </div>
+
+        <div className="rounded-2xl bg-white border border-slate-200 shadow-sm p-4 sm:p-6 lg:p-8 flex items-center justify-center">
+          <img
+            src={PRESTIGIOUS_CLIENTS_COLLAGE_URL}
+            alt="Trusted by brands and organisations Digital Muid has worked with"
+            referrerPolicy="no-referrer"
+            className="w-full max-w-6xl h-auto object-contain block mx-auto"
+          />
         </div>
       </section>
 
@@ -833,8 +869,9 @@ export const HomePage: React.FC<HomePageProps> = ({ navigate, onOpenResourceModa
           </button>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-          {courses.map((course) => {
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
+          {displayedCourses.map((course) => {
+            const thumbnail = course.thumbnail || course.thumbnailUrl || course.coverImage;
             const isEnrolled = studentEnrollments.some(
               (e) => (e.courseId === course.id || e.course?.slug === course.slug) && isEnrollmentActive(e)
             );
@@ -847,6 +884,16 @@ export const HomePage: React.FC<HomePageProps> = ({ navigate, onOpenResourceModa
                 className="p-6 sm:p-8 rounded-2xl bg-white border border-slate-200 hover:border-emerald-500/60 transition-all group cursor-pointer flex flex-col justify-between space-y-6 shadow-sm hover:shadow-lg"
               >
                 <div className="space-y-4">
+                  {thumbnail && (
+                    <div className="aspect-[16/9] w-full rounded-xl bg-slate-100 overflow-hidden">
+                      <img
+                        src={thumbnail}
+                        alt={course.title}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                      />
+                    </div>
+                  )}
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-bold px-2.5 py-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
@@ -1044,37 +1091,50 @@ export const HomePage: React.FC<HomePageProps> = ({ navigate, onOpenResourceModa
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
-            {publishedResources.map((res) => (
-              <div
-                key={res.id}
-                onClick={() => onOpenResourceModal(res.id)}
-                className="p-6 rounded-2xl bg-slate-50 border border-slate-200 hover:border-amber-400 transition-all group cursor-pointer flex flex-col justify-between space-y-4 shadow-sm hover:shadow-md"
-              >
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-700 bg-amber-100 px-2 py-0.5 rounded">
-                      {res.type}
-                    </span>
-                    <span className="text-[11px] text-slate-500 font-medium">{res.downloadCount}+ downloads</span>
-                  </div>
-                  <h4 className="font-display font-bold text-slate-900 text-base group-hover:text-amber-600 transition-colors line-clamp-2">
-                    {res.name}
-                  </h4>
-                  <p className="text-xs text-slate-600 font-interface line-clamp-3">
-                    {res.description}
-                  </p>
-                </div>
-
-                <button
-                  type="button"
-                  className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-amber-500 hover:text-slate-950 text-white text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer shadow-sm"
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+            {publishedResources.map((res) => {
+              const thumbnail = res.thumbnailUrl || res.coverImage;
+              return (
+                <div
+                  key={res.id}
+                  onClick={() => onOpenResourceModal(res.id)}
+                  className="p-6 rounded-2xl bg-slate-50 border border-slate-200 hover:border-amber-400 transition-all group cursor-pointer flex flex-col justify-between space-y-4 shadow-sm hover:shadow-md"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Download Free Asset</span>
-                </button>
-              </div>
-            ))}
+                  <div className="space-y-3">
+                    {thumbnail && (
+                      <div className="aspect-[16/9] w-full rounded-xl bg-slate-100 overflow-hidden border border-slate-100">
+                        <img
+                          src={thumbnail}
+                          alt={res.title || res.name}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                        />
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-amber-700 bg-amber-100 px-2 py-0.5 rounded">
+                        {res.type}
+                      </span>
+                      <span className="text-[11px] text-slate-500 font-medium">{res.downloadCount}+ downloads</span>
+                    </div>
+                    <h4 className="font-display font-bold text-slate-900 text-base group-hover:text-amber-600 transition-colors line-clamp-2">
+                      {res.name}
+                    </h4>
+                    <p className="text-xs text-slate-600 font-interface line-clamp-3">
+                      {res.description}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-amber-500 hover:text-slate-950 text-white text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer shadow-sm"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download Free Asset</span>
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </div>
       </section>
